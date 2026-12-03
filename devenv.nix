@@ -26,6 +26,6 @@ in
   };
 
   enterTest = ''
-    uv run pytest
+    uv run --locked python -c 'import lignax'
   '';
 }

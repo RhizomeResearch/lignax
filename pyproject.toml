@@ -1,0 +1,25 @@
+[project]
+name = "lignax"
+version = "0.1.0"
+description = "Quantization library for JAX"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff.lint]
+extend-select = ["I"]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+combine-as-imports = true
+
+[dependency-groups]
+dev = [
+    "mdformat>=1.0.0",
+    "ruff>=0.17.6",
+    "ty>=1.1.0",
+]

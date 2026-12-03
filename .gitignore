@@ -11,3 +11,48 @@ devenv.local.yaml
 
 # Private specifications
 /specs/
+
+# EGM transient artifacts
+concepts_brief.md
+discussion_summary.md
+design_draft.md
+*_report.md
+
+# Linux and editor artifacts
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+*.swp
+*.swo
+
+# Python bytecode and packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+/build/
+/dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# Virtual environments and local settings
+.venv/
+.venv-*/
+venv/
+.env
+
+# Tool caches and test outputs
+.cache/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
