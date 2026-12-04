@@ -12,6 +12,10 @@ devenv.local.yaml
 # Private specifications
 /specs/
 
+# EGM scratch and raw team intake (see AGENTS.md)
+/tmp/egm/
+/tmp/intake/
+
 # EGM transient artifacts
 concepts_brief.md
 discussion_summary.md
