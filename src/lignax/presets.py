@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from lignax import formats
+from lignax.rounding import ste_clipped
 from lignax.spec import (
     Block,
     Block2D,
@@ -13,7 +14,6 @@ from lignax.spec import (
     absmax,
     learned,
     per_channel_linear,
-    ste_clipped,
 )
 
 w4_per_channel = QSpec(

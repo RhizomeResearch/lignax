@@ -73,7 +73,7 @@ class QArray:
     zero_point: Any
     global_scale: Any
     encoding: Encoding
-    compute_dtype: str = "float32"
+    compute_dtype: str
     packed: bool = False
     pad_last: int = 0
 

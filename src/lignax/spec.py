@@ -956,7 +956,6 @@ __all__ = [
     "Encoding",
     "EncodingLayout",
     "Fixed",
-    "GradientEstimator",
     "Granularity",
     "Learned",
     "MinMax",
@@ -975,8 +974,6 @@ __all__ = [
     "per_channel_linear",
     "per_token",
     "scale_to_blocked_view_shape",
-    "ste_clipped",
-    "ste_identity",
     "storage_bits",
     "validate_aux_data_object",
 ]

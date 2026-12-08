@@ -190,12 +190,31 @@ def clip_latent(
     }
 
 
+def _subnormal_safe_extrema(values: Array, *, take_max: bool) -> Array:
+    """Reduce a 1D float32 array in IEEE-754 order without XLA CPU DAZ/FTZ subnormal flushing."""
+    u = jax.lax.bitcast_convert_type(values, jnp.uint32)
+    is_nan = (u & jnp.uint32(0x7FFFFFFF)) > jnp.uint32(0x7F800000)
+    has_nan = jnp.any(is_nan)
+    mag = (u & jnp.uint32(0x7FFFFFFF)).astype(jnp.int32)
+    is_neg = (u & jnp.uint32(0x80000000)) != jnp.uint32(0)
+    ordered = jnp.where(is_neg, -mag, mag)
+    ext = jnp.max(ordered) if take_max else jnp.min(ordered)
+    out_u = jnp.where(
+        ext < jnp.int32(0),
+        jnp.uint32(0x80000000) | (-ext).astype(jnp.uint32),
+        ext.astype(jnp.uint32),
+    )
+    out_f32 = jax.lax.bitcast_convert_type(out_u, jnp.float32)
+    return jnp.where(has_nan, jnp.float32(jnp.nan), out_f32)
+
+
 def quantizer_health(model: Any) -> dict[str, Any]:
     """Pure-JAX JIT-safe quantizer health telemetry across wrapped and standalone quantizers."""
     per_leaf: dict[str, dict[str, Array]] = {}
     leaf_mins: list[Array] = []
     leaf_maxs: list[Array] = []
     leaf_nonfinites: list[Array] = []
+    has_e8m0 = False
     eps_nums: list[Array] = []
     eps_denom = 0
     sat_nums: list[Array] = []
@@ -258,6 +277,7 @@ def quantizer_health(model: Any) -> dict[str, Any]:
                 and q.scale.dtype == jnp.dtype("float8_e8m0fnu")
             ):
                 # Reduce in uint8 code order so XLA CPU DAZ/FTZ does not flush 0x00 (2^-127) to 0.0.
+                has_e8m0 = True
                 u = jax.lax.bitcast_convert_type(q.scale, jnp.uint8)
                 is_nan = u == jnp.uint8(255)
                 has_nan = jnp.any(is_nan)
@@ -321,14 +341,26 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             jnp.zeros((), dtype=jnp.float32)
             if not leaf_mins
             else (
-                leaf_mins[0] if len(leaf_mins) == 1 else jnp.min(jnp.stack(leaf_mins))
+                leaf_mins[0]
+                if len(leaf_mins) == 1
+                else (
+                    _subnormal_safe_extrema(jnp.stack(leaf_mins), take_max=False)
+                    if has_e8m0
+                    else jnp.min(jnp.stack(leaf_mins))
+                )
             )
         ),
         "scale_max": (
             jnp.zeros((), dtype=jnp.float32)
             if not leaf_maxs
             else (
-                leaf_maxs[0] if len(leaf_maxs) == 1 else jnp.max(jnp.stack(leaf_maxs))
+                leaf_maxs[0]
+                if len(leaf_maxs) == 1
+                else (
+                    _subnormal_safe_extrema(jnp.stack(leaf_maxs), take_max=True)
+                    if has_e8m0
+                    else jnp.max(jnp.stack(leaf_maxs))
+                )
             )
         ),
         "scale_at_eps_fraction": (

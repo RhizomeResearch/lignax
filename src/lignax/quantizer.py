@@ -620,17 +620,20 @@ jtu.register_pytree_with_keys(
 Quantizer = DynamicQuantizer | StaticQuantizer | LearnedQuantizer
 
 
+_UNSET_COMPUTE_DTYPE: Any = object()
+
+
 @dataclass(frozen=True, eq=False)
 class FakeQuantized:
     """QAT PyTree node pairing a latent master weight with a quantizer and compute_dtype."""
 
     weight: Any
     quantizer: Any
-    compute_dtype: str = ""
+    compute_dtype: str = _UNSET_COMPUTE_DTYPE
 
     def __post_init__(self) -> None:
         # Default compute_dtype from weight.dtype when omitted while performing zero validation.
-        if self.compute_dtype == "":
+        if self.compute_dtype is _UNSET_COMPUTE_DTYPE:
             dt = _safe_getattr(self.weight, "dtype", None)
             try:
                 name = jnp.dtype(dt).name if dt is not None else "float32"

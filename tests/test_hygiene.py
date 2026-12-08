@@ -433,6 +433,40 @@ class TestTelemetryAndSNR:
         assert bool(jnp.isnan(h_e8m0_nan["scale_max"]))
         assert int(h_e8m0_nan["nonfinite_scale_count"]) == 1
 
+        # 7. Multi-leaf float8_e8m0fnu and mixed float8_e8m0fnu + float32 models preserve 2^-127 under jit
+        s_e8m0_zero = jax.lax.bitcast_convert_type(
+            jnp.zeros((2, 1), dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        sq_e8m0_zero = StaticQuantizer(
+            scale=s_e8m0_zero,
+            zero_point=None,
+            global_scale=None,
+            spec=QSpec(presets.mxfp4.encoding, fixed),
+        )
+        h_multi_zero = jax.jit(quantizer_health)(
+            {"mx0": sq_e8m0_zero, "mx1": sq_e8m0_zero}
+        )
+        assert float(h_multi_zero["scale_min"]) == np.float32(2.0**-127)
+        assert float(h_multi_zero["scale_max"]) == np.float32(2.0**-127)
+
+        sq_f32_neg = StaticQuantizer(
+            scale=jnp.array([[-0.5]], dtype=jnp.float32),
+            zero_point=None,
+            global_scale=None,
+            spec=QSpec(
+                Encoding(formats.get("int8"), (ScaleLevel(Tensor(), "float32", True),)),
+                fixed,
+            ),
+        )
+        h_mixed_neg = jax.jit(quantizer_health)({"mx": sq_e8m0_zero, "f32": sq_f32_neg})
+        assert float(h_mixed_neg["scale_min"]) == pytest.approx(-0.5)
+        assert float(h_mixed_neg["scale_max"]) == np.float32(2.0**-127)
+
+        h_multi_nan = jax.jit(quantizer_health)({"mx": sq_e8m0_zero, "bad": sq_nan})
+        assert bool(jnp.isnan(h_multi_nan["scale_min"]))
+        assert bool(jnp.isnan(h_multi_nan["scale_max"]))
+        assert int(h_multi_nan["nonfinite_scale_count"]) == 1
+
     def test_quantization_snr_precision_stochastic_and_edge_cases(self) -> None:
         key = jax.random.key(10)
         w = jax.random.normal(key, (8, 16), dtype=jnp.float32)

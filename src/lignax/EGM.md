@@ -78,8 +78,9 @@ preserve all six contracts:
 
 - `float8_e8m0fnu` code `0x00` ($2^{-127}$) converts to a float32 subnormal whose arithmetic ops flush to `0.0` on XLA
   CPU worker threads (`MXCSR DAZ=1, FTZ=1`) even under `--xla_cpu_enable_fast_math=false`. In `mode="default"`, decode
-  `float8_e8m0fnu` scales through normal float32 exponent splits (`numerics._decode_e8m0_scale_parts`) and reduce
-  single-level `float8_e8m0fnu` min/max in `uint8` code order (`hygiene.quantizer_health`), without emitting
+  `float8_e8m0fnu` scales through normal float32 exponent splits (`numerics._decode_e8m0_scale_parts`, wrapped in
+  unit-tangent `_mul_primal_only` during `fake_quant`) and reduce single-level `float8_e8m0fnu` min/max in `uint8` code
+  order per leaf plus IEEE-754 integer order across multi-leaf models (`hygiene.quantizer_health`), without emitting
   `bitcast_convert_type` on `float32` or `float8_e4m3fn` scales (or on `float8_e8m0fnu` under
   `export_ops.lowering_context(mode="plain_onnx")`, which guards flushed-zero scales via `jnp.where` instead).
 - `jax.tree_util.treedef_is_leaf(td)` checks `td.num_nodes == 1`, returning `True` for 0-child containers (`{}`, `[]`,

@@ -16,6 +16,7 @@ from lignax import formats, numerics, presets
 from lignax.errors import PartitionedNodeError
 from lignax.packing import deserialise_filter_spec
 from lignax.qarray import QArray, pack_tree, quantize, unpack_tree, validate_sharding
+from lignax.rounding import ste_identity
 from lignax.spec import (
     Block,
     Block2D,
@@ -28,7 +29,6 @@ from lignax.spec import (
     fixed,
     minmax,
     per_channel_linear,
-    ste_identity,
 )
 from tests.conftest import (
     assert_aux_data_allowed,

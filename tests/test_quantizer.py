@@ -164,6 +164,13 @@ class TestQuantizerNodes:
         assert [p[0].name for p, _ in jtu.tree_flatten_with_path(fq)[0]] == ["weight"]
         fq_sq = FakeQuantized(weight=x.astype(jnp.bfloat16), quantizer=sq_sym)
         assert fq_sq.compute_dtype == "bfloat16"
+        assert FakeQuantized(weight=None, quantizer=None).compute_dtype == "float32"
+        assert (
+            FakeQuantized(
+                weight=x.astype(jnp.bfloat16), quantizer=sq_sym, compute_dtype=""
+            ).compute_dtype
+            == ""
+        )
         assert [p[0].name for p, _ in jtu.tree_flatten_with_path(fq_sq)[0]] == [
             "weight",
             "quantizer",
