@@ -11,7 +11,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from lignax.rounding import VALID_ROUNDING_MODES, round_to
+from lignax.rounding import (
+    _canonicalize_zero_f32,
+    _check_real_floating,
+    _hard_clip,
+    _uniform_f32_01,
+    _validate_rounding,
+    round_to,
+)
 
 if TYPE_CHECKING:
     from jax import Array
@@ -157,24 +164,16 @@ class IntFormat:
     def quantize_elements(
         self, x_scaled: Array, rounding: str, key: Array | None
     ) -> Array:
-        if not jnp.issubdtype(
-            x_scaled.dtype, jnp.floating
-        ) or x_scaled.dtype == jnp.dtype("float8_e8m0fnu"):
-            msg = f"x_scaled must have a real floating dtype, got {x_scaled.dtype}"
-            raise TypeError(msg)
+        _check_real_floating(x_scaled, name="x_scaled")
         x_f32 = x_scaled.astype(jnp.float32)
         q = round_to(x_f32, rounding, key=key)
-        qmin = jnp.float32(self.qmin)
-        qmax = jnp.float32(self.qmax)
-        q = jnp.where(q < qmin, qmin, jnp.where(q > qmax, qmax, q))
-        return jnp.where(q == jnp.float32(0.0), jnp.float32(0.0), q)
+        q = _hard_clip(q, jnp.float32(self.qmin), jnp.float32(self.qmax))
+        return _canonicalize_zero_f32(q)
 
     def encode(self, q_float32: Array) -> Array:
         q = q_float32.astype(jnp.float32)
-        qmin = jnp.float32(self.qmin)
-        qmax = jnp.float32(self.qmax)
         q = jnp.where(jnp.isnan(q), jnp.float32(0.0), q)
-        q = jnp.where(q < qmin, qmin, jnp.where(q > qmax, qmax, q))
+        q = _hard_clip(q, jnp.float32(self.qmin), jnp.float32(self.qmax))
         return q.astype(jnp.dtype(self.native_dtype))
 
     def decode(self, codes: Array) -> Array:
@@ -276,17 +275,8 @@ class FloatFormat:
     def quantize_elements(
         self, x_scaled: Array, rounding: str, key: Array | None
     ) -> Array:
-        if not jnp.issubdtype(
-            x_scaled.dtype, jnp.floating
-        ) or x_scaled.dtype == jnp.dtype("float8_e8m0fnu"):
-            msg = f"x_scaled must have a real floating dtype, got {x_scaled.dtype}"
-            raise TypeError(msg)
-        if type(rounding) is not str or rounding not in VALID_ROUNDING_MODES:
-            msg = f"Invalid rounding mode {rounding!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
-            raise ValueError(msg)
-        if rounding == "stochastic" and key is None:
-            msg = "Stochastic rounding requires a non-None PRNG key"
-            raise ValueError(msg)
+        _check_real_floating(x_scaled, name="x_scaled")
+        _validate_rounding(rounding, key)
 
         orig_finite = jnp.isfinite(x_scaled)
         x = x_scaled.astype(jnp.float32)
@@ -336,19 +326,12 @@ class FloatFormat:
         return jnp.where(jnp.isnan(x), x, jnp.where(orig_finite, res, inf_clamped))
 
     def encode(self, q_float32: Array) -> Array:
-        if not jnp.issubdtype(
-            q_float32.dtype, jnp.floating
-        ) or q_float32.dtype == jnp.dtype("float8_e8m0fnu"):
-            msg = f"q_float32 must have a real floating dtype, got {q_float32.dtype}"
-            raise TypeError(msg)
+        _check_real_floating(q_float32, name="q_float32")
         orig_finite = jnp.isfinite(q_float32)
         v = q_float32.astype(jnp.float32)
         qmax = jnp.float32(self.qmax)
-        if not self.has_inf:
-            v = jnp.where(v > qmax, qmax, jnp.where(v < -qmax, -qmax, v))
-        else:
-            finite_clamped = jnp.where(v > qmax, qmax, jnp.where(v < -qmax, -qmax, v))
-            v = jnp.where(orig_finite, finite_clamped, v)
+        clamped = _hard_clip(v, -qmax, qmax)
+        v = clamped if not self.has_inf else jnp.where(orig_finite, clamped, v)
         if not self.has_nan:
             v = jnp.where(jnp.isnan(v), jnp.float32(0.0), v)
         return v.astype(jnp.dtype(self.native_dtype))
@@ -427,11 +410,10 @@ class CodebookFormat:
     def outer_step_width(self) -> float:
         return self.levels[-1] - self.levels[-2]
 
-    def _quantize_to_indices(self, x: Array, rounding: str, key: Array | None) -> Array:
-        lvls = jnp.asarray(self.levels, dtype=jnp.float32)
-        x_clamped = jnp.where(
-            x < lvls[0], lvls[0], jnp.where(x > lvls[-1], lvls[-1], x)
-        )
+    def _quantize_to_indices(
+        self, x: Array, lvls: Array, rounding: str, key: Array | None
+    ) -> Array:
+        x_clamped = _hard_clip(x, lvls[0], lvls[-1])
         hi_idx = jnp.clip(
             jnp.searchsorted(lvls, x_clamped, side="right"), 1, len(self.levels) - 1
         )
@@ -447,8 +429,7 @@ class CodebookFormat:
         if rounding == "floor":
             return jnp.where(x_clamped >= hi_val, hi_idx, lo_idx)
         assert key is not None
-        bits = jax.random.bits(key, x.shape, dtype=jnp.uint32)
-        u = (bits >> jnp.uint32(9)).astype(jnp.float32) * jnp.float32(2.0**-23)
+        u = _uniform_f32_01(key, x.shape)
         span = hi_val - lo_val
         p = jnp.where(
             jnp.isinf(span),
@@ -461,28 +442,20 @@ class CodebookFormat:
     def quantize_elements(
         self, x_scaled: Array, rounding: str, key: Array | None
     ) -> Array:
-        if not jnp.issubdtype(
-            x_scaled.dtype, jnp.floating
-        ) or x_scaled.dtype == jnp.dtype("float8_e8m0fnu"):
-            msg = f"x_scaled must have a real floating dtype, got {x_scaled.dtype}"
-            raise TypeError(msg)
-        if type(rounding) is not str or rounding not in VALID_ROUNDING_MODES:
-            msg = f"Invalid rounding mode {rounding!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
-            raise ValueError(msg)
-        if rounding == "stochastic" and key is None:
-            msg = "Stochastic rounding requires a non-None PRNG key"
-            raise ValueError(msg)
+        _check_real_floating(x_scaled, name="x_scaled")
+        _validate_rounding(rounding, key)
         x = x_scaled.astype(jnp.float32)
         lvls = jnp.asarray(self.levels, dtype=jnp.float32)
-        idx = self._quantize_to_indices(x, rounding, key)
+        idx = self._quantize_to_indices(x, lvls, rounding, key)
         q = lvls[idx]
         q = jnp.where(jnp.isnan(x), x, q)
-        return jnp.where(q == jnp.float32(0.0), jnp.float32(0.0), q)
+        return _canonicalize_zero_f32(q)
 
     def encode(self, q_float32: Array) -> Array:
         x = q_float32.astype(jnp.float32)
         x = jnp.where(jnp.isnan(x), jnp.float32(0.0), x)
-        idx = self._quantize_to_indices(x, "nearest", None)
+        lvls = jnp.asarray(self.levels, dtype=jnp.float32)
+        idx = self._quantize_to_indices(x, lvls, "nearest", None)
         return idx.astype(jnp.dtype(self.native_dtype))
 
     def decode(self, codes: Array) -> Array:
@@ -498,19 +471,19 @@ class CodebookFormat:
 # ---------------------------------------------------------------------------
 
 
-def _int_from_descriptor(d: dict[str, Any]) -> IntFormat:
-    expected = {"kind", "bits", "signed", "narrow"}
+def _require_format_keys(d: dict[str, Any], expected: set[str], label: str) -> None:
     if set(d.keys()) != expected:
-        msg = f"IntFormat descriptor must have exact keys {sorted(expected)}, got {sorted(d.keys())}"
+        msg = f"{label} descriptor must have exact keys {sorted(expected)}, got {sorted(d.keys())}"
         raise ValueError(msg)
+
+
+def _int_from_descriptor(d: dict[str, Any]) -> IntFormat:
+    _require_format_keys(d, {"kind", "bits", "signed", "narrow"}, "IntFormat")
     return IntFormat(bits=d["bits"], signed=d["signed"], narrow=d["narrow"])
 
 
 def _float_from_descriptor(d: dict[str, Any]) -> FloatFormat:
-    expected = {"kind", "name"}
-    if set(d.keys()) != expected:
-        msg = f"FloatFormat descriptor must have exact keys {sorted(expected)}, got {sorted(d.keys())}"
-        raise ValueError(msg)
+    _require_format_keys(d, {"kind", "name"}, "FloatFormat")
     name = d["name"]
     if type(name) is not str or name not in _BUILTIN_FLOAT_FORMATS:
         msg = f"Unknown FloatFormat name {name!r}"
@@ -519,10 +492,7 @@ def _float_from_descriptor(d: dict[str, Any]) -> FloatFormat:
 
 
 def _codebook_from_descriptor(d: dict[str, Any]) -> CodebookFormat:
-    expected = {"kind", "name", "levels"}
-    if set(d.keys()) != expected:
-        msg = f"CodebookFormat descriptor must have exact keys {sorted(expected)}, got {sorted(d.keys())}"
-        raise ValueError(msg)
+    _require_format_keys(d, {"kind", "name", "levels"}, "CodebookFormat")
     levels = d["levels"]
     if not isinstance(levels, (list, tuple)):
         msg = "CodebookFormat descriptor 'levels' must be a list or tuple"
@@ -538,6 +508,10 @@ for _bits in sorted(ALLOWED_INT_BITS):
     _BUILTIN_INT_FORMATS[_signed_full.name] = _signed_full
     _BUILTIN_INT_FORMATS[_signed_narrow.name] = _signed_narrow
     _BUILTIN_INT_FORMATS[_unsigned.name] = _unsigned
+
+_BUILTIN_INT_BY_DTYPE_AND_BOUNDS: dict[tuple[str, float, float], IntFormat] = {
+    (fmt.native_dtype, fmt.qmin, fmt.qmax): fmt for fmt in _BUILTIN_INT_FORMATS.values()
+}
 
 _BUILTIN_FLOAT_FORMATS: dict[str, FloatFormat] = {
     "fp8_e4m3fn": FloatFormat(
@@ -668,12 +642,9 @@ def from_native_dtype(
         )
         raise ValueError(msg)
 
-    for fmt in _BUILTIN_INT_FORMATS.values():
-        if fmt.native_dtype == native_dtype and (fmt.qmin, fmt.qmax) == (
-            qmin_f,
-            qmax_f,
-        ):
-            return fmt
+    matched_int = _BUILTIN_INT_BY_DTYPE_AND_BOUNDS.get((native_dtype, qmin_f, qmax_f))
+    if matched_int is not None:
+        return matched_int
     msg = f"No built-in IntFormat matches native_dtype={native_dtype!r} with bounds ({qmin_f}, {qmax_f})"
     raise ValueError(msg)
 

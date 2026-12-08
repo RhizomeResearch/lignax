@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 import fnmatch
-import functools
 import hashlib
 import struct
 from typing import TYPE_CHECKING, Any
@@ -12,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
+import numpy as np
 
 from lignax.errors import format_key_path as key_path_to_str
 from lignax.qarray import QArray
@@ -21,6 +21,7 @@ from lignax.quantizer import (
     LearnedQuantizer,
     StaticQuantizer,
 )
+from lignax.rounding import _is_real_float_dtype
 
 if TYPE_CHECKING:
     from jax import Array
@@ -34,6 +35,15 @@ ATOMIC_NODE_TYPES: tuple[type[Any], ...] = (
 )
 
 _LEAF_TREEDEF = jtu.tree_structure(0)
+_EXACT_DIRECT_LEAF_TYPES: tuple[type[Any], ...] = (
+    jax.ShapeDtypeStruct,
+    np.ndarray,
+    int,
+    float,
+    bool,
+    str,
+    bytes,
+)
 
 
 def is_atomic_node(node: Any) -> bool:
@@ -41,10 +51,30 @@ def is_atomic_node(node: Any) -> bool:
     return isinstance(node, ATOMIC_NODE_TYPES)
 
 
+def _is_direct_leaf(node: Any) -> bool:
+    return (
+        node is None
+        or is_atomic_node(node)
+        or isinstance(node, (jax.Array, np.generic))
+        or type(node) in _EXACT_DIRECT_LEAF_TYPES
+    )
+
+
+def _is_real_float_leaf(leaf: Any, *, allow_abstract: bool = True) -> bool:
+    allowed: tuple[type[Any], ...] = (
+        (jax.Array, jax.ShapeDtypeStruct, np.ndarray)
+        if allow_abstract
+        else (jax.Array, np.ndarray)
+    )
+    return isinstance(leaf, allowed) and _is_real_float_dtype(leaf.dtype)
+
+
 def split_unescaped_dots(text: str) -> tuple[str, ...]:
     """Split ``text`` only on unescaped ``.`` separators."""
     if text == "":
         return ()
+    if "\\" not in text:
+        return tuple(text.split("."))
     segments: list[str] = []
     buf: list[str] = []
     i = 0
@@ -66,6 +96,14 @@ def split_unescaped_dots(text: str) -> tuple[str, ...]:
     return tuple(segments)
 
 
+def _segment_matches(seg: str, pseg: str) -> bool:
+    if pseg == "*":
+        return True
+    if "*" in pseg or "?" in pseg or "[" in pseg:
+        return fnmatch.fnmatchcase(seg, pseg)
+    return seg == pseg
+
+
 def match_glob(path: str, pattern: str) -> bool:
     """Segment-aware glob matching splitting only on unescaped dots.
 
@@ -74,27 +112,29 @@ def match_glob(path: str, pattern: str) -> bool:
     """
     path_segs = split_unescaped_dots(path)
     pat_segs = split_unescaped_dots(pattern)
-
-    @functools.cache
-    def _dp(pi: int, si: int) -> bool:
-        if pi == len(pat_segs):
-            return si == len(path_segs)
-        pseg = pat_segs[pi]
-        if pseg == "**":
-            if _dp(pi + 1, si):
-                return True
-            if si < len(path_segs):
-                return _dp(pi, si + 1)
+    m = len(pat_segs)
+    n = len(path_segs)
+    pi = 0
+    si = 0
+    star_pi = -1
+    star_si = -1
+    while si < n:
+        if pi < m and pat_segs[pi] == "**":
+            star_pi = pi
+            star_si = si
+            pi += 1
+        elif pi < m and _segment_matches(path_segs[si], pat_segs[pi]):
+            pi += 1
+            si += 1
+        elif star_pi != -1:
+            star_si += 1
+            si = star_si
+            pi = star_pi + 1
+        else:
             return False
-        if si == len(path_segs):
-            return False
-        if pseg == "*":
-            return _dp(pi + 1, si + 1)
-        if fnmatch.fnmatchcase(path_segs[si], pseg):
-            return _dp(pi + 1, si + 1)
-        return False
-
-    return _dp(0, 0)
+    while pi < m and pat_segs[pi] == "**":
+        pi += 1
+    return pi == m
 
 
 def iter_tree_leaves(
@@ -103,22 +143,25 @@ def iter_tree_leaves(
     """Walk a PyTree one level at a time, treating Layer 2 nodes as atomic and tracking ancestors."""
 
     def _walk(
-        node: Any, key_path: tuple[Any, ...], ancestors: tuple[Any, ...]
+        node: Any, key_path: tuple[Any, ...], path: str, ancestors: tuple[Any, ...]
     ) -> Iterator[tuple[tuple[Any, ...], str, Any, tuple[Any, ...]]]:
-        if is_atomic_node(node) or node is None:
-            yield key_path, key_path_to_str(key_path), node, ancestors
+        if _is_direct_leaf(node):
+            yield key_path, path, node, ancestors
             return
         children_with_path, treedef = jtu.tree_flatten_with_path(
             node, is_leaf=lambda x: x is not node
         )
         if treedef == _LEAF_TREEDEF:
-            yield key_path, key_path_to_str(key_path), node, ancestors
+            yield key_path, path, node, ancestors
             return
         next_ancestors = (*ancestors, node)
+        has_prefix = bool(key_path)
         for sub_kp, child in children_with_path:
-            yield from _walk(child, (*key_path, *sub_kp), next_ancestors)
+            sub_str = key_path_to_str(sub_kp)
+            child_path = f"{path}.{sub_str}" if has_prefix else sub_str
+            yield from _walk(child, (*key_path, *sub_kp), child_path, next_ancestors)
 
-    yield from _walk(tree, (), ())
+    yield from _walk(tree, (), "", ())
 
 
 def map_tree_leaves(
@@ -128,37 +171,52 @@ def map_tree_leaves(
     """Single-level recursive PyTree rewrite preserving structure (including empty containers) and atomic Layer 2 nodes."""
 
     def _rewrite(
-        node: Any, key_path: tuple[Any, ...], ancestors: tuple[Any, ...]
+        node: Any, key_path: tuple[Any, ...], path: str, ancestors: tuple[Any, ...]
     ) -> Any:
-        if is_atomic_node(node) or node is None:
-            return fn(key_path, key_path_to_str(key_path), node, ancestors)
+        if _is_direct_leaf(node):
+            return fn(key_path, path, node, ancestors)
         children_with_path, treedef = jtu.tree_flatten_with_path(
             node, is_leaf=lambda x: x is not node
         )
         if treedef == _LEAF_TREEDEF:
-            return fn(key_path, key_path_to_str(key_path), node, ancestors)
+            return fn(key_path, path, node, ancestors)
         next_ancestors = (*ancestors, node)
+        has_prefix = bool(key_path)
         new_children = [
-            _rewrite(child, (*key_path, *sub_kp), next_ancestors)
+            _rewrite(
+                child,
+                (*key_path, *sub_kp),
+                f"{path}.{key_path_to_str(sub_kp)}"
+                if has_prefix
+                else key_path_to_str(sub_kp),
+                next_ancestors,
+            )
             for sub_kp, child in children_with_path
         ]
         return jtu.tree_unflatten(treedef, new_children)
 
-    return _rewrite(tree, (), ())
+    return _rewrite(tree, (), "", ())
+
+
+def _validate_axis_tuple(axes: Any, *, prefix: str, str_hint: str) -> tuple[str, ...]:
+    if isinstance(axes, str):
+        msg = f"{prefix} {str_hint}, not a bare str"
+        raise TypeError(msg)
+    if not isinstance(axes, tuple) or not all(isinstance(ax, str) for ax in axes):
+        msg = f"{prefix} a tuple[str, ...], got {axes!r}"
+        raise TypeError(msg)
+    return axes
 
 
 def validate_partition_axes_arg(partition_axes: Any) -> None:
     """Eagerly validate non-callable partition_axes arguments."""
     if partition_axes is None or callable(partition_axes):
         return
-    if isinstance(partition_axes, str):
-        msg = "partition_axes must be a tuple of axis names or a callable returning one, not a bare str"
-        raise TypeError(msg)
-    if not isinstance(partition_axes, tuple) or not all(
-        isinstance(ax, str) for ax in partition_axes
-    ):
-        msg = f"partition_axes must be a tuple[str, ...], got {partition_axes!r}"
-        raise TypeError(msg)
+    _validate_axis_tuple(
+        partition_axes,
+        prefix="partition_axes must be",
+        str_hint="a tuple of axis names or a callable returning one",
+    )
 
 
 def derive_leaf_key(
@@ -185,15 +243,11 @@ def derive_leaf_key(
 
     if partition_axes is not None:
         if callable(partition_axes):
-            axes = partition_axes(canonical_path, weight)
-            if isinstance(axes, str):
-                msg = "partition_axes selector must return a tuple of axis names, not a bare str"
-                raise TypeError(msg)
-            if not isinstance(axes, tuple) or not all(
-                isinstance(ax, str) for ax in axes
-            ):
-                msg = f"partition_axes selector must return a tuple[str, ...], got {axes!r}"
-                raise TypeError(msg)
+            axes = _validate_axis_tuple(
+                partition_axes(canonical_path, weight),
+                prefix="partition_axes selector must return",
+                str_hint="a tuple of axis names",
+            )
         else:
             axes = partition_axes
         for ax in axes:

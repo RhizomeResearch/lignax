@@ -8,7 +8,7 @@ import hashlib
 import importlib.metadata
 import json
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import jax
 import jax.core
@@ -16,7 +16,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from lignax.errors import PlanCompatibilityError
-from lignax.paths import iter_tree_leaves, map_tree_leaves, match_glob
+from lignax.paths import (
+    _is_real_float_leaf,
+    iter_tree_leaves,
+    map_tree_leaves,
+    match_glob,
+)
 from lignax.qarray import QArray
 from lignax.quantizer import (
     DynamicQuantizer,
@@ -27,6 +32,7 @@ from lignax.quantizer import (
 from lignax.spec import (
     Encoding,
     QSpec,
+    _require_exact_keys,
     normalize_float_dtype_name,
     storage_bits,
 )
@@ -45,14 +51,6 @@ def _default_lignax_version() -> str:
 
 def _cls_qualname(cls: type[Any]) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
-
-
-def _require_exact_keys(d: Any, expected: set[str], label: str) -> dict[str, Any]:
-    if not isinstance(d, dict) or set(d.keys()) != expected:
-        got = sorted(d.keys()) if isinstance(d, dict) else type(d).__name__
-        msg = f"Invalid {label} keys: expected {sorted(expected)}, got {got}"
-        raise ValueError(msg)
-    return d
 
 
 def _require_nonneg_int(val: Any, name: str) -> int:
@@ -82,10 +80,26 @@ def _ancestors_match_qualname(ancestors: tuple[Any, ...], qualname: str) -> bool
 # ---------------------------------------------------------------------------
 
 
+class _BasePredicate:
+    _kind: ClassVar[str]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> Self:
+        pred = _predicate_from_dict(d, _depth=0)
+        if not isinstance(pred, cls):
+            msg = (
+                f"Expected {cls.__name__} descriptor (kind={cls._kind!r}), "
+                f"got {type(pred).__name__}"
+            )
+            raise ValueError(msg)  # noqa: TRY004
+        return pred
+
+
 @dataclass(frozen=True)
-class Pattern:
+class Pattern(_BasePredicate):
     """Segment-aware glob predicate over canonical leaf paths."""
 
+    _kind: ClassVar[str] = "pattern"
     glob: str
 
     def __post_init__(self) -> None:
@@ -102,19 +116,12 @@ class Pattern:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "pattern", "glob": self.glob}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Pattern:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected Pattern descriptor (kind='pattern'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
-
 
 @dataclass(frozen=True)
-class TypeQualname:
+class TypeQualname(_BasePredicate):
     """MRO qualname predicate over enclosing PyTree ancestors (no dynamic imports)."""
 
+    _kind: ClassVar[str] = "type_qualname"
     qualname: str
 
     def __post_init__(self) -> None:
@@ -129,19 +136,12 @@ class TypeQualname:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "type_qualname", "qualname": self.qualname}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> TypeQualname:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected TypeQualname descriptor (kind='type_qualname'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
-
 
 @dataclass(frozen=True)
-class MinNdim:
+class MinNdim(_BasePredicate):
     """Minimum tensor rank predicate."""
 
+    _kind: ClassVar[str] = "min_ndim"
     value: int
 
     def __post_init__(self) -> None:
@@ -156,19 +156,12 @@ class MinNdim:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "min_ndim", "value": self.value}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> MinNdim:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected MinNdim descriptor (kind='min_ndim'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
-
 
 @dataclass(frozen=True)
-class MaxNdim:
+class MaxNdim(_BasePredicate):
     """Maximum tensor rank predicate."""
 
+    _kind: ClassVar[str] = "max_ndim"
     value: int
 
     def __post_init__(self) -> None:
@@ -183,19 +176,12 @@ class MaxNdim:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "max_ndim", "value": self.value}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> MaxNdim:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected MaxNdim descriptor (kind='max_ndim'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
-
 
 @dataclass(frozen=True)
-class MinSize:
+class MinSize(_BasePredicate):
     """Minimum tensor element count predicate."""
 
+    _kind: ClassVar[str] = "min_size"
     value: int
 
     def __post_init__(self) -> None:
@@ -209,14 +195,6 @@ class MinSize:
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "min_size", "value": self.value}
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> MinSize:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected MinSize descriptor (kind='min_size'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
 
 
 def _validate_predicates_seq(predicates: Any, label: str) -> tuple[LeafPredicate, ...]:
@@ -232,9 +210,10 @@ def _validate_predicates_seq(predicates: Any, label: str) -> tuple[LeafPredicate
 
 
 @dataclass(frozen=True)
-class And:
+class And(_BasePredicate):
     """Logical conjunction over declarative leaf predicates."""
 
+    _kind: ClassVar[str] = "and"
     predicates: tuple[LeafPredicate, ...]
 
     def __post_init__(self) -> None:
@@ -250,19 +229,12 @@ class And:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "and", "predicates": [p.to_dict() for p in self.predicates]}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> And:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected And descriptor (kind='and'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
-
 
 @dataclass(frozen=True)
-class Or:
+class Or(_BasePredicate):
     """Logical disjunction over declarative leaf predicates."""
 
+    _kind: ClassVar[str] = "or"
     predicates: tuple[LeafPredicate, ...]
 
     def __post_init__(self) -> None:
@@ -278,19 +250,12 @@ class Or:
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "or", "predicates": [p.to_dict() for p in self.predicates]}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Or:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected Or descriptor (kind='or'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
-
 
 @dataclass(frozen=True)
-class Not:
+class Not(_BasePredicate):
     """Logical negation over a declarative leaf predicate."""
 
+    _kind: ClassVar[str] = "not"
     predicate: LeafPredicate
 
     def __post_init__(self) -> None:
@@ -305,14 +270,6 @@ class Not:
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "not", "predicate": self.predicate.to_dict()}
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Not:
-        pred = _predicate_from_dict(d, _depth=0)
-        if not isinstance(pred, cls):
-            msg = f"Expected Not descriptor (kind='not'), got {type(pred).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
-        return pred
 
 
 LeafPredicate = Pattern | TypeQualname | MinNdim | MaxNdim | MinSize | And | Or | Not
@@ -739,14 +696,6 @@ class PlanReport:
 # ---------------------------------------------------------------------------
 
 
-def _is_plain_real_float_leaf(leaf: Any) -> bool:
-    if not isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct, np.ndarray)):
-        return False
-    return bool(jnp.issubdtype(leaf.dtype, jnp.floating)) and leaf.dtype != jnp.dtype(
-        "float8_e8m0fnu"
-    )
-
-
 def _existing_atomic_entry(leaf: FakeQuantized | QArray, *, path: str) -> ManifestEntry:
     leaf._check_integrity(path=path)
     if isinstance(leaf, QArray):
@@ -769,7 +718,7 @@ def _classify_leaf_for_plan(leaf: Any, *, path: str) -> tuple[str, tuple[int, ..
         return "non_float", ()
     if isinstance(leaf, DynamicQuantizer):
         return "non_float", ()
-    if _is_plain_real_float_leaf(leaf):
+    if _is_real_float_leaf(leaf):
         return "float", tuple(leaf.shape)
     return "non_float", ()
 
@@ -785,6 +734,55 @@ def _match_first_rule(
         if rule.matches(path, leaf, shape, ancestors):
             return idx, rule
     return None, None
+
+
+def _evaluate_plan_matches(
+    model: Any,
+    plan: QuantPlan,
+    *,
+    on_match: Callable[[str, Any, tuple[int, ...], QSpec], None],
+    on_existing: Callable[[str, FakeQuantized | QArray], None] | None = None,
+) -> None:
+    """Evaluate first-match-wins QuantPlan rules, rejecting double-quantization and dead required rules."""
+    win_counts = [0] * len(plan.rules)
+    for _kp, path, leaf, ancestors in iter_tree_leaves(model):
+        kind, shape = _classify_leaf_for_plan(leaf, path=path)
+        if kind == "non_float":
+            continue
+
+        winner_idx, winner_rule = _match_first_rule(plan, path, leaf, shape, ancestors)
+        if winner_idx is not None:
+            win_counts[winner_idx] += 1
+
+        if kind in ("qarray", "fake_quantized"):
+            has_quant_target = (winner_rule is not None and not winner_rule.skip) or (
+                winner_rule is None and plan.default is not None
+            )
+            if has_quant_target:
+                msg = f"Cannot double-quantize existing {type(leaf).__name__} at path {path!r}"
+                raise ValueError(msg)
+            if on_existing is not None:
+                on_existing(path, leaf)
+            continue
+
+        if winner_rule is not None:
+            if winner_rule.skip:
+                continue
+            assert winner_rule.spec is not None
+            chosen_spec = winner_rule.spec
+        elif plan.default is not None:
+            chosen_spec = plan.default
+        else:
+            continue
+
+        on_match(path, leaf, shape, chosen_spec)
+
+    dead_required = [
+        i for i, r in enumerate(plan.rules) if not r.allow_empty and win_counts[i] == 0
+    ]
+    if dead_required:
+        msg = f"QuantPlan rules matched zero leaves (set allow_empty=True if intentional): {dead_required}"
+        raise ValueError(msg)
 
 
 def explain(model: Any, plan: QuantPlan, *, check_values: bool = False) -> PlanReport:
@@ -926,39 +924,14 @@ def compile_plan(
         None if compute_dtype is None else normalize_float_dtype_name(compute_dtype)
     )
 
-    win_counts = [0] * len(plan.rules)
     entries: dict[str, ManifestEntry] = {}
 
-    for _kp, path, leaf, ancestors in iter_tree_leaves(model):
-        kind, shape = _classify_leaf_for_plan(leaf, path=path)
-        if kind == "non_float":
-            continue
+    def _record_existing(path: str, leaf: FakeQuantized | QArray) -> None:
+        entries[path] = _existing_atomic_entry(leaf, path=path)
 
-        winner_idx, winner_rule = _match_first_rule(plan, path, leaf, shape, ancestors)
-        if winner_idx is not None:
-            win_counts[winner_idx] += 1
-
-        if kind in ("qarray", "fake_quantized"):
-            has_quant_target = (winner_rule is not None and not winner_rule.skip) or (
-                winner_rule is None and plan.default is not None
-            )
-            if has_quant_target:
-                msg = f"Cannot double-quantize existing {type(leaf).__name__} at path {path!r}"
-                raise ValueError(msg)
-            entries[path] = _existing_atomic_entry(leaf, path=path)
-            continue
-
-        chosen_spec: QSpec | None
-        if winner_rule is not None:
-            if winner_rule.skip:
-                continue
-            chosen_spec = winner_rule.spec
-        else:
-            chosen_spec = plan.default
-
-        if chosen_spec is None:
-            continue
-
+    def _record_match(
+        path: str, leaf: Any, shape: tuple[int, ...], chosen_spec: QSpec
+    ) -> None:
         eff_cd = (
             normalize_float_dtype_name(leaf.dtype)
             if override_cd is None
@@ -969,13 +942,9 @@ def compile_plan(
             encoding=chosen_spec.encoding, logical_shape=shape, compute_dtype=eff_cd
         )
 
-    dead_required = [
-        i for i, r in enumerate(plan.rules) if not r.allow_empty and win_counts[i] == 0
-    ]
-    if dead_required:
-        msg = f"QuantPlan rules matched zero leaves (set allow_empty=True if intentional): {dead_required}"
-        raise ValueError(msg)
-
+    _evaluate_plan_matches(
+        model, plan, on_match=_record_match, on_existing=_record_existing
+    )
     return PlanManifest(entries=entries)
 
 
@@ -1035,7 +1004,7 @@ def verify_plan_compatibility(
             missing_paths.append(path)
             continue
         leaf = model_leaves[path]
-        if not _is_plain_real_float_leaf(leaf):
+        if not _is_real_float_leaf(leaf):
             actual = str(getattr(leaf, "dtype", type(leaf).__name__))
             invalid_dtype_paths[path] = actual
             continue
@@ -1084,45 +1053,14 @@ def apply_plan(
         return map_tree_leaves(model, _apply_manifest)
 
     if isinstance(plan_or_manifest, QuantPlan):
-        win_counts = [0] * len(plan_or_manifest.rules)
         matched_specs: dict[str, QSpec] = {}
 
-        for _kp, path, leaf, ancestors in iter_tree_leaves(model):
-            kind, shape = _classify_leaf_for_plan(leaf, path=path)
-            if kind == "non_float":
-                continue
+        def _collect_spec(
+            path: str, _leaf: Any, _shape: tuple[int, ...], chosen_spec: QSpec
+        ) -> None:
+            matched_specs[path] = chosen_spec
 
-            winner_idx, winner_rule = _match_first_rule(
-                plan_or_manifest, path, leaf, shape, ancestors
-            )
-            if winner_idx is not None:
-                win_counts[winner_idx] += 1
-
-            if kind in ("qarray", "fake_quantized"):
-                has_quant_target = (
-                    winner_rule is not None and not winner_rule.skip
-                ) or (winner_rule is None and plan_or_manifest.default is not None)
-                if has_quant_target:
-                    msg = f"Cannot double-quantize existing {type(leaf).__name__} at path {path!r}"
-                    raise ValueError(msg)
-                continue
-
-            if winner_rule is not None:
-                if winner_rule.skip:
-                    continue
-                assert winner_rule.spec is not None
-                matched_specs[path] = winner_rule.spec
-            elif plan_or_manifest.default is not None:
-                matched_specs[path] = plan_or_manifest.default
-
-        dead_required = [
-            i
-            for i, r in enumerate(plan_or_manifest.rules)
-            if not r.allow_empty and win_counts[i] == 0
-        ]
-        if dead_required:
-            msg = f"QuantPlan rules matched zero leaves (set allow_empty=True if intentional): {dead_required}"
-            raise ValueError(msg)
+        _evaluate_plan_matches(model, plan_or_manifest, on_match=_collect_spec)
 
         def _apply_qplan(
             _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]

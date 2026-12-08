@@ -24,6 +24,7 @@ from lignax import (
     MinSize,
     Not,
     Or,
+    PartitionedNodeError,
     Pattern,
     PlanCompatibilityError,
     PlanManifest,
@@ -62,7 +63,13 @@ from lignax import (
     unpack_tree,
     verify_plan_compatibility,
 )
-from lignax.paths import derive_leaf_key, key_path_to_str, match_glob
+from lignax.paths import (
+    derive_leaf_key,
+    iter_tree_leaves,
+    key_path_to_str,
+    map_tree_leaves,
+    match_glob,
+)
 from tests.conftest import (
     FlattenedContainer,
     MockConv2d,
@@ -119,6 +126,37 @@ class TestPathCodecGlobsAndPlanSerialization:
         assert match_glob("", "**")
         assert match_glob("", "")
         assert not match_glob("", "*")
+        # Multi-** backtracking, trailing **, escaped dots with **, and fnmatch bracket semantics
+        assert match_glob("a.b.b.c", "a.**.b.**.c")
+        assert match_glob("a.x.b.y.b.z", "a.**.b.z")
+        assert not match_glob("a.x.b.y.c", "a.**.b.z")
+        assert match_glob("a.b.c", "a.**")
+        assert match_glob("a", "a.**")
+        assert match_glob("a\\.b.mid.c", "a\\.b.**.c")
+        assert match_glob("a", "[a]")
+        assert not match_glob("[a]", "[a]")
+
+        # Incremental path encoding matches key_path_to_str even for empty GetAttrKey("")
+        class _EmptyAttrBox:
+            def __init__(self, child: Any) -> None:
+                self.child = child
+
+        jtu.register_pytree_with_keys(
+            _EmptyAttrBox,
+            lambda n: ([(jtu.GetAttrKey(""), n.child)], None),
+            lambda _aux, cs: _EmptyAttrBox(next(iter(cs))),
+            lambda n: ([n.child], None),
+        )
+        box = _EmptyAttrBox({"w": jnp.ones((2,), dtype=jnp.float32)})
+        walked = list(iter_tree_leaves(box))
+        assert len(walked) == 1
+        kp, path, _leaf, _anc = walked[0]
+        assert path == key_path_to_str(kp) == ".w"
+        mapped_paths: list[str] = []
+        map_tree_leaves(
+            box, lambda _kp, p, leaf, _anc: (mapped_paths.append(p), leaf)[1]
+        )
+        assert mapped_paths == [".w"]
 
     def test_recursive_ancestors_nested_wrappers_and_plan_json_roundtrip(self) -> None:
         linear_qn = f"{MockLinear.__module__}.{MockLinear.__qualname__}"
@@ -604,6 +642,25 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
             with pytest.raises(ValueError, match="matched zero leaves"):
                 fn()
 
+        # Standalone StaticQuantizer passes through resolve/strip and enforces Whole-Node Integrity
+        sq_standalone = StaticQuantizer.from_parts(
+            jnp.ones((1, 1), dtype=jnp.float32),
+            QSpec(presets.a8_per_tensor.encoding, fixed),
+            target_shape=(4, 4),
+        )
+        assert resolve({"sq": sq_standalone})["sq"] is sq_standalone
+        assert strip({"sq": sq_standalone})["sq"] is sq_standalone
+        sq_part = StaticQuantizer(
+            scale=None,
+            zero_point=None,
+            global_scale=None,
+            spec=QSpec(presets.a8_per_tensor.encoding, fixed),
+        )
+        with pytest.raises(PartitionedNodeError):
+            resolve({"sq": sq_part})
+        with pytest.raises(PartitionedNodeError):
+            strip({"sq": sq_part})
+
         # strip rejects QArray with TypeError
         q_leaf = quantize(jnp.ones((4, 4), dtype=jnp.float32), presets.a8_per_tensor)
         with pytest.raises(TypeError, match="Cannot strip QArray"):
@@ -645,7 +702,7 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
                         formats.get("uint4"),
                         (ScaleLevel(per_channel_linear(), "float32", False),),
                     ),
-                    presets.w8_per_channel.range if False else lignax.minmax,
+                    lignax.minmax,
                 ),
             ),
             (
@@ -783,6 +840,17 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         )
         with pytest.raises(ValueError, match="qkv.weight"):
             resolve(qat_stacked)
+        # Multiple stochastic leaves report every offending path when key=None
+        multi_st = prepare(
+            {
+                "a": jnp.ones((4, 4), dtype=jnp.float32),
+                "b": jnp.ones((4, 4), dtype=jnp.float32),
+            },
+            QuantPlan([Rule(pattern="*", spec=spec_st)]),
+        )
+        with pytest.raises(ValueError) as multi_st_exc:
+            resolve(multi_st)
+        assert "['a', 'b']" in str(multi_st_exc.value)
         with pytest.raises(TypeError, match="not a bare str"):
             resolve(qat_stacked, key=k_typed, partition_axes="dp")  # ty: ignore[invalid-argument-type]
         with pytest.raises(TypeError, match="not a bare str"):
@@ -940,13 +1008,15 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         with pytest.raises(ValueError, match="non-negative int"):
             decay_mask(params, min_ndim=-1)
 
-        # Empty containers ({}, [], (), 0-child custom PyTree), float8_e8m0fnu, and typed PRNG key leaves
+        # Empty containers ({}, [], (), 0-child custom PyTree), unregistered object leaf, float8_e8m0fnu, and PRNG key
         prng_key = jax.random.key(0)
+        opaque = object()
         empty_and_e8m0 = {
             "empty_dict": {},
             "empty_list": [],
             "empty_tuple": (),
             "empty_custom": FlattenedContainer(()),
+            "opaque": opaque,
             "e8m0_scale": jnp.ones((4,), dtype=jnp.float8_e8m0fnu),
             "rng": prng_key,
             "w": jnp.ones((4, 8), dtype=jnp.float32),
@@ -956,11 +1026,13 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         assert r_ec["empty_list"] == []
         assert r_ec["empty_tuple"] == ()
         assert isinstance(r_ec["empty_custom"], FlattenedContainer)
+        assert r_ec["opaque"] is None
         assert r_ec["e8m0_scale"] is None
         assert r_ec["rng"] is None
         tm_ec = trainable_mask(empty_and_e8m0)
         assert (
             tm_ec["empty_dict"] == {}
+            and tm_ec["opaque"] is False
             and tm_ec["e8m0_scale"] is False
             and tm_ec["rng"] is False
         )
@@ -968,17 +1040,22 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         dm_ec = decay_mask(empty_and_e8m0)
         assert (
             dm_ec["empty_dict"] == {}
+            and dm_ec["opaque"] is False
             and dm_ec["e8m0_scale"] is False
             and dm_ec["rng"] is False
         )
         assert dm_ec["w"] is True
         ec_plan = QuantPlan([Rule(pattern="w", spec=presets.w8_per_channel)])
         rep_ec = explain(empty_and_e8m0, ec_plan)
-        assert rep_ec.skipped_non_float == ("e8m0_scale", "rng")
+        assert rep_ec.skipped_non_float == ("e8m0_scale", "opaque", "rng")
         man_ec = compile_plan(empty_and_e8m0, ec_plan)
         assert list(man_ec.entries.keys()) == ["w"]
         prep_ec = prepare(empty_and_e8m0, ec_plan)
-        assert prep_ec["empty_dict"] == {} and isinstance(prep_ec["w"], FakeQuantized)
+        assert (
+            prep_ec["empty_dict"] == {}
+            and prep_ec["opaque"] is opaque
+            and isinstance(prep_ec["w"], FakeQuantized)
+        )
         pt_ec = prepared_template(
             {
                 "rng": jax.ShapeDtypeStruct(prng_key.shape, prng_key.dtype),

@@ -49,28 +49,10 @@ from lignax.spec import (
 )
 from tests.conftest import (
     assert_aux_data_allowed,
+    assert_bitwise_equal as _assert_f32_bitwise_equal,
     ref_onnx_dequantize_linear,
     ref_onnx_quantize_linear,
 )
-
-
-def _assert_f32_bitwise_equal(
-    actual: jax.Array, expected: jax.Array | np.ndarray
-) -> None:
-    a = np.asarray(actual)
-    b = np.asarray(expected)
-    assert a.dtype == b.dtype
-    assert a.shape == b.shape
-    a_f32 = a.astype(np.float32) if a.dtype != np.float32 else a
-    b_f32 = b.astype(np.float32) if b.dtype != np.float32 else b
-    a_nan = np.isnan(a_f32)
-    b_nan = np.isnan(b_f32)
-    np.testing.assert_array_equal(a_nan, b_nan)
-    mask = ~a_nan
-    if a.dtype == np.float32:
-        np.testing.assert_array_equal(a[mask].view(np.uint32), b[mask].view(np.uint32))
-    else:
-        np.testing.assert_array_equal(a[mask], b[mask])
 
 
 def _custom_scale_equivariant_estimator(

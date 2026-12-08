@@ -58,9 +58,9 @@ preserve all six contracts:
   lambdas, or non-finite floats.
 - `__post_init__` and `tree_unflatten` perform zero shape, dtype, or `None`-leaf validation so `tree_map`, `vmap`,
   `eval_shape`, `eqx.partition`, and template construction operate on `ShapeDtypeStruct` and `None` placeholders.
-- `QArray` and `FakeQuantized` never implement `__jax_array__`, provide a non-raising `__repr__`, and override
-  `__array__` and arithmetic dunders to raise `TypeError` directing callers to `lignax.resolve(model)` or
-  `.dequantize()`.
+- `QArray` and `FakeQuantized` never implement `__jax_array__`, provide a non-raising `__repr__`, and inherit
+  `errors._NoDirectOpsMixin` to override `__array__` and arithmetic dunders with `TypeError`s directing callers to
+  `lignax.resolve(model)` or `.dequantize()`.
 - Numerical and lifecycle operations enforce Whole-Node Integrity (raising `PartitionedNodeError` if any expected
   dynamic child is `None`), whereas `roles`, `trainable_mask`, and `decay_mask` are exempt and preserve `None` children
   as `None`.
@@ -87,6 +87,6 @@ preserve all six contracts:
   `()`, and empty custom PyTree nodes). Check `treedef == jax.tree_util.tree_structure(0)` (and `node is None`) instead.
 - `jnp.dtype(None)` resolves to `float64`, `jnp.issubdtype(jnp.dtype("float8_e8m0fnu"), jnp.floating)` is `True`, and
   calling `jnp.dtype(x.dtype)` / `np.dtype(x.dtype)` on typed JAX PRNG keys (`jax.dtypes.prng_key`, e.g. `key<fry>`)
-  raises `TypeError`. Explicitly reject `None` and `float8_e8m0fnu` on real-float paths, and check
-  `jnp.issubdtype(x.dtype, jnp.floating)` or `jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key)` directly without
-  calling `jnp.dtype(x.dtype)` / `np.dtype(x.dtype)` on arbitrary leaves.
+  raises `TypeError`. Reuse `rounding._is_real_float_dtype` / `_check_real_floating` (and `paths._is_real_float_leaf` in
+  Layer 3) to reject `None` and `float8_e8m0fnu` on real-float paths without calling `jnp.dtype(x.dtype)` /
+  `np.dtype(x.dtype)` on arbitrary leaves.

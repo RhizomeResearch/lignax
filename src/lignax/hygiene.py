@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from lignax import numerics
-from lignax.paths import iter_tree_leaves, map_tree_leaves
+from lignax.paths import _is_real_float_leaf, iter_tree_leaves, map_tree_leaves
 from lignax.qarray import QArray
 from lignax.quantizer import (
     DynamicQuantizer,
@@ -18,8 +18,8 @@ from lignax.quantizer import (
     LearnedQuantizer,
     StaticQuantizer,
 )
+from lignax.rounding import _E8M0_DTYPE
 from lignax.spec import (
-    QSpec,
     compute_blocked_view,
     scale_to_blocked_view_shape,
 )
@@ -81,26 +81,44 @@ def clip_latent(
             lo, hi = numerics.representable_range(
                 enc, q.scale, q.zero_point, global_scale=q.global_scale
             )
-            lo_view = lo.reshape(scale_to_blocked_view_shape(gran, lo.shape))
-            hi_view = hi.reshape(scale_to_blocked_view_shape(gran, hi.shape))
-            bound_lo = jnp.clip(lo_view, -fmax_f32, fmax_f32).astype(w_dtype)
-            bound_hi = jnp.clip(hi_view, -fmax_f32, fmax_f32).astype(w_dtype)
-            clipped_mask = (w_view < bound_lo) | (w_view > bound_hi)
-            w_clipped = jnp.clip(w_view, bound_lo, bound_hi).reshape(w.shape)
-            new_node = FakeQuantized(
-                weight=w_clipped, quantizer=q, compute_dtype=leaf.compute_dtype
-            )
+            eff_scale: Array | None = None
+            new_q: StaticQuantizer | LearnedQuantizer = q
         else:
             assert isinstance(q, LearnedQuantizer)
             eff_scale = q.scale(n_group=None)
             zp = q.zero_point(n_group=None)
             lo, hi = numerics.representable_range(enc, eff_scale, zp)
-            lo_view = lo.reshape(scale_to_blocked_view_shape(gran, lo.shape))
-            hi_view = hi.reshape(scale_to_blocked_view_shape(gran, hi.shape))
+            new_raw_scale = jnp.maximum(
+                q.raw_scale, jnp.asarray(q.spec.eps, dtype=q.raw_scale.dtype)
+            )
+            new_raw_zp = (
+                None
+                if q.raw_zero_point is None
+                else jnp.clip(
+                    q.raw_zero_point,
+                    jnp.asarray(0.0, dtype=q.raw_zero_point.dtype),
+                    jnp.asarray(1.0, dtype=q.raw_zero_point.dtype),
+                )
+            )
+            new_q = LearnedQuantizer(
+                base_scale=q.base_scale,
+                raw_scale=new_raw_scale,
+                raw_zero_point=new_raw_zp,
+                spec=q.spec,
+            )
+
+        lo_view = lo.reshape(scale_to_blocked_view_shape(gran, lo.shape))
+        hi_view = hi.reshape(scale_to_blocked_view_shape(gran, hi.shape))
+        lo_clamped = jnp.clip(lo_view, -fmax_f32, fmax_f32)
+        hi_clamped = jnp.clip(hi_view, -fmax_f32, fmax_f32)
+
+        if eff_scale is None:
+            bound_lo = lo_clamped.astype(w_dtype)
+            bound_hi = hi_clamped.astype(w_dtype)
+        else:
             eff_scale_view = eff_scale.reshape(
                 scale_to_blocked_view_shape(gran, eff_scale.shape)
             )
-
             # Clamp in float32 before casting to ulp_dtype (floored at float32 for float64 weights
             # because quantization arithmetic casts weights to float32, preventing nextafter ±inf/NaN
             # and preserving LSQ's outer-tail gradient after float32 conversion).
@@ -110,11 +128,8 @@ def clip_latent(
             fmax_ulp = jnp.asarray(eff_max, dtype=ulp_dtype)
             neg_fmax_ulp = jnp.asarray(-eff_max, dtype=ulp_dtype)
 
-            lo_clamped = jnp.clip(lo_view, -fmax_f32, fmax_f32)
-            hi_clamped = jnp.clip(hi_view, -fmax_f32, fmax_f32)
             lo_u = lo_clamped.astype(ulp_dtype)
             hi_u = hi_clamped.astype(ulp_dtype)
-
             ulp_lo_raw = jnp.abs(lo_u - jnp.nextafter(lo_u, neg_fmax_ulp)).astype(
                 jnp.float32
             )
@@ -138,33 +153,14 @@ def clip_latent(
                 w_dtype
             )
 
-            clipped_mask = (w_view < bound_lo) | (w_view > bound_hi)
-            w_clipped = jnp.clip(w_view, bound_lo, bound_hi).reshape(w.shape)
-
-            new_raw_scale = jnp.maximum(
-                q.raw_scale, jnp.asarray(q.spec.eps, dtype=q.raw_scale.dtype)
-            )
-            new_raw_zp = (
-                None
-                if q.raw_zero_point is None
-                else jnp.clip(
-                    q.raw_zero_point,
-                    jnp.asarray(0.0, dtype=q.raw_zero_point.dtype),
-                    jnp.asarray(1.0, dtype=q.raw_zero_point.dtype),
-                )
-            )
-            new_q = LearnedQuantizer(
-                base_scale=q.base_scale,
-                raw_scale=new_raw_scale,
-                raw_zero_point=new_raw_zp,
-                spec=q.spec,
-            )
-            new_node = FakeQuantized(
-                weight=w_clipped, quantizer=new_q, compute_dtype=leaf.compute_dtype
-            )
+        w_clipped = jnp.clip(w_view, bound_lo, bound_hi).reshape(w.shape)
+        new_node = FakeQuantized(
+            weight=w_clipped, quantizer=new_q, compute_dtype=leaf.compute_dtype
+        )
 
         if return_metrics:
             if w.size > 0:
+                clipped_mask = (w_view < bound_lo) | (w_view > bound_hi)
                 clipped_count = jnp.sum(clipped_mask.astype(jnp.float32))
                 per_leaf_metrics[path] = clipped_count / jnp.float32(w.size)
                 clipped_counts.append(clipped_count)
@@ -206,6 +202,19 @@ def _subnormal_safe_extrema(values: Array, *, take_max: bool) -> Array:
     )
     out_f32 = jax.lax.bitcast_convert_type(out_u, jnp.float32)
     return jnp.where(has_nan, jnp.float32(jnp.nan), out_f32)
+
+
+def _reduce_global_extrema(
+    values: list[Array], *, has_e8m0: bool, take_max: bool
+) -> Array:
+    if not values:
+        return jnp.zeros((), dtype=jnp.float32)
+    if len(values) == 1:
+        return values[0]
+    stacked = jnp.stack(values)
+    if has_e8m0:
+        return _subnormal_safe_extrema(stacked, take_max=take_max)
+    return jnp.max(stacked) if take_max else jnp.min(stacked)
 
 
 def quantizer_health(model: Any) -> dict[str, Any]:
@@ -274,7 +283,7 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             if (
                 isinstance(q, StaticQuantizer)
                 and q.global_scale is None
-                and q.scale.dtype == jnp.dtype("float8_e8m0fnu")
+                and q.scale.dtype == _E8M0_DTYPE
             ):
                 # Reduce in uint8 code order so XLA CPU DAZ/FTZ does not flush 0x00 (2^-127) to 0.0.
                 has_e8m0 = True
@@ -337,31 +346,11 @@ def quantizer_health(model: Any) -> dict[str, Any]:
         }
 
     return {
-        "scale_min": (
-            jnp.zeros((), dtype=jnp.float32)
-            if not leaf_mins
-            else (
-                leaf_mins[0]
-                if len(leaf_mins) == 1
-                else (
-                    _subnormal_safe_extrema(jnp.stack(leaf_mins), take_max=False)
-                    if has_e8m0
-                    else jnp.min(jnp.stack(leaf_mins))
-                )
-            )
+        "scale_min": _reduce_global_extrema(
+            leaf_mins, has_e8m0=has_e8m0, take_max=False
         ),
-        "scale_max": (
-            jnp.zeros((), dtype=jnp.float32)
-            if not leaf_maxs
-            else (
-                leaf_maxs[0]
-                if len(leaf_maxs) == 1
-                else (
-                    _subnormal_safe_extrema(jnp.stack(leaf_maxs), take_max=True)
-                    if has_e8m0
-                    else jnp.max(jnp.stack(leaf_maxs))
-                )
-            )
+        "scale_max": _reduce_global_extrema(
+            leaf_maxs, has_e8m0=has_e8m0, take_max=True
         ),
         "scale_at_eps_fraction": (
             jnp.zeros((), dtype=jnp.float32)
@@ -389,13 +378,7 @@ def _reconstruct_f32_deterministic(leaf: QArray | FakeQuantized) -> Array:
     spec = q.spec
     if spec.rounding != "stochastic":
         return q(leaf.weight, out_dtype=jnp.float32)
-    det_spec = QSpec(
-        encoding=spec.encoding,
-        range=spec.range,
-        rounding="nearest",
-        estimator=spec.estimator,
-        eps=spec.eps,
-    )
+    det_spec = replace(spec, rounding="nearest")
     if isinstance(q, DynamicQuantizer):
         return numerics.fake_quant(leaf.weight, det_spec, out_dtype=jnp.float32)
     if isinstance(q, StaticQuantizer):
@@ -439,11 +422,7 @@ def quantization_snr(float_model: Any, q_model: Any) -> dict[str, dict[str, Arra
             msg = f"quantization_snr: path {path!r} is missing from float_model"
             raise ValueError(msg)
         ref = float_leaves[path]
-        if (
-            not isinstance(ref, (jax.Array, np.ndarray))
-            or not jnp.issubdtype(ref.dtype, jnp.floating)
-            or ref.dtype == jnp.dtype("float8_e8m0fnu")
-        ):
+        if not _is_real_float_leaf(ref, allow_abstract=False):
             msg = f"quantization_snr: leaf at path {path!r} in float_model is not a real floating array"
             raise ValueError(msg)
         q_shape = (

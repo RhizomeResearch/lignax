@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 import enum
 import io
@@ -15,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
-import pytest
 
 
 def _register_dataclass_pytree[T](cls: type[T]) -> type[T]:
@@ -275,8 +273,6 @@ def build_raw_npy_bytes(
     padded = header_bytes + b" " * (extra_header_padding + align_pad) + b"\n"
     if major == 1:
         len_bytes = struct.pack("<H", len(padded))
-    elif major in (2, 3):
-        len_bytes = struct.pack("<I", len(padded))
     else:
         len_bytes = struct.pack("<I", len(padded))
     return magic + len_bytes + padded + raw_payload
@@ -312,20 +308,32 @@ def combine_tree_with_none(left: Any, right: Any) -> Any:
     )
 
 
-@pytest.fixture
-def mock_vit() -> MockViT:
-    return make_mock_vit()
+def assert_bitwise_equal(
+    actual: Any, expected: Any, *, check_dtype: bool = True
+) -> None:
+    """Assert arrays match bitwise (including NaN positions and -0.0 vs +0.0 on float32)."""
+    if check_dtype:
+        a = np.asarray(actual)
+        b = np.asarray(expected)
+        assert a.dtype == b.dtype
+        assert a.shape == b.shape
+        a_f32 = a.astype(np.float32) if a.dtype != np.float32 else a
+        b_f32 = b.astype(np.float32) if b.dtype != np.float32 else b
+        np.testing.assert_array_equal(np.isnan(a_f32), np.isnan(b_f32))
+        mask = ~np.isnan(a_f32)
+        if a.dtype == np.float32:
+            np.testing.assert_array_equal(
+                a[mask].view(np.uint32), b[mask].view(np.uint32)
+            )
+        else:
+            np.testing.assert_array_equal(a[mask], b[mask])
+        return
 
-
-@pytest.fixture
-def abstract_vit() -> MockViT:
-    return make_mock_vit(abstract=True)
-
-
-@pytest.fixture
-def stacked_model() -> MockBlock:
-    return make_stacked_model()
-
-
-def call_with_check(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    return fn(*args, **kwargs)
+    a = np.asarray(actual, dtype=np.float32)
+    b = np.asarray(expected, dtype=np.float32)
+    assert a.shape == b.shape
+    a_nan = np.isnan(a)
+    b_nan = np.isnan(b)
+    np.testing.assert_array_equal(a_nan, b_nan)
+    mask = ~a_nan
+    np.testing.assert_array_equal(a[mask].view(np.uint32), b[mask].view(np.uint32))

@@ -21,20 +21,11 @@ from lignax.formats import (
     lanes_per_byte,
 )
 from lignax.spec import Encoding, ScaleLevel, Tensor
-
-
-def _f32_bits(arr: Any) -> np.ndarray:
-    return np.asarray(arr, dtype=np.float32).view(np.uint32)
+from tests.conftest import assert_bitwise_equal
 
 
 def _assert_f32_bitwise_equal(actual: Any, expected: Any) -> None:
-    a = np.asarray(actual, dtype=np.float32)
-    b = np.asarray(expected, dtype=np.float32)
-    a_nan = np.isnan(a)
-    b_nan = np.isnan(b)
-    np.testing.assert_array_equal(a_nan, b_nan)
-    mask = ~a_nan
-    np.testing.assert_array_equal(_f32_bits(a[mask]), _f32_bits(b[mask]))
+    assert_bitwise_equal(actual, expected, check_dtype=False)
 
 
 def _all_codepoint_f32(ml_dtype: Any) -> np.ndarray:
@@ -60,7 +51,7 @@ def _diagnose_xla_cast_elision(fmt: FloatFormat) -> bool:
 
     naive = np.asarray(_naive_cast(x), dtype=np.float32)
     oracle = np.asarray(fmt.quantize_elements(x, "nearest", None), dtype=np.float32)
-    return bool(np.array_equal(_f32_bits(naive), _f32_bits(oracle)))
+    return bool(np.array_equal(naive.view(np.uint32), oracle.view(np.uint32)))
 
 
 class TestFloatFormatOracleConformance:

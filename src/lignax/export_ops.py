@@ -16,7 +16,13 @@ import jax.numpy as jnp
 
 from lignax import formats, numerics
 from lignax.formats import FloatFormat, IntFormat
-from lignax.rounding import GradientEstimator, ste_clipped
+from lignax.rounding import (
+    _E8M0_DTYPE,
+    GradientEstimator,
+    _check_real_floating,
+    _hard_clip,
+    ste_clipped,
+)
 from lignax.spec import (
     Block,
     Channel,
@@ -155,6 +161,51 @@ def to_onnx_canonical_param(
     return arr
 
 
+def _onnx_shapes_match(
+    encoding: Encoding,
+    logical_shape: tuple[int, ...],
+    scale: Array,
+    zero_point: Array | None,
+) -> bool:
+    gran = encoding.scales[0].granularity
+    if isinstance(gran, Tensor) and gran.reduce_axes is None:
+        return scale.size == 1 and (zero_point is None or zero_point.size == 1)
+    try:
+        view = compute_blocked_view(gran, logical_shape)
+    except ValueError:
+        return False
+    if tuple(scale.shape) != view.scale_shape:
+        return False
+    return zero_point is None or tuple(zero_point.shape) == view.scale_shape
+
+
+def _prepare_onnx_lowering(
+    encoding: Encoding,
+    logical_shape: tuple[int, ...],
+    scale: Array,
+    zero_point: Array | None,
+    *,
+    rounding: str = "nearest",
+) -> tuple[Array, Array | None, int | None, int | None] | None:
+    """Return ONNX-canonical ``(scale, zero_point, axis, block_size)`` when export-eligible, else ``None``."""
+    eligible, axis, block_size, squeeze_axes = onnx_lowering_params(
+        encoding,
+        len(logical_shape),
+        rounding=rounding,
+    )
+    if not eligible or not _onnx_shapes_match(
+        encoding, logical_shape, scale, zero_point
+    ):
+        return None
+    s_onnx = to_onnx_canonical_param(scale, encoding, squeeze_axes)
+    zp_onnx = (
+        None
+        if zero_point is None
+        else to_onnx_canonical_param(zero_point, encoding, squeeze_axes)
+    )
+    return s_onnx, zp_onnx, axis, block_size
+
+
 def _from_onnx_canonical(
     x_shape: tuple[int, ...],
     expected_code_dtype: jnp.dtype[Any],
@@ -247,7 +298,7 @@ def dequantize_linear(
     check_gran = Tensor() if gran is None else gran
     enc = Encoding(fmt, (ScaleLevel(check_gran, scale.dtype.name, zero_point is None),))
 
-    if state.mode == "plain_onnx" and scale.dtype == jnp.dtype("float8_e8m0fnu"):
+    if state.mode == "plain_onnx" and scale.dtype == _E8M0_DTYPE:
         q_f32 = fmt.decode(codes)
         scale_f32 = s_kd.astype(jnp.float32)
         if isinstance(gran, Block):
@@ -261,11 +312,17 @@ def dequantize_linear(
 
     if gran is None:
         q_f32 = fmt.decode(codes)
-        if scale.dtype == jnp.dtype("float8_e8m0fnu"):
-            _is_min, s_hi, _pre_mul, post_mul = numerics._decode_e8m0_scale_parts(s_kd)
-            return ((q_f32 * s_hi) * post_mul).astype(jnp.dtype(out_dtype_name))
-        delta = q_f32 if zp_kd is None else (q_f32 - zp_kd.astype(jnp.float32))
-        return (delta * s_kd.astype(jnp.float32)).astype(jnp.dtype(out_dtype_name))
+        scale_view = None if scale.dtype == _E8M0_DTYPE else s_kd.astype(jnp.float32)
+        zp_view = None if zp_kd is None else zp_kd.astype(jnp.float32)
+        return numerics._dequantize_view(
+            q_f32,
+            s_kd,
+            s_kd.shape,
+            scale_view,
+            zp_view,
+            None,
+            out_dtype_name=out_dtype_name,
+        )
 
     return numerics.dequantize(
         codes,
@@ -305,11 +362,7 @@ def quantize_dequantize_linear(
             estimator=estimator,
         )
 
-    if not jnp.issubdtype(x.dtype, jnp.floating) or x.dtype == jnp.dtype(
-        "float8_e8m0fnu"
-    ):
-        msg = f"x must have a real floating dtype, got {x.dtype}"
-        raise TypeError(msg)
+    _check_real_floating(x, name="x")
     out_dtype_name = normalize_float_dtype_name(
         x.dtype if out_dtype is None else out_dtype
     )
@@ -326,9 +379,7 @@ def quantize_dequantize_linear(
     enc = Encoding(fmt, (ScaleLevel(check_gran, scale.dtype.name, zero_point is None),))
     spec = QSpec(enc, fixed, rounding="nearest", estimator=estimator)
 
-    if state.mode == "plain_onnx" and (
-        fmt.is_floating or scale.dtype == jnp.dtype("float8_e8m0fnu")
-    ):
+    if state.mode == "plain_onnx" and (fmt.is_floating or scale.dtype == _E8M0_DTYPE):
         x_f32 = x.astype(jnp.float32)
         scale_f32 = s_kd.astype(jnp.float32)
         if isinstance(gran, Block):
@@ -339,7 +390,7 @@ def quantize_dequantize_linear(
             x_view = x_f32
             s_view = scale_f32
 
-        if scale.dtype == jnp.dtype("float8_e8m0fnu"):
+        if scale.dtype == _E8M0_DTYPE:
             # Guard XLA CPU DAZ/FTZ flushing of E8M0 0x00 (2^-127 -> 0.0) without emitting BitCast.
             safe_s = jnp.where(s_view == jnp.float32(0.0), jnp.float32(1.0), s_view)
             v = x_view / safe_s
@@ -347,17 +398,10 @@ def quantize_dequantize_linear(
             v = x_view / s_view
         if fmt.is_floating:
             assert isinstance(fmt, FloatFormat)
-            qmin_f = jnp.float32(qmin)
-            qmax_f = jnp.float32(qmax)
-            if not fmt.has_inf:
-                v_clamped = jnp.where(
-                    v > qmax_f, qmax_f, jnp.where(v < qmin_f, qmin_f, v)
-                )
-            else:
-                finite_clamped = jnp.where(
-                    v > qmax_f, qmax_f, jnp.where(v < qmin_f, qmin_f, v)
-                )
-                v_clamped = jnp.where(jnp.isfinite(v), finite_clamped, v)
+            clamped = _hard_clip(v, jnp.float32(qmin), jnp.float32(qmax))
+            v_clamped = (
+                clamped if not fmt.has_inf else jnp.where(jnp.isfinite(v), clamped, v)
+            )
             if not fmt.has_nan:
                 v_safe = jnp.where(jnp.isnan(v_clamped), jnp.float32(0.0), v_clamped)
                 q_f32 = v_safe.astype(jnp.dtype(code_dtype)).astype(jnp.float32)
@@ -370,30 +414,18 @@ def quantize_dequantize_linear(
 
     if gran is None:
         x_f32 = x.astype(jnp.float32)
-        if scale.dtype == jnp.dtype("float8_e8m0fnu"):
-            _is_min, s_hi, pre_mul, post_mul = numerics._decode_e8m0_scale_parts(s_kd)
-            x_hat_f32 = numerics._mul_primal_only(
-                estimator(
-                    numerics._mul_primal_only(x_f32, pre_mul),
-                    s_hi,
-                    None,
-                    fmt,
-                    "nearest",
-                    None,
-                    jnp.float32,
-                ),
-                post_mul,
-            )
-            return x_hat_f32.astype(jnp.dtype(out_dtype_name))
+        scale_view = None if scale.dtype == _E8M0_DTYPE else s_kd.astype(jnp.float32)
         zp_f32 = None if zp_kd is None else zp_kd.astype(jnp.float32)
-        return estimator(
+        return numerics._fake_quant_view(
             x_f32,
-            s_kd.astype(jnp.float32),
+            s_kd,
+            s_kd.shape,
+            scale_view,
             zp_f32,
-            fmt,
-            "nearest",
             None,
-            jnp.dtype(out_dtype_name),
+            spec=spec,
+            key=None,
+            out_dtype_name=out_dtype_name,
         )
 
     return numerics.fake_quant(

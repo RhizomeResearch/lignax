@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import re
-from typing import Any
+from typing import Any, ClassVar
 
 import jax.tree_util as jtu
 
@@ -119,6 +119,71 @@ class PlanCompatibilityError(LignaxError, ValueError):
         if self.shape_errors:
             parts.append(f"shape errors: {self.shape_errors}")
         super().__init__("; ".join(parts))
+
+
+def _safe_getattr(obj: Any, attr: str, default: Any = "?") -> Any:
+    try:
+        return getattr(obj, attr, default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+class _NoDirectOpsMixin:
+    """Reject implicit NumPy conversion and direct arithmetic on wrapper PyTree nodes."""
+
+    _op_error_hint: ClassVar[str]
+
+    def _direct_op_error(self, op: str) -> TypeError:
+        return TypeError(
+            f"Direct {op} on {type(self).__name__} is not supported. {self._op_error_hint}"
+        )
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> Any:
+        del dtype, copy
+        raise self._direct_op_error("array conversion")
+
+    def __add__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("addition")
+
+    def __radd__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("addition")
+
+    def __sub__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("subtraction")
+
+    def __rsub__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("subtraction")
+
+    def __mul__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("multiplication")
+
+    def __rmul__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("multiplication")
+
+    def __matmul__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("matrix multiplication")
+
+    def __rmatmul__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("matrix multiplication")
+
+    def __truediv__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("division")
+
+    def __rtruediv__(self, other: Any) -> Any:
+        del other
+        raise self._direct_op_error("division")
+
+    def __neg__(self) -> Any:
+        raise self._direct_op_error("negation")
 
 
 __all__ = [

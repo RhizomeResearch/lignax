@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 
 from lignax import export_ops, numerics
-from lignax.errors import PartitionedNodeError
+from lignax.errors import PartitionedNodeError, _NoDirectOpsMixin, _safe_getattr
 from lignax.formats import IntFormat
 from lignax.rounding import (
+    _check_real_floating,
     _grad_scale,
     _ste_box_bound,
     _ste_decoupled,
@@ -34,35 +35,6 @@ from lignax.spec import (
 if TYPE_CHECKING:
     from jax import Array
     from jax.typing import DTypeLike
-
-
-def _safe_getattr(obj: Any, attr: str, default: Any = "?") -> Any:
-    try:
-        return getattr(obj, attr, default)
-    except Exception:  # noqa: BLE001
-        return default
-
-
-def _fake_quantized_op_error(op: str) -> TypeError:
-    return TypeError(
-        f"Direct {op} on FakeQuantized is not supported. "
-        "Call lignax.resolve(model) first to materialize fake-quantized floating weights."
-    )
-
-
-def _onnx_shapes_match(
-    encoding: Encoding,
-    x_shape: tuple[int, ...],
-    scale: Array,
-    zero_point: Array | None,
-) -> bool:
-    gran = encoding.scales[0].granularity
-    if isinstance(gran, Tensor) and gran.reduce_axes is None:
-        return scale.size == 1 and (zero_point is None or zero_point.size == 1)
-    view = compute_blocked_view(gran, x_shape)
-    if tuple(scale.shape) != view.scale_shape:
-        return False
-    return zero_point is None or tuple(zero_point.shape) == view.scale_shape
 
 
 def _validate_static_scale_structure(
@@ -190,20 +162,7 @@ class StaticQuantizer:
                 raise TypeError(msg)
 
         enc = spec.encoding
-        sym = enc.scales[0].symmetric
-        if sym and zero_point is not None:
-            msg = "zero_point must be None for symmetric encoding"
-            raise ValueError(msg)
-        if not sym and zero_point is None:
-            msg = "zero_point is required for asymmetric encoding"
-            raise ValueError(msg)
-        if len(enc.scales) == 2:
-            if global_scale is None:
-                msg = "global_scale is required for two-level encoding"
-                raise ValueError(msg)
-        elif global_scale is not None:
-            msg = "global_scale must be None for single-level encoding"
-            raise ValueError(msg)
+        numerics._validate_external_scales(enc, zero_point, global_scale)
 
         expected_s_dt = jnp.dtype(enc.scales[0].scale_dtype)
         if scale.dtype != expected_s_dt:
@@ -268,37 +227,21 @@ class StaticQuantizer:
         out_dtype: DTypeLike | None = None,
     ) -> Array:
         self._check_integrity()
-        if not jnp.issubdtype(x.dtype, jnp.floating) or x.dtype == jnp.dtype(
-            "float8_e8m0fnu"
-        ):
-            msg = f"x must have a real floating dtype, got {x.dtype}"
-            raise TypeError(msg)
+        _check_real_floating(x, name="x")
         out_dtype_name = normalize_float_dtype_name(
             x.dtype if out_dtype is None else out_dtype
         )
 
         compute_blocked_view(self.spec.encoding.scales[0].granularity, x.shape)
-        eligible, axis, block_size, squeeze_axes = export_ops.onnx_lowering_params(
+        prepared = export_ops._prepare_onnx_lowering(
             self.spec.encoding,
-            x.ndim,
+            tuple(x.shape),
+            self.scale,
+            self.zero_point,
             rounding=self.spec.rounding,
         )
-        if eligible and not _onnx_shapes_match(
-            self.spec.encoding, tuple(x.shape), self.scale, self.zero_point
-        ):
-            eligible = False
-
-        if eligible:
-            s_onnx = export_ops.to_onnx_canonical_param(
-                self.scale, self.spec.encoding, squeeze_axes
-            )
-            zp_onnx = (
-                None
-                if self.zero_point is None
-                else export_ops.to_onnx_canonical_param(
-                    self.zero_point, self.spec.encoding, squeeze_axes
-                )
-            )
+        if prepared is not None:
+            s_onnx, zp_onnx, axis, block_size = prepared
             return export_ops.quantize_dequantize_linear(
                 x,
                 s_onnx,
@@ -397,11 +340,7 @@ class LearnedQuantizer:
         if not isinstance(spec, QSpec) or not isinstance(spec.range, Learned):
             msg = "LearnedQuantizer.init requires a QSpec with range=Learned(...)"
             raise ValueError(msg)  # noqa: TRY004
-        if not jnp.issubdtype(
-            example.dtype, jnp.floating
-        ) or example.dtype == jnp.dtype("float8_e8m0fnu"):
-            msg = f"example must have a real floating dtype, got {example.dtype}"
-            raise TypeError(msg)
+        _check_real_floating(example, name="example")
 
         enc = spec.encoding
         fmt = enc.format
@@ -414,15 +353,9 @@ class LearnedQuantizer:
 
         x_f32 = example.astype(jnp.float32)
         view = compute_blocked_view(enc.scales[0].granularity, x_f32.shape)
-        x_view = x_f32.reshape(view.x_view_shape)
 
         if init_mode == "absmax":
-            amax = (
-                jnp.max(jnp.abs(x_view), axis=view.view_reduce_axes, keepdims=True)
-                if view.view_reduce_axes
-                else jnp.abs(x_view)
-            )
-            amax = amax.reshape(view.scale_shape)
+            amax = numerics._reduce_blocked_absmax(x_f32, view)
             raw_s = amax / jnp.float32(fmt.qmax)
             zero_s0 = jnp.float32(spec.range.zero_init_scale / fmt.qmax)
             s_0 = jnp.where(
@@ -439,20 +372,7 @@ class LearnedQuantizer:
             )
 
         # Asymmetric minmax init
-        if view.view_reduce_axes:
-            r_min = jnp.minimum(
-                jnp.min(x_view, axis=view.view_reduce_axes, keepdims=True),
-                jnp.float32(0.0),
-            )
-            r_max = jnp.maximum(
-                jnp.max(x_view, axis=view.view_reduce_axes, keepdims=True),
-                jnp.float32(0.0),
-            )
-        else:
-            r_min = jnp.minimum(x_view, jnp.float32(0.0))
-            r_max = jnp.maximum(x_view, jnp.float32(0.0))
-        r_min = r_min.reshape(view.scale_shape)
-        r_max = r_max.reshape(view.scale_shape)
+        r_min, r_max = numerics._reduce_blocked_minmax(x_f32, view)
 
         qmin = jnp.float32(fmt.qmin)
         qmax = jnp.float32(fmt.qmax)
@@ -526,37 +446,23 @@ class LearnedQuantizer:
         out_dtype: DTypeLike | None = None,
     ) -> Array:
         self._check_integrity()
-        if not jnp.issubdtype(x.dtype, jnp.floating) or x.dtype == jnp.dtype(
-            "float8_e8m0fnu"
-        ):
-            msg = f"x must have a real floating dtype, got {x.dtype}"
-            raise TypeError(msg)
+        _check_real_floating(x, name="x")
         gran = self.spec.encoding.scales[0].granularity
         view = compute_blocked_view(gran, x.shape)
         # Validate broadcast compatibility into x_view_shape before computing n_group
-        for name, param in (
+        params: list[tuple[str, Any]] = [
             ("base_scale", self.base_scale),
             ("raw_scale", self.raw_scale),
-        ):
+        ]
+        if not self.spec.encoding.scales[0].symmetric:
+            params.append(("raw_zero_point", self.raw_zero_point))
+        for name, param in params:
             p_view_shape = scale_to_blocked_view_shape(gran, tuple(param.shape))
             if (
                 jnp.broadcast_shapes(view.x_view_shape, p_view_shape)
                 != view.x_view_shape
             ):
                 msg = f"LearnedQuantizer.{name} shape {tuple(param.shape)} is not broadcast-compatible into {x.shape}"
-                raise ValueError(msg)
-        if not self.spec.encoding.scales[0].symmetric:
-            zp_view_shape = scale_to_blocked_view_shape(
-                gran, tuple(self.raw_zero_point.shape)
-            )
-            if (
-                jnp.broadcast_shapes(view.x_view_shape, zp_view_shape)
-                != view.x_view_shape
-            ):
-                msg = (
-                    f"LearnedQuantizer.raw_zero_point shape {tuple(self.raw_zero_point.shape)} "
-                    f"is not broadcast-compatible into {x.shape}"
-                )
                 raise ValueError(msg)
 
         n_group = (x.size // self.raw_scale.size) if x.size > 0 else None
@@ -624,8 +530,12 @@ _UNSET_COMPUTE_DTYPE: Any = object()
 
 
 @dataclass(frozen=True, eq=False)
-class FakeQuantized:
+class FakeQuantized(_NoDirectOpsMixin):
     """QAT PyTree node pairing a latent master weight with a quantizer and compute_dtype."""
+
+    _op_error_hint: ClassVar[str] = (
+        "Call lignax.resolve(model) first to materialize fake-quantized floating weights."
+    )
 
     weight: Any
     quantizer: Any
@@ -661,53 +571,6 @@ class FakeQuantized:
         )
         q_name = "None" if self.quantizer is None else type(self.quantizer).__name__
         return f"FakeQuantized(weight=({w_info}), quantizer={q_name}, compute_dtype={self.compute_dtype!r})"
-
-    def __array__(self, dtype: Any = None, copy: Any = None) -> Any:
-        del dtype, copy
-        raise _fake_quantized_op_error("array conversion")
-
-    def __add__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("addition")
-
-    def __radd__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("addition")
-
-    def __sub__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("subtraction")
-
-    def __rsub__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("subtraction")
-
-    def __mul__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("multiplication")
-
-    def __rmul__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("multiplication")
-
-    def __matmul__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("matrix multiplication")
-
-    def __rmatmul__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("matrix multiplication")
-
-    def __truediv__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("division")
-
-    def __rtruediv__(self, other: Any) -> Any:
-        del other
-        raise _fake_quantized_op_error("division")
-
-    def __neg__(self) -> Any:
-        raise _fake_quantized_op_error("negation")
 
 
 def _fq_flatten_with_keys(

@@ -22,6 +22,7 @@ from lignax.formats import (
 from lignax.rounding import (
     VALID_ROUNDING_MODES,
     GradientEstimator,
+    _is_real_float_dtype,
     ste_clipped,
     ste_identity,
 )
@@ -45,7 +46,7 @@ def normalize_float_dtype_name(dtype: DTypeLike) -> str:
     except (TypeError, ValueError) as exc:
         msg = f"Invalid floating dtype {dtype!r}"
         raise ValueError(msg) from exc
-    if not jnp.issubdtype(dt, jnp.floating) or dt == jnp.dtype("float8_e8m0fnu"):
+    if not _is_real_float_dtype(dt):
         msg = f"Expected a real floating dtype, got {dt.name!r}"
         raise ValueError(msg)
     return dt.name
@@ -338,50 +339,19 @@ def compute_blocked_view(
             raise ValueError(msg)
         return pos
 
-    if isinstance(granularity, Tensor):
-        if granularity.reduce_axes is None:
-            if ndim == 0:
-                return BlockedViewSpec(
-                    scale_shape=(),
-                    x_view_shape=(),
-                    scale_view_shape=(),
-                    view_reduce_axes=(),
-                    norm_reduce_axes=(),
-                )
-            for pos, dim in enumerate(shape):
-                if dim == 0:
-                    msg = f"Reduced axis {pos - ndim} has length 0{loc} for tensor shape {shape}"
-                    raise ValueError(msg)
-            all_axes = tuple(range(ndim))
-            ones = (1,) * ndim
-            return BlockedViewSpec(
-                scale_shape=ones,
-                x_view_shape=shape,
-                scale_view_shape=ones,
-                view_reduce_axes=all_axes,
-                norm_reduce_axes=all_axes,
-            )
-        norm_r = tuple(sorted(_resolve_neg(ax) for ax in granularity.reduce_axes))
-        for pos in norm_r:
+    def _check_nonzero_reduced(axes: tuple[int, ...]) -> None:
+        for pos in axes:
             if shape[pos] == 0:
                 msg = f"Reduced axis {pos - ndim} has length 0{loc} for tensor shape {shape}"
                 raise ValueError(msg)
-        reduced_set = set(norm_r)
-        scale_shape = tuple(1 if i in reduced_set else shape[i] for i in range(ndim))
-        return BlockedViewSpec(
-            scale_shape=scale_shape,
-            x_view_shape=shape,
-            scale_view_shape=scale_shape,
-            view_reduce_axes=norm_r,
-            norm_reduce_axes=norm_r,
-        )
 
-    if isinstance(granularity, Channel):
-        norm_r = tuple(sorted(_resolve_neg(ax) for ax in granularity.reduce_axes))
-        for pos in norm_r:
-            if shape[pos] == 0:
-                msg = f"Reduced axis {pos - ndim} has length 0{loc} for tensor shape {shape}"
-                raise ValueError(msg)
+    if isinstance(granularity, (Tensor, Channel)):
+        if isinstance(granularity, Tensor) and granularity.reduce_axes is None:
+            norm_r = tuple(range(ndim))
+        else:
+            assert granularity.reduce_axes is not None
+            norm_r = tuple(sorted(_resolve_neg(ax) for ax in granularity.reduce_axes))
+        _check_nonzero_reduced(norm_r)
         reduced_set = set(norm_r)
         scale_shape = tuple(1 if i in reduced_set else shape[i] for i in range(ndim))
         return BlockedViewSpec(
@@ -403,10 +373,7 @@ def compute_blocked_view(
                 f"size={granularity.size}, remainder={rem}"
             )
             raise ValueError(msg)
-        for pos in norm_r:
-            if shape[pos] == 0:
-                msg = f"Reduced axis {pos - ndim} has length 0{loc} for tensor shape {shape}"
-                raise ValueError(msg)
+        _check_nonzero_reduced(norm_r)
         n_blocks = dim // granularity.size
         reduced_set = set(norm_r)
         scale_shape = tuple(
@@ -781,6 +748,16 @@ minmax = MinMax()
 fixed = Fixed()
 learned = Learned
 
+_RANGE_SINGLETONS: dict[str, AbsMax | MinMax | Fixed] = {
+    "absmax": absmax,
+    "minmax": minmax,
+    "fixed": fixed,
+}
+_ESTIMATOR_BY_NAME: dict[str, GradientEstimator] = {
+    "ste_clipped": ste_clipped,
+    "ste_identity": ste_identity,
+}
+
 
 class CustomRangeEstimator(Protocol):
     """Structural protocol for user-defined dynamic range estimators."""
@@ -907,11 +884,9 @@ class QSpec:
             msg = "QSpec.range descriptor must be a dict"
             raise ValueError(msg)  # noqa: TRY004
         r_kind = raw_range.get("kind")
-        if r_kind in ("absmax", "minmax", "fixed"):
+        if r_kind in _RANGE_SINGLETONS:
             _require_exact_keys(raw_range, {"kind"}, f"{r_kind} range descriptor")
-            rng: RangeEstimator = {"absmax": absmax, "minmax": minmax, "fixed": fixed}[
-                r_kind
-            ]
+            rng: RangeEstimator = _RANGE_SINGLETONS[r_kind]
         elif r_kind == "learned":
             _require_exact_keys(
                 raw_range,
@@ -927,12 +902,8 @@ class QSpec:
             msg = f"Unknown QSpec range kind {r_kind!r}"
             raise ValueError(msg)
 
-        est_map: dict[str, GradientEstimator] = {
-            "ste_clipped": ste_clipped,
-            "ste_identity": ste_identity,
-        }
         raw_est = d["estimator"]
-        if type(raw_est) is not str or raw_est not in est_map:
+        if type(raw_est) is not str or raw_est not in _ESTIMATOR_BY_NAME:
             msg = f"Unknown QSpec estimator {raw_est!r}"
             raise ValueError(msg)
 
@@ -940,7 +911,7 @@ class QSpec:
             encoding=enc,
             range=rng,
             rounding=d["rounding"],
-            estimator=est_map[raw_est],
+            estimator=_ESTIMATOR_BY_NAME[raw_est],
             eps=d["eps"],
         )
 

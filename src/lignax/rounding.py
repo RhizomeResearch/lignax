@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -15,31 +15,53 @@ if TYPE_CHECKING:
     from lignax.formats import Format
 
 VALID_ROUNDING_MODES: frozenset[str] = frozenset({"nearest", "stochastic", "floor"})
+_E8M0_DTYPE = jnp.dtype("float8_e8m0fnu")
+
+
+def _is_real_float_dtype(dtype: Any) -> bool:
+    """Return True for real floating dtypes excluding scale-only float8_e8m0fnu."""
+    return bool(jnp.issubdtype(dtype, jnp.floating)) and dtype != _E8M0_DTYPE
+
+
+def _check_real_floating(x: Array, *, name: str = "x") -> None:
+    if not _is_real_float_dtype(x.dtype):
+        msg = f"{name} must have a real floating dtype, got {x.dtype}"
+        raise TypeError(msg)
+
+
+def _validate_rounding(rounding: str, key: Array | None) -> None:
+    if type(rounding) is not str or rounding not in VALID_ROUNDING_MODES:
+        msg = f"Invalid rounding mode {rounding!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
+        raise ValueError(msg)
+    if rounding == "stochastic" and key is None:
+        msg = "Stochastic rounding requires a non-None PRNG key"
+        raise ValueError(msg)
+
+
+def _uniform_f32_01(key: Array, shape: tuple[int, ...]) -> Array:
+    """Sample uniform float32 values in [0, 1) using 23-bit mantissa precision without float64 promotion."""
+    bits = jax.random.bits(key, shape, dtype=jnp.uint32)
+    return (bits >> jnp.uint32(9)).astype(jnp.float32) * jnp.float32(2.0**-23)
+
+
+def _canonicalize_zero_f32(q: Array) -> Array:
+    return jnp.where(q == jnp.float32(0.0), jnp.float32(0.0), q)
 
 
 def round_to(x: Array, mode: str, *, key: Array | None = None) -> Array:
     """Round floating-point array ``x`` using ``nearest``, ``stochastic``, or ``floor``."""
-    if not jnp.issubdtype(x.dtype, jnp.floating) or x.dtype == jnp.dtype(
-        "float8_e8m0fnu"
-    ):
-        msg = f"x must have a real floating dtype, got {x.dtype}"
-        raise TypeError(msg)
-    if type(mode) is not str or mode not in VALID_ROUNDING_MODES:
-        msg = f"Invalid rounding mode {mode!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
-        raise ValueError(msg)
+    _check_real_floating(x)
+    _validate_rounding(mode, key)
     if mode == "nearest":
         return jnp.rint(x)
     if mode == "floor":
         return jnp.floor(x)
-    if key is None:
-        msg = "Stochastic rounding requires a non-None PRNG key"
-        raise ValueError(msg)
-    bits = jax.random.bits(key, x.shape, dtype=jnp.uint32)
-    u = (bits >> jnp.uint32(9)).astype(jnp.float32) * jnp.float32(2.0**-23)
+    assert key is not None
+    u = _uniform_f32_01(key, x.shape)
     finite = jnp.isfinite(x)
     x_safe = jnp.where(finite, x, jnp.zeros_like(x))
     lo = jnp.floor(x_safe)
-    if jnp.dtype(x.dtype) == jnp.float64:
+    if x.dtype == jnp.float64:
         frac = (x_safe - lo).astype(jnp.float32)
     else:
         frac = x_safe.astype(jnp.float32) - lo.astype(jnp.float32)
@@ -153,6 +175,36 @@ class GradientEstimator(Protocol):
     ) -> Array: ...
 
 
+def _ste_forward(
+    x_f32: Array,
+    scale: Array,
+    zp_f32: Array | None,
+    format: Format,
+    rounding: str,
+    key: Array | None,
+    global_scale: Array | None,
+    *,
+    inner_ste: bool,
+) -> Array:
+    eff_scale = scale if global_scale is None else scale * global_scale
+    v = x_f32 / eff_scale
+    if zp_f32 is None:
+        q = format.quantize_elements(v, rounding, key)
+        if not format.is_floating:
+            q = _canonicalize_zero_f32(q)
+        if inner_ste:
+            u = _hard_clip(v, jnp.float32(format.qmin), jnp.float32(format.qmax))
+            q = _ste_decoupled(u, q)
+    else:
+        lo_g = jnp.float32(format.qmin) - zp_f32
+        hi_g = jnp.float32(format.qmax) - zp_f32
+        u = _hard_clip(v, lo_g, hi_g)
+        q = _canonicalize_zero_f32(round_to(u, rounding, key=key))
+        if inner_ste:
+            q = _ste_decoupled(u, q)
+    return (q * scale) if global_scale is None else (q * scale) * global_scale
+
+
 def ste_clipped(
     x_f32: Array,
     scale: Array,
@@ -165,30 +217,9 @@ def ste_clipped(
     global_scale: Array | None = None,
 ) -> Array:
     """Inner decoupled Straight-Through Estimator with strict-outside clipping."""
-    eff_scale = scale if global_scale is None else scale * global_scale
-    v = x_f32 / eff_scale
-    if zp_f32 is None:
-        q_exact = format.quantize_elements(v, rounding, key)
-        if not format.is_floating:
-            q_exact = jnp.where(q_exact == jnp.float32(0.0), jnp.float32(0.0), q_exact)
-        u = _hard_clip(v, jnp.float32(format.qmin), jnp.float32(format.qmax))
-        q_f32 = _ste_decoupled(u, q_exact)
-        x_hat_f32 = (
-            (q_f32 * scale) if global_scale is None else (q_f32 * scale) * global_scale
-        )
-    else:
-        lo_g = jnp.float32(format.qmin) - zp_f32
-        hi_g = jnp.float32(format.qmax) - zp_f32
-        u = _hard_clip(v, lo_g, hi_g)
-        r = round_to(u, rounding, key=key)
-        r = jnp.where(r == jnp.float32(0.0), jnp.float32(0.0), r)
-        q_shifted = _ste_decoupled(u, r)
-        x_hat_f32 = (
-            (q_shifted * scale)
-            if global_scale is None
-            else (q_shifted * scale) * global_scale
-        )
-    return x_hat_f32.astype(out_dtype)
+    return _ste_forward(
+        x_f32, scale, zp_f32, format, rounding, key, global_scale, inner_ste=True
+    ).astype(out_dtype)
 
 
 def ste_identity(
@@ -203,28 +234,9 @@ def ste_identity(
     global_scale: Array | None = None,
 ) -> Array:
     """Outer decoupled Straight-Through Estimator passing dx_hat/dx = 1 everywhere."""
-    eff_scale = scale if global_scale is None else scale * global_scale
-    v = x_f32 / eff_scale
-    if zp_f32 is None:
-        q_f32 = format.quantize_elements(v, rounding, key)
-        if not format.is_floating:
-            q_f32 = jnp.where(q_f32 == jnp.float32(0.0), jnp.float32(0.0), q_f32)
-        x_hat_f32 = (
-            (q_f32 * scale) if global_scale is None else (q_f32 * scale) * global_scale
-        )
-    else:
-        lo_g = jnp.float32(format.qmin) - zp_f32
-        hi_g = jnp.float32(format.qmax) - zp_f32
-        u = _hard_clip(v, lo_g, hi_g)
-        q_shifted = round_to(u, rounding, key=key)
-        q_shifted = jnp.where(
-            q_shifted == jnp.float32(0.0), jnp.float32(0.0), q_shifted
-        )
-        x_hat_f32 = (
-            (q_shifted * scale)
-            if global_scale is None
-            else (q_shifted * scale) * global_scale
-        )
+    x_hat_f32 = _ste_forward(
+        x_f32, scale, zp_f32, format, rounding, key, global_scale, inner_ste=False
+    )
     surrogate = jnp.broadcast_to(x_f32, x_hat_f32.shape)
     return _ste_decoupled(surrogate, x_hat_f32).astype(out_dtype)
 

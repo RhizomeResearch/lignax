@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -34,6 +35,19 @@ if TYPE_CHECKING:
     from jax.typing import DTypeLike
 
 
+def _build_fake_quantized(
+    weight: Any, qspec: QSpec, compute_dtype: str
+) -> FakeQuantized:
+    quantizer: DynamicQuantizer | LearnedQuantizer
+    if isinstance(qspec.range, Learned):
+        quantizer = LearnedQuantizer.init(qspec, weight)
+    else:
+        quantizer = DynamicQuantizer(qspec)
+    return FakeQuantized(
+        weight=weight, quantizer=quantizer, compute_dtype=compute_dtype
+    )
+
+
 def prepare(
     model: Any,
     plan: QuantPlan,
@@ -61,12 +75,7 @@ def prepare(
             else override_cd
         )
         qspec.encoding.layout(tuple(leaf.shape), eff_cd, path=path)
-        quantizer: DynamicQuantizer | LearnedQuantizer
-        if isinstance(qspec.range, Learned):
-            quantizer = LearnedQuantizer.init(qspec, leaf)
-        else:
-            quantizer = DynamicQuantizer(qspec)
-        return FakeQuantized(weight=leaf, quantizer=quantizer, compute_dtype=eff_cd)
+        return _build_fake_quantized(leaf, qspec, eff_cd)
 
     return apply_plan(model, plan, _wrap_leaf)
 
@@ -82,41 +91,40 @@ def resolve(
 ) -> Any:
     """Materialize floating weights for ``FakeQuantized`` and ``QArray`` leaves in ``subtree``."""
     validate_partition_axes_arg(partition_axes)
-
     stochastic_paths: list[str] = []
-    for _kp, path, leaf, _anc in iter_tree_leaves(subtree):
-        if isinstance(leaf, (QArray, StaticQuantizer, LearnedQuantizer)):
-            leaf._check_integrity(path=path)
-        elif isinstance(leaf, FakeQuantized):
-            leaf._check_integrity(path=path)
-            if leaf.quantizer.spec.rounding == "stochastic":
-                stochastic_paths.append(path)
-
-    if stochastic_paths and key is None:
-        msg = f"resolve() requires key=... for stochastic FakeQuantized leaf(s): {stochastic_paths}"
-        raise ValueError(msg)
 
     def _resolve_leaf(
         _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
     ) -> Any:
         if isinstance(leaf, QArray):
+            leaf._check_integrity(path=path)
             return leaf.dequantize()
         if isinstance(leaf, FakeQuantized):
-            out_cd = normalize_float_dtype_name(leaf.compute_dtype)
-            leaf_key: Array | None = None
+            leaf._check_integrity(path=path)
             if leaf.quantizer.spec.rounding == "stochastic":
-                assert key is not None
-                leaf_key = derive_leaf_key(
+                if key is None:
+                    stochastic_paths.append(path)
+                    return leaf
+                leaf_key: Array | None = derive_leaf_key(
                     key,
                     path,
                     weight=leaf.weight,
                     layer_index=layer_index,
                     partition_axes=partition_axes,
                 )
+            else:
+                leaf_key = None
+            out_cd = normalize_float_dtype_name(leaf.compute_dtype)
             return leaf.quantizer(leaf.weight, key=leaf_key, out_dtype=out_cd)
+        if isinstance(leaf, (StaticQuantizer, LearnedQuantizer)):
+            leaf._check_integrity(path=path)
         return leaf
 
-    return map_tree_leaves(subtree, _resolve_leaf)
+    resolved = map_tree_leaves(subtree, _resolve_leaf)
+    if stochastic_paths:
+        msg = f"resolve() requires key=... for stochastic FakeQuantized leaf(s): {stochastic_paths}"
+        raise ValueError(msg)
+    return resolved
 
 
 def convert(
@@ -131,26 +139,20 @@ def convert(
     """Freeze every ``FakeQuantized`` node into a live unpacked ``QArray`` preserving ``compute_dtype``."""
     validate_partition_axes_arg(partition_axes)
 
-    for _kp, path, leaf, _anc in iter_tree_leaves(model):
-        if isinstance(leaf, (QArray, FakeQuantized, StaticQuantizer, LearnedQuantizer)):
-            leaf._check_integrity(path=path)
-
     def _convert_leaf(
         _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
     ) -> Any:
+        if isinstance(leaf, (QArray, StaticQuantizer, LearnedQuantizer)):
+            leaf._check_integrity(path=path)
+            return leaf
         if not isinstance(leaf, FakeQuantized):
             return leaf
+        leaf._check_integrity(path=path)
         q = leaf.quantizer
         qspec = q.spec
 
         if qspec.rounding == "stochastic" and key is None:
-            eff_spec = QSpec(
-                encoding=qspec.encoding,
-                range=qspec.range,
-                rounding="nearest",
-                estimator=qspec.estimator,
-                eps=qspec.eps,
-            )
+            eff_spec = replace(qspec, rounding="nearest")
             leaf_key: Array | None = None
         elif qspec.rounding == "stochastic":
             assert key is not None
@@ -181,19 +183,9 @@ def convert(
                 compute_dtype=leaf.compute_dtype,
             )
         assert isinstance(q, LearnedQuantizer)
-        s = q.base_scale.astype(jnp.float32) * jnp.maximum(
-            q.raw_scale.astype(jnp.float32), jnp.float32(qspec.eps)
-        )
-        zp: Array | None = None
-        if not qspec.encoding.scales[0].symmetric:
-            fmt = qspec.encoding.format
-            u_zp = jnp.clip(
-                q.raw_zero_point.astype(jnp.float32), jnp.float32(0.0), jnp.float32(1.0)
-            )
-            zp_f32 = jnp.rint(
-                jnp.float32(fmt.qmin) + u_zp * jnp.float32(fmt.qmax - fmt.qmin)
-            )
-            zp = fmt.encode(zp_f32)
+        s = q.scale(n_group=None)
+        zp_f32 = q.zero_point(n_group=None)
+        zp = None if zp_f32 is None else qspec.encoding.format.encode(zp_f32)
         return quantize(
             leaf.weight,
             eff_spec,
@@ -208,19 +200,19 @@ def convert(
 
 def strip(model: Any) -> Any:
     """Unwrap ``FakeQuantized`` nodes to their exact latent master weights; reject ``QArray`` with ``TypeError``."""
-    for _kp, path, leaf, _anc in iter_tree_leaves(model):
+
+    def _strip_leaf(
+        _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
+    ) -> Any:
         if isinstance(leaf, QArray):
             leaf._check_integrity(path=path)
             msg = f"Cannot strip QArray at path {path!r}; use lignax.resolve(model) or qarray.dequantize() instead"
             raise TypeError(msg)
-        if isinstance(leaf, (FakeQuantized, StaticQuantizer, LearnedQuantizer)):
-            leaf._check_integrity(path=path)
-
-    def _strip_leaf(
-        _kp: tuple[Any, ...], _path: str, leaf: Any, _anc: tuple[Any, ...]
-    ) -> Any:
         if isinstance(leaf, FakeQuantized):
+            leaf._check_integrity(path=path)
             return leaf.weight
+        if isinstance(leaf, (StaticQuantizer, LearnedQuantizer)):
+            leaf._check_integrity(path=path)
         return leaf
 
     return map_tree_leaves(model, _strip_leaf)
@@ -307,12 +299,7 @@ def prepared_template(
         sds = jax.ShapeDtypeStruct(w_shape, jnp.dtype(w_dtype_name))
 
         def _build_one(w: Array) -> FakeQuantized:
-            quantizer: DynamicQuantizer | LearnedQuantizer
-            if isinstance(qspec.range, Learned):
-                quantizer = LearnedQuantizer.init(qspec, w)
-            else:
-                quantizer = DynamicQuantizer(qspec)
-            return FakeQuantized(weight=w, quantizer=quantizer, compute_dtype=eff_cd)
+            return _build_fake_quantized(w, qspec, eff_cd)
 
         result = jax.eval_shape(_build_one, sds)
         memo[sig] = result

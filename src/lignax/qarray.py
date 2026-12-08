@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -12,16 +12,20 @@ import jax.tree_util as jtu
 import numpy as np
 
 from lignax import export_ops, numerics
-from lignax.errors import PartitionedNodeError, format_key_path
+from lignax.errors import (
+    PartitionedNodeError,
+    _NoDirectOpsMixin,
+    _safe_getattr,
+    format_key_path,
+)
 from lignax.formats import lanes_per_byte
 from lignax.packing import pack_values, unpack_values
+from lignax.rounding import _check_real_floating
 from lignax.spec import (
     Block,
     Block2D,
     Encoding,
     QSpec,
-    Tensor,
-    compute_blocked_view,
     normalize_float_dtype_name,
 )
 
@@ -32,41 +36,13 @@ if TYPE_CHECKING:
 _LEAF_TREEDEF = jtu.tree_structure(0)
 
 
-def _safe_getattr(obj: Any, attr: str, default: Any = "?") -> Any:
-    try:
-        return getattr(obj, attr, default)
-    except Exception:  # noqa: BLE001
-        return default
+@dataclass(frozen=True, eq=False)
+class QArray(_NoDirectOpsMixin):
+    """Frozen quantized tensor PyTree node with native ml_dtypes storage and explicit checkpoint packing."""
 
-
-def _qarray_op_error(op: str) -> TypeError:
-    return TypeError(
-        f"Direct {op} on QArray is not supported. "
+    _op_error_hint: ClassVar[str] = (
         "Call lignax.resolve(model) or qarray.dequantize() first to materialize floating weights."
     )
-
-
-def _onnx_shapes_match(
-    encoding: Encoding,
-    logical_shape: tuple[int, ...],
-    scale: Array,
-    zero_point: Array | None,
-) -> bool:
-    gran = encoding.scales[0].granularity
-    if isinstance(gran, Tensor) and gran.reduce_axes is None:
-        return scale.size == 1 and (zero_point is None or zero_point.size == 1)
-    try:
-        view = compute_blocked_view(gran, logical_shape)
-    except ValueError:
-        return False
-    if tuple(scale.shape) != view.scale_shape:
-        return False
-    return zero_point is None or tuple(zero_point.shape) == view.scale_shape
-
-
-@dataclass(frozen=True, eq=False)
-class QArray:
-    """Frozen quantized tensor PyTree node with native ml_dtypes storage and explicit checkpoint packing."""
 
     values: Any
     scale: Any
@@ -130,20 +106,7 @@ class QArray:
                 msg = f"QArray.{name} must be an array-like object with .shape and .dtype, got {type(arr).__name__}"
                 raise TypeError(msg)
 
-        sym = encoding.scales[0].symmetric
-        if sym and zero_point is not None:
-            msg = "zero_point must be None for symmetric encoding"
-            raise ValueError(msg)
-        if not sym and zero_point is None:
-            msg = "zero_point is required for asymmetric encoding"
-            raise ValueError(msg)
-        if len(encoding.scales) == 2:
-            if global_scale is None:
-                msg = "global_scale is required for two-level encoding"
-                raise ValueError(msg)
-        elif global_scale is not None:
-            msg = "global_scale must be None for single-level encoding"
-            raise ValueError(msg)
+        numerics._validate_external_scales(encoding, zero_point, global_scale)
 
         val_shape = tuple(values.shape)
         if packed:
@@ -234,16 +197,7 @@ class QArray:
         packed_vals, did_pack, pad_last = pack_values(self.values, self.encoding.format)
         if not did_pack:
             return self
-        return QArray(
-            values=packed_vals,
-            scale=self.scale,
-            zero_point=self.zero_point,
-            global_scale=self.global_scale,
-            encoding=self.encoding,
-            compute_dtype=self.compute_dtype,
-            packed=True,
-            pad_last=pad_last,
-        )
+        return replace(self, values=packed_vals, packed=True, pad_last=pad_last)
 
     def unpack(self) -> QArray:
         """Unpack uint8 lanes back to live native ml_dtypes codes (idempotent)."""
@@ -251,16 +205,7 @@ class QArray:
         if not self.packed:
             return self
         unpacked_vals = unpack_values(self.values, self.encoding.format, self.pad_last)
-        return QArray(
-            values=unpacked_vals,
-            scale=self.scale,
-            zero_point=self.zero_point,
-            global_scale=self.global_scale,
-            encoding=self.encoding,
-            compute_dtype=self.compute_dtype,
-            packed=False,
-            pad_last=0,
-        )
+        return replace(self, values=unpacked_vals, packed=False, pad_last=0)
 
     def dequantize(self, dtype: DTypeLike | None = None) -> Array:
         """Dequantize to floating array with stop_gradient on all stored leaves."""
@@ -282,27 +227,11 @@ class QArray:
             else jax.lax.stop_gradient(unpacked.global_scale)
         )
 
-        eligible, axis, block_size, squeeze_axes = export_ops.onnx_lowering_params(
-            unpacked.encoding,
-            v.ndim,
-            rounding="nearest",
+        prepared = export_ops._prepare_onnx_lowering(
+            unpacked.encoding, tuple(v.shape), s, zp, rounding="nearest"
         )
-        if eligible and not _onnx_shapes_match(
-            unpacked.encoding, tuple(v.shape), s, zp
-        ):
-            eligible = False
-
-        if eligible:
-            s_onnx = export_ops.to_onnx_canonical_param(
-                s, unpacked.encoding, squeeze_axes
-            )
-            zp_onnx = (
-                None
-                if zp is None
-                else export_ops.to_onnx_canonical_param(
-                    zp, unpacked.encoding, squeeze_axes
-                )
-            )
+        if prepared is not None:
+            s_onnx, zp_onnx, axis, block_size = prepared
             return export_ops.dequantize_linear(
                 v,
                 s_onnx,
@@ -333,53 +262,6 @@ class QArray:
             f"QArray(format={fmt_name!r}, {val_info}, compute_dtype={self.compute_dtype!r}, "
             f"packed={self.packed}, pad_last={self.pad_last})"
         )
-
-    def __array__(self, dtype: Any = None, copy: Any = None) -> Any:
-        del dtype, copy
-        raise _qarray_op_error("array conversion")
-
-    def __add__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("addition")
-
-    def __radd__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("addition")
-
-    def __sub__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("subtraction")
-
-    def __rsub__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("subtraction")
-
-    def __mul__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("multiplication")
-
-    def __rmul__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("multiplication")
-
-    def __matmul__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("matrix multiplication")
-
-    def __rmatmul__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("matrix multiplication")
-
-    def __truediv__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("division")
-
-    def __rtruediv__(self, other: Any) -> Any:
-        del other
-        raise _qarray_op_error("division")
-
-    def __neg__(self) -> Any:
-        raise _qarray_op_error("negation")
 
 
 def _qarray_flatten_with_keys(
@@ -445,11 +327,7 @@ def quantize(
     compute_dtype: DTypeLike | None = None,
 ) -> QArray:
     """Quantize floating ``x`` into a live (unpacked) ``QArray``."""
-    if not jnp.issubdtype(x.dtype, jnp.floating) or x.dtype == jnp.dtype(
-        "float8_e8m0fnu"
-    ):
-        msg = f"x must have a real floating dtype, got {x.dtype}"
-        raise TypeError(msg)
+    _check_real_floating(x, name="x")
     compute_dtype_name = normalize_float_dtype_name(
         x.dtype if compute_dtype is None else compute_dtype
     )
@@ -543,25 +421,19 @@ def validate_sharding(
     """Host-side guard rejecting invalid axis=-1 sharding on packed QArrays before shard_map."""
 
     def _walk(node: Any, sh: Any, key_path: tuple[Any, ...]) -> None:
-        path = format_key_path(key_path)
         if isinstance(node, QArray):
+            path = format_key_path(key_path)
             node._check_integrity(path=path)
             if isinstance(sh, QArray):
-                _validate_sharding_spec_obj(
-                    sh.values, path=f"{path}.values" if path else "values"
-                )
-                _validate_sharding_spec_obj(
-                    sh.scale, path=f"{path}.scale" if path else "scale"
-                )
+                child_specs = [("values", sh.values), ("scale", sh.scale)]
                 if not node.encoding.scales[0].symmetric:
-                    _validate_sharding_spec_obj(
-                        sh.zero_point,
-                        path=f"{path}.zero_point" if path else "zero_point",
-                    )
+                    child_specs.append(("zero_point", sh.zero_point))
                 if len(node.encoding.scales) == 2:
+                    child_specs.append(("global_scale", sh.global_scale))
+                for field_name, child_sh in child_specs:
                     _validate_sharding_spec_obj(
-                        sh.global_scale,
-                        path=f"{path}.global_scale" if path else "global_scale",
+                        child_sh,
+                        path=f"{path}.{field_name}" if path else field_name,
                     )
                 val_sharding = sh.values
             else:

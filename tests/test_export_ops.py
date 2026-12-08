@@ -19,7 +19,7 @@ from lignax.export_ops import (
     lowering_context,
     quantize_dequantize_linear as imported_qdq,
 )
-from lignax.qarray import quantize
+from lignax.qarray import QArray, quantize
 from lignax.quantizer import StaticQuantizer
 from tests.conftest import ref_onnx_dequantize_linear, ref_onnx_quantize_linear
 
@@ -633,6 +633,18 @@ class TestLayer2ExportRouting:
         )
         with lowering_context(mode="plain_onnx"):
             assert sq_blk2(jnp.ones((2, 4, 8), dtype=jnp.float32)).shape == (2, 4, 8)
+
+        # Unvalidated QArray with non-divisible block shape bypasses export_ops and raises ValueError
+        bad_qa = QArray(
+            values=jnp.zeros((4, 5), dtype=jnp.int4),
+            scale=jnp.ones((4, 2), dtype=jnp.float32),
+            zero_point=None,
+            global_scale=None,
+            encoding=enc_blk2,
+            compute_dtype="float32",
+        )
+        with pytest.raises(ValueError, match="Block shape mismatch"):
+            bad_qa.dequantize()
 
         # plain_onnx with Block granularity, live MXFP4/MXFP8 QArray.dequantize, and E8M0 0x00 safety
         xb = jnp.ones((2, 8), dtype=jnp.float32) * 2.0

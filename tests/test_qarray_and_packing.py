@@ -32,25 +32,11 @@ from lignax.spec import (
 )
 from tests.conftest import (
     assert_aux_data_allowed,
+    assert_bitwise_equal as _assert_bitwise_equal,
     build_npy_stream,
     build_raw_npy_bytes,
     make_mock_vit,
 )
-
-
-def _assert_bitwise_equal(actual: jax.Array, expected: jax.Array) -> None:
-    a = np.asarray(actual)
-    b = np.asarray(expected)
-    assert a.dtype == b.dtype
-    assert a.shape == b.shape
-    a_f32 = a.astype(np.float32) if a.dtype != np.float32 else a
-    b_f32 = b.astype(np.float32) if b.dtype != np.float32 else b
-    np.testing.assert_array_equal(np.isnan(a_f32), np.isnan(b_f32))
-    mask = ~np.isnan(a_f32)
-    if a.dtype == np.float32:
-        np.testing.assert_array_equal(a[mask].view(np.uint32), b[mask].view(np.uint32))
-    else:
-        np.testing.assert_array_equal(a[mask], b[mask])
 
 
 class TestQArrayContractsAndParity:

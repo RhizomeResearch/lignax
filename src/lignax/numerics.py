@@ -9,9 +9,17 @@ import jax
 import jax.numpy as jnp
 
 from lignax import formats
-from lignax.rounding import round_to
+from lignax.rounding import (
+    _E8M0_DTYPE,
+    _canonicalize_zero_f32,
+    _check_real_floating,
+    _hard_clip,
+    _validate_rounding,
+    round_to,
+)
 from lignax.spec import (
     AbsMax,
+    BlockedViewSpec,
     Encoding,
     Fixed,
     Learned,
@@ -28,21 +36,14 @@ if TYPE_CHECKING:
 
 _FP8_E4M3_SCALE_MIN = 2.0**-9
 _FP8_E4M3_SCALE_MAX = 448.0
-
-
-def _check_real_floating(x: Array, *, name: str = "x") -> None:
-    if not jnp.issubdtype(x.dtype, jnp.floating) or x.dtype == jnp.dtype(
-        "float8_e8m0fnu"
-    ):
-        msg = f"{name} must have a real floating dtype, got {x.dtype}"
-        raise TypeError(msg)
+_FP8_E4M3_FORMAT = formats.get("fp8_e4m3fn")
 
 
 def _check_scale_floating(scale: Array, *, allow_e8m0: bool, name: str) -> None:
     if not jnp.issubdtype(scale.dtype, jnp.floating):
         msg = f"{name} must have a floating dtype, got {scale.dtype}"
         raise TypeError(msg)
-    if not allow_e8m0 and scale.dtype == jnp.dtype("float8_e8m0fnu"):
+    if not allow_e8m0 and scale.dtype == _E8M0_DTYPE:
         msg = f"{name} cannot use float8_e8m0fnu unless encoding scale_dtype is 'float8_e8m0fnu'"
         raise ValueError(msg)
 
@@ -103,12 +104,38 @@ def _decode_e8m0_scale_parts(scale_e8m0: Array) -> tuple[Array, Array, Array, Ar
 def _quantize_e4m3_scale(raw_scale: Array) -> Array:
     """Nearest-even FP8 E4M3FN positive scale clamped to [2^-9, 448.0]."""
     raw = raw_scale.astype(jnp.float32)
-    lo = jnp.float32(_FP8_E4M3_SCALE_MIN)
-    hi = jnp.float32(_FP8_E4M3_SCALE_MAX)
-    clamped = jnp.where(raw < lo, lo, jnp.where(raw > hi, hi, raw))
-    fp8_fmt = formats.get("fp8_e4m3fn")
-    snapped = fp8_fmt.quantize_elements(clamped, "nearest", None)
-    return fp8_fmt.encode(snapped)
+    clamped = _hard_clip(
+        raw, jnp.float32(_FP8_E4M3_SCALE_MIN), jnp.float32(_FP8_E4M3_SCALE_MAX)
+    )
+    snapped = _FP8_E4M3_FORMAT.quantize_elements(clamped, "nearest", None)
+    return _FP8_E4M3_FORMAT.encode(snapped)
+
+
+def _reduce_blocked_absmax(x_f32: Array, view: BlockedViewSpec) -> Array:
+    x_view = x_f32.reshape(view.x_view_shape)
+    amax = (
+        jnp.max(jnp.abs(x_view), axis=view.view_reduce_axes, keepdims=True)
+        if view.view_reduce_axes
+        else jnp.abs(x_view)
+    )
+    return amax.reshape(view.scale_shape)
+
+
+def _reduce_blocked_minmax(x_f32: Array, view: BlockedViewSpec) -> tuple[Array, Array]:
+    x_view = x_f32.reshape(view.x_view_shape)
+    if view.view_reduce_axes:
+        r_min = jnp.minimum(
+            jnp.min(x_view, axis=view.view_reduce_axes, keepdims=True),
+            jnp.float32(0.0),
+        )
+        r_max = jnp.maximum(
+            jnp.max(x_view, axis=view.view_reduce_axes, keepdims=True),
+            jnp.float32(0.0),
+        )
+    else:
+        r_min = jnp.minimum(x_view, jnp.float32(0.0))
+        r_max = jnp.maximum(x_view, jnp.float32(0.0))
+    return r_min.reshape(view.scale_shape), r_max.reshape(view.scale_shape)
 
 
 def estimate_absmax(
@@ -119,22 +146,13 @@ def estimate_absmax(
     """Compute dynamic absmax scales (single-level or two-level NVFP4)."""
     inner = encoding.scales[0]
     inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
-    x_view = x_f32.reshape(inner_view.x_view_shape)
-    amax_b = (
-        jnp.max(jnp.abs(x_view), axis=inner_view.view_reduce_axes, keepdims=True)
-        if inner_view.view_reduce_axes
-        else jnp.abs(x_view)
-    )
-    amax_b = amax_b.reshape(inner_view.scale_shape)
+    amax_b = _reduce_blocked_absmax(x_f32, inner_view)
 
     if len(encoding.scales) == 2:
         outer = encoding.scales[1]
         outer_view = compute_blocked_view(outer.granularity, x_f32.shape)
-        amax_g = (
-            jnp.max(jnp.abs(x_f32), axis=outer_view.view_reduce_axes, keepdims=True)
-            if outer_view.view_reduce_axes
-            else jnp.abs(x_f32)
-        )
+        # Inner Block/Block2D partitions x_f32 and outer is Tensor(), so max(amax_b) == max(|x_f32|).
+        amax_g = jnp.max(amax_b, axis=outer_view.view_reduce_axes, keepdims=True)
         max_fmt = jnp.float32(encoding.format.qmax)
         max_scale_fmt = jnp.float32(_FP8_E4M3_SCALE_MAX)
         raw_global = amax_g / (max_fmt * max_scale_fmt)
@@ -169,21 +187,7 @@ def estimate_minmax(
     """Compute overflow-safe zero-inclusive asymmetric minmax (scale, zero_point)."""
     inner = encoding.scales[0]
     inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
-    x_view = x_f32.reshape(inner_view.x_view_shape)
-    if inner_view.view_reduce_axes:
-        r_min = jnp.minimum(
-            jnp.min(x_view, axis=inner_view.view_reduce_axes, keepdims=True),
-            jnp.float32(0.0),
-        )
-        r_max = jnp.maximum(
-            jnp.max(x_view, axis=inner_view.view_reduce_axes, keepdims=True),
-            jnp.float32(0.0),
-        )
-    else:
-        r_min = jnp.minimum(x_view, jnp.float32(0.0))
-        r_max = jnp.maximum(x_view, jnp.float32(0.0))
-    r_min = r_min.reshape(inner_view.scale_shape)
-    r_max = r_max.reshape(inner_view.scale_shape)
+    r_min, r_max = _reduce_blocked_minmax(x_f32, inner_view)
 
     qmin = jnp.float32(encoding.format.qmin)
     qmax = jnp.float32(encoding.format.qmax)
@@ -194,8 +198,9 @@ def estimate_minmax(
         jnp.float32(1.0),
         jnp.maximum(raw_scale, jnp.float32(eps)),
     )
-    zp_f32 = jnp.clip(jnp.rint(qmin - r_min / scale), qmin, qmax)
-    zp_f32 = jnp.where(zp_f32 == jnp.float32(0.0), jnp.float32(0.0), zp_f32)
+    zp_f32 = _canonicalize_zero_f32(
+        jnp.clip(jnp.rint(qmin - r_min / scale), qmin, qmax)
+    )
     zp = encoding.format.encode(zp_f32)
     return scale, zp, None
 
@@ -222,21 +227,30 @@ def _validate_external_scales(
     zero_point: Array | None,
     global_scale: Array | None,
 ) -> None:
-    if len(encoding.scales) == 2:
-        if global_scale is None:
-            msg = "Two-level encoding requires global_scale"
-            raise ValueError(msg)
-    elif global_scale is not None:
-        msg = "global_scale is only valid for two-level encodings"
-        raise ValueError(msg)
-
     if encoding.scales[0].symmetric:
         if zero_point is not None:
-            msg = "zero_point must be None for symmetric encodings"
+            msg = "zero_point must be None for symmetric encoding"
             raise ValueError(msg)
     elif zero_point is None:
-        msg = "zero_point is required for asymmetric encodings"
+        msg = "zero_point is required for asymmetric encoding"
         raise ValueError(msg)
+
+    if len(encoding.scales) == 2:
+        if global_scale is None:
+            msg = "global_scale is required for two-level encoding"
+            raise ValueError(msg)
+    elif global_scale is not None:
+        msg = "global_scale must be None for single-level encoding (only valid for two-level encodings)"
+        raise ValueError(msg)
+
+
+def _validate_encoding_views(
+    encoding: Encoding, shape: tuple[int, ...]
+) -> BlockedViewSpec:
+    inner_view = compute_blocked_view(encoding.scales[0].granularity, shape)
+    if len(encoding.scales) == 2:
+        compute_blocked_view(encoding.scales[1].granularity, shape)
+    return inner_view
 
 
 def _reshape_params_for_view(
@@ -246,15 +260,22 @@ def _reshape_params_for_view(
     scale: Array,
     zero_point: Array | None,
     global_scale: Array | None,
-) -> tuple[Array, Array | None, Array | None]:
-    allow_e8m0 = encoding.scales[0].scale_dtype == "float8_e8m0fnu"
-    _check_scale_floating(scale, allow_e8m0=allow_e8m0, name="scale")
+    *,
+    validate_dtypes: bool = True,
+) -> tuple[tuple[int, ...], Array | None, Array | None, Array | None]:
+    if validate_dtypes:
+        allow_e8m0 = encoding.scales[0].scale_dtype == "float8_e8m0fnu"
+        _check_scale_floating(scale, allow_e8m0=allow_e8m0, name="scale")
     gran = encoding.scales[0].granularity
     s_view_shape = scale_to_blocked_view_shape(gran, scale.shape)
     if jnp.broadcast_shapes(x_view_shape, s_view_shape) != x_view_shape:
         msg = f"scale shape {scale.shape} is not broadcast-compatible into target shape {x_shape}"
         raise ValueError(msg)
-    scale_view = scale.astype(jnp.float32).reshape(s_view_shape)
+    scale_view: Array | None = (
+        None
+        if scale.dtype == _E8M0_DTYPE
+        else scale.astype(jnp.float32).reshape(s_view_shape)
+    )
 
     zp_view: Array | None = None
     if zero_point is not None:
@@ -266,7 +287,8 @@ def _reshape_params_for_view(
 
     gs_view: Array | None = None
     if global_scale is not None:
-        _check_scale_floating(global_scale, allow_e8m0=False, name="global_scale")
+        if validate_dtypes:
+            _check_scale_floating(global_scale, allow_e8m0=False, name="global_scale")
         if jnp.broadcast_shapes(x_shape, global_scale.shape) != x_shape:
             msg = f"global_scale shape {global_scale.shape} is not broadcast-compatible into target shape {x_shape}"
             raise ValueError(msg)
@@ -278,7 +300,69 @@ def _reshape_params_for_view(
         gs_view_shape = scale_to_blocked_view_shape(gran, gs_f32.shape)
         gs_view = gs_f32.reshape(gs_view_shape)
 
-    return scale_view, zp_view, gs_view
+    return s_view_shape, scale_view, zp_view, gs_view
+
+
+def _fake_quant_view(
+    x_view: Array,
+    scale: Array,
+    s_view_shape: tuple[int, ...],
+    scale_view: Array | None,
+    zp_view: Array | None,
+    gs_view: Array | None,
+    *,
+    spec: QSpec,
+    key: Array | None,
+    out_dtype_name: str,
+) -> Array:
+    if scale.dtype == _E8M0_DTYPE:
+        _is_min, s_hi, pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
+        x_hat_f32 = _mul_primal_only(
+            spec.estimator(
+                _mul_primal_only(x_view, pre_mul.reshape(s_view_shape)),
+                s_hi.reshape(s_view_shape),
+                None,
+                spec.encoding.format,
+                spec.rounding,
+                key,
+                jnp.float32,
+            ),
+            post_mul.reshape(s_view_shape),
+        )
+        return x_hat_f32.astype(jnp.dtype(out_dtype_name))
+    assert scale_view is not None
+    return spec.estimator(
+        x_view,
+        scale_view,
+        zp_view,
+        spec.encoding.format,
+        spec.rounding,
+        key,
+        jnp.dtype(out_dtype_name),
+        global_scale=gs_view,
+    )
+
+
+def _dequantize_view(
+    q_view: Array,
+    scale: Array,
+    s_view_shape: tuple[int, ...],
+    scale_view: Array | None,
+    zp_view: Array | None,
+    gs_view: Array | None,
+    *,
+    out_dtype_name: str,
+) -> Array:
+    if scale.dtype == _E8M0_DTYPE:
+        _is_min, s_hi, _pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
+        out_f32 = (q_view * s_hi.reshape(s_view_shape)) * post_mul.reshape(s_view_shape)
+        return out_f32.astype(jnp.dtype(out_dtype_name))
+    assert scale_view is not None
+    delta = q_view if zp_view is None else (q_view - zp_view)
+    out_f32 = (
+        (delta * scale_view) if gs_view is None else (delta * scale_view) * gs_view
+    )
+    return out_f32.astype(jnp.dtype(out_dtype_name))
 
 
 def representable_range(
@@ -297,7 +381,7 @@ def representable_range(
 
     qmin = jnp.float32(encoding.format.qmin)
     qmax = jnp.float32(encoding.format.qmax)
-    if scale.dtype == jnp.dtype("float8_e8m0fnu"):
+    if scale.dtype == _E8M0_DTYPE:
         _is_min, s_hi, _pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
         return (qmin * s_hi) * post_mul, (qmax * s_hi) * post_mul
 
@@ -324,16 +408,12 @@ def fake_quant(
 ) -> Array:
     """Differentiable float32 fake quantization with optional external scale parameters."""
     _check_real_floating(x, name="x")
-    if spec.rounding == "stochastic" and key is None:
-        msg = "Stochastic rounding requires a non-None PRNG key"
-        raise ValueError(msg)
+    _validate_rounding(spec.rounding, key)
     out_dtype_name = normalize_float_dtype_name(
         x.dtype if out_dtype is None else out_dtype
     )
     encoding = spec.encoding
-    inner_view = compute_blocked_view(encoding.scales[0].granularity, x.shape)
-    if len(encoding.scales) == 2:
-        compute_blocked_view(encoding.scales[1].granularity, x.shape)
+    inner_view = _validate_encoding_views(encoding, x.shape)
 
     x_f32 = x.astype(jnp.float32)
     if scale is None:
@@ -350,7 +430,7 @@ def fake_quant(
         _validate_external_scales(encoding, zero_point, global_scale)
 
     x_view = x_f32.reshape(inner_view.x_view_shape)
-    scale_view, zp_view, gs_view = _reshape_params_for_view(
+    s_view_shape, scale_view, zp_view, gs_view = _reshape_params_for_view(
         encoding,
         x.shape,
         inner_view.x_view_shape,
@@ -358,39 +438,17 @@ def fake_quant(
         zero_point,
         global_scale,
     )
-
-    if scale.dtype == jnp.dtype("float8_e8m0fnu"):
-        gran = encoding.scales[0].granularity
-        s_view_shape = scale_to_blocked_view_shape(gran, scale.shape)
-        _is_min, s_hi, pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
-        s_hi_v = s_hi.reshape(s_view_shape)
-        pre_mul_v = pre_mul.reshape(s_view_shape)
-        post_mul_v = post_mul.reshape(s_view_shape)
-        x_hat_f32 = _mul_primal_only(
-            spec.estimator(
-                _mul_primal_only(x_view, pre_mul_v),
-                s_hi_v,
-                None,
-                encoding.format,
-                spec.rounding,
-                key,
-                jnp.float32,
-            ),
-            post_mul_v,
-        )
-        return x_hat_f32.astype(jnp.dtype(out_dtype_name)).reshape(x.shape)
-
-    x_hat_view = spec.estimator(
+    return _fake_quant_view(
         x_view,
+        scale,
+        s_view_shape,
         scale_view,
         zp_view,
-        encoding.format,
-        spec.rounding,
-        key,
-        jnp.dtype(out_dtype_name),
-        global_scale=gs_view,
-    )
-    return x_hat_view.reshape(x.shape)
+        gs_view,
+        spec=spec,
+        key=key,
+        out_dtype_name=out_dtype_name,
+    ).reshape(x.shape)
 
 
 def quantize_raw(
@@ -404,16 +462,13 @@ def quantize_raw(
 ) -> tuple[Array, Array, Array | None, Array | None]:
     """Quantize floating ``x`` into ``(codes, scale, zero_point, global_scale)``."""
     _check_real_floating(x, name="x")
-    if spec.rounding == "stochastic" and key is None:
-        msg = "Stochastic rounding requires a non-None PRNG key"
-        raise ValueError(msg)
+    _validate_rounding(spec.rounding, key)
     encoding = spec.encoding
     inner = encoding.scales[0]
-    inner_view = compute_blocked_view(inner.granularity, x.shape)
-    if len(encoding.scales) == 2:
-        compute_blocked_view(encoding.scales[1].granularity, x.shape)
+    inner_view = _validate_encoding_views(encoding, x.shape)
 
     x_f32 = x.astype(jnp.float32)
+    validate_dtypes = True
     if scale is None:
         if zero_point is not None or global_scale is not None:
             msg = "zero_point and global_scale require scale to also be provided"
@@ -432,36 +487,37 @@ def quantize_raw(
         if global_scale is not None:
             _check_scale_floating(global_scale, allow_e8m0=False, name="global_scale")
             global_scale = global_scale.astype(jnp.float32)
+        validate_dtypes = False
 
     x_view = x_f32.reshape(inner_view.x_view_shape)
-    scale_view, zp_view, gs_view = _reshape_params_for_view(
+    s_view_shape, scale_view, zp_view, gs_view = _reshape_params_for_view(
         encoding,
         x.shape,
         inner_view.x_view_shape,
         scale,
         zero_point,
         global_scale,
+        validate_dtypes=validate_dtypes,
     )
 
     fmt = encoding.format
-    if scale.dtype == jnp.dtype("float8_e8m0fnu"):
-        s_view_shape = scale_to_blocked_view_shape(inner.granularity, scale.shape)
+    if scale.dtype == _E8M0_DTYPE:
         _is_min, s_hi, pre_mul, _post_mul = _decode_e8m0_scale_parts(scale)
         v = (x_view * pre_mul.reshape(s_view_shape)) / s_hi.reshape(s_view_shape)
     else:
+        assert scale_view is not None
         eff_scale = scale_view if gs_view is None else scale_view * gs_view
         v = x_view / eff_scale
 
     if zp_view is None:
         q_f32 = fmt.quantize_elements(v, spec.rounding, key)
         if not fmt.is_floating:
-            q_f32 = jnp.where(q_f32 == jnp.float32(0.0), jnp.float32(0.0), q_f32)
+            q_f32 = _canonicalize_zero_f32(q_f32)
     else:
-        qmin = jnp.float32(fmt.qmin)
-        qmax = jnp.float32(fmt.qmax)
         q_f32 = round_to(v, spec.rounding, key=key) + zp_view
-        q_f32 = jnp.where(q_f32 < qmin, qmin, jnp.where(q_f32 > qmax, qmax, q_f32))
-        q_f32 = jnp.where(q_f32 == jnp.float32(0.0), jnp.float32(0.0), q_f32)
+        q_f32 = _canonicalize_zero_f32(
+            _hard_clip(q_f32, jnp.float32(fmt.qmin), jnp.float32(fmt.qmax))
+        )
 
     codes = fmt.encode(q_f32.reshape(x.shape))
     zp_out: Array | None = None
@@ -491,14 +547,11 @@ def dequantize(
         msg = f"codes.dtype ({codes.dtype}) does not match encoding native_dtype ({expected_code_dt})"
         raise TypeError(msg)
     _validate_external_scales(encoding, zero_point, global_scale)
-    inner = encoding.scales[0]
-    inner_view = compute_blocked_view(inner.granularity, codes.shape)
-    if len(encoding.scales) == 2:
-        compute_blocked_view(encoding.scales[1].granularity, codes.shape)
+    inner_view = _validate_encoding_views(encoding, codes.shape)
 
     q_f32 = encoding.format.decode(codes)
     q_view = q_f32.reshape(inner_view.x_view_shape)
-    scale_view, zp_view, gs_view = _reshape_params_for_view(
+    s_view_shape, scale_view, zp_view, gs_view = _reshape_params_for_view(
         encoding,
         codes.shape,
         inner_view.x_view_shape,
@@ -506,20 +559,15 @@ def dequantize(
         zero_point,
         global_scale,
     )
-
-    if scale.dtype == jnp.dtype("float8_e8m0fnu"):
-        s_view_shape = scale_to_blocked_view_shape(inner.granularity, scale.shape)
-        _is_min, s_hi, _pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
-        out_view_f32 = (q_view * s_hi.reshape(s_view_shape)) * post_mul.reshape(
-            s_view_shape
-        )
-        return out_view_f32.reshape(codes.shape).astype(jnp.dtype(out_dtype_name))
-
-    delta = q_view if zp_view is None else (q_view - zp_view)
-    out_view_f32 = (
-        (delta * scale_view) if gs_view is None else (delta * scale_view) * gs_view
-    )
-    return out_view_f32.reshape(codes.shape).astype(jnp.dtype(out_dtype_name))
+    return _dequantize_view(
+        q_view,
+        scale,
+        s_view_shape,
+        scale_view,
+        zp_view,
+        gs_view,
+        out_dtype_name=out_dtype_name,
+    ).reshape(codes.shape)
 
 
 __all__ = [
