@@ -181,7 +181,7 @@ def clip_latent(
     if total_elems == 0:
         return clipped_model, {
             "global_clipped_fraction": jnp.zeros((), dtype=jnp.float32),
-            "per_leaf": {},
+            "per_leaf": per_leaf_metrics,
         }
     global_frac = jnp.sum(jnp.stack(clipped_counts)) / jnp.float32(total_elems)
     return clipped_model, {
@@ -252,9 +252,27 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             leaf_eps_frac = jnp.zeros((), dtype=jnp.float32)
 
         if eff_scale.size > 0:
-            s_min = jnp.min(eff_scale)
-            s_max = jnp.max(eff_scale)
-            nonfinite = jnp.sum((~jnp.isfinite(eff_scale)).astype(jnp.int32))
+            if (
+                isinstance(q, StaticQuantizer)
+                and q.global_scale is None
+                and q.scale.dtype == jnp.dtype("float8_e8m0fnu")
+            ):
+                # Reduce in uint8 code order so XLA CPU DAZ/FTZ does not flush 0x00 (2^-127) to 0.0.
+                u = jax.lax.bitcast_convert_type(q.scale, jnp.uint8)
+                is_nan = u == jnp.uint8(255)
+                has_nan = jnp.any(is_nan)
+                nonfinite = jnp.sum(is_nan.astype(jnp.int32))
+                min_f32 = jax.lax.bitcast_convert_type(
+                    jnp.min(u), jnp.float8_e8m0fnu
+                ).astype(jnp.float32)
+                s_min = jnp.where(has_nan, jnp.float32(jnp.nan), min_f32)
+                s_max = jax.lax.bitcast_convert_type(
+                    jnp.max(u), jnp.float8_e8m0fnu
+                ).astype(jnp.float32)
+            else:
+                s_min = jnp.min(eff_scale)
+                s_max = jnp.max(eff_scale)
+                nonfinite = jnp.sum((~jnp.isfinite(eff_scale)).astype(jnp.int32))
             leaf_mins.append(s_min)
             leaf_maxs.append(s_max)
             leaf_nonfinites.append(nonfinite)
@@ -299,12 +317,20 @@ def quantizer_health(model: Any) -> dict[str, Any]:
         }
 
     return {
-        "scale_min": jnp.zeros((), dtype=jnp.float32)
-        if not leaf_mins
-        else jnp.min(jnp.stack(leaf_mins)),
-        "scale_max": jnp.zeros((), dtype=jnp.float32)
-        if not leaf_maxs
-        else jnp.max(jnp.stack(leaf_maxs)),
+        "scale_min": (
+            jnp.zeros((), dtype=jnp.float32)
+            if not leaf_mins
+            else (
+                leaf_mins[0] if len(leaf_mins) == 1 else jnp.min(jnp.stack(leaf_mins))
+            )
+        ),
+        "scale_max": (
+            jnp.zeros((), dtype=jnp.float32)
+            if not leaf_maxs
+            else (
+                leaf_maxs[0] if len(leaf_maxs) == 1 else jnp.max(jnp.stack(leaf_maxs))
+            )
+        ),
         "scale_at_eps_fraction": (
             jnp.zeros((), dtype=jnp.float32)
             if eps_denom == 0
@@ -383,8 +409,8 @@ def quantization_snr(float_model: Any, q_model: Any) -> dict[str, dict[str, Arra
         ref = float_leaves[path]
         if (
             not isinstance(ref, (jax.Array, np.ndarray))
-            or not jnp.issubdtype(jnp.dtype(ref.dtype), jnp.floating)
-            or jnp.dtype(ref.dtype) == jnp.dtype("float8_e8m0fnu")
+            or not jnp.issubdtype(ref.dtype, jnp.floating)
+            or ref.dtype == jnp.dtype("float8_e8m0fnu")
         ):
             msg = f"quantization_snr: leaf at path {path!r} in float_model is not a real floating array"
             raise ValueError(msg)

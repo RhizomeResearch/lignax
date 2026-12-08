@@ -309,14 +309,15 @@ class TestClipLatent:
             ).raw_scale[0, 0]
             assert float(ds_f64) == pytest.approx(127.0)
 
-        # 7. 0-size FakeQuantized leaf produces empty per_leaf and 0.0 global_clipped_fraction
+        # 7. 0-size FakeQuantized leaf retains per_leaf entry with 0.0 and 0.0 global_clipped_fraction
         w_empty = jnp.zeros((0, 8), dtype=jnp.float32)
         lq_empty = LearnedQuantizer.init(presets.w4_per_channel, w_empty)
         _, m_empty = clip_latent(
             {"empty": FakeQuantized(w_empty, lq_empty, "float32")},
             return_metrics=True,
         )
-        assert m_empty["per_leaf"] == {}
+        assert set(m_empty["per_leaf"].keys()) == {"empty"}
+        assert float(m_empty["per_leaf"]["empty"]) == 0.0
         assert float(m_empty["global_clipped_fraction"]) == 0.0
 
 
@@ -403,6 +404,35 @@ class TestTelemetryAndSNR:
         assert float(h_0["per_leaf"]["empty"]["scale_min"]) == 0.0
         assert float(h_0["scale_min"]) == 0.0 and float(h_0["scale_max"]) == 0.0
 
+        # 6. StaticQuantizer with float8_e8m0fnu preserves 0x00 (2^-127) and detects 0xFF NaN under jit
+        s_e8m0_min = jax.lax.bitcast_convert_type(
+            jnp.array([[0], [127]], dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        sq_e8m0 = StaticQuantizer(
+            scale=s_e8m0_min,
+            zero_point=None,
+            global_scale=None,
+            spec=QSpec(presets.mxfp4.encoding, fixed),
+        )
+        h_e8m0 = jax.jit(quantizer_health)({"mx": sq_e8m0})
+        assert float(h_e8m0["scale_min"]) == np.float32(2.0**-127)
+        assert float(h_e8m0["scale_max"]) == np.float32(1.0)
+        assert int(h_e8m0["nonfinite_scale_count"]) == 0
+
+        s_e8m0_nan = jax.lax.bitcast_convert_type(
+            jnp.array([[0], [255]], dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        sq_e8m0_nan = StaticQuantizer(
+            scale=s_e8m0_nan,
+            zero_point=None,
+            global_scale=None,
+            spec=QSpec(presets.mxfp4.encoding, fixed),
+        )
+        h_e8m0_nan = jax.jit(quantizer_health)({"mx": sq_e8m0_nan})
+        assert bool(jnp.isnan(h_e8m0_nan["scale_min"]))
+        assert bool(jnp.isnan(h_e8m0_nan["scale_max"]))
+        assert int(h_e8m0_nan["nonfinite_scale_count"]) == 1
+
     def test_quantization_snr_precision_stochastic_and_edge_cases(self) -> None:
         key = jax.random.key(10)
         w = jax.random.normal(key, (8, 16), dtype=jnp.float32)
@@ -482,13 +512,15 @@ class TestTelemetryAndSNR:
         assert np.isneginf(float(snr_zsig["z"]["sqnr_db"]))
         assert np.isposinf(float(snr_zsig["z"]["rel_l2_error"]))
 
-        # Mismatched float_model raises ValueError (missing path, wrong dtype, wrong shape)
+        # Mismatched float_model raises ValueError (missing path, wrong dtype incl. PRNG key, wrong shape)
         with pytest.raises(ValueError, match="missing from float_model"):
             quantization_snr({}, {"w": q_model["w"]})
         with pytest.raises(ValueError, match="not a real floating array"):
             quantization_snr(
                 {"w": jnp.ones((8, 16), dtype=jnp.int32)}, {"w": q_model["w"]}
             )
+        with pytest.raises(ValueError, match="not a real floating array"):
+            quantization_snr({"w": jax.random.key(0)}, {"w": q_model["w"]})
         with pytest.raises(ValueError, match="shape mismatch"):
             quantization_snr(
                 {"w": jnp.ones((4, 16), dtype=jnp.float32)}, {"w": q_model["w"]}

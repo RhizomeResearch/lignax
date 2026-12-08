@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from lignax import formats
-from lignax.rounding import _ste_decoupled, round_to, ste_identity
+from lignax.rounding import round_to
 from lignax.spec import (
     AbsMax,
     Encoding,
@@ -67,6 +67,23 @@ def _quantize_e8m0_scale(amax: Array, qmax: float) -> Array:
     e8m0_code = jnp.where(mag == jnp.uint32(0x7F800000), jnp.int32(254), e8m0_code)
     e8m0_code = jnp.where(mag > jnp.uint32(0x7F800000), jnp.int32(255), e8m0_code)
     return jax.lax.bitcast_convert_type(e8m0_code.astype(jnp.uint8), jnp.float8_e8m0fnu)
+
+
+@jax.custom_jvp
+def _mul_primal_only(x: Array, factor: Array) -> Array:
+    """Multiply primal by ``factor`` with unit tangent for ``pre_mul * post_mul == 1`` pairs."""
+    return x * factor
+
+
+@_mul_primal_only.defjvp
+def _mul_primal_only_jvp(
+    primals: tuple[Array, Array],
+    tangents: tuple[Array, Array],
+) -> tuple[Array, Array]:
+    x, factor = primals
+    dx, _df = tangents
+    out = x * factor
+    return out, jnp.broadcast_to(dx, out.shape)
 
 
 def _decode_e8m0_scale_parts(scale_e8m0: Array) -> tuple[Array, Array, Array, Array]:
@@ -345,43 +362,23 @@ def fake_quant(
     if scale.dtype == jnp.dtype("float8_e8m0fnu"):
         gran = encoding.scales[0].granularity
         s_view_shape = scale_to_blocked_view_shape(gran, scale.shape)
-        is_min, s_hi, pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
-        is_min_v = is_min.reshape(s_view_shape)
+        _is_min, s_hi, pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
         s_hi_v = s_hi.reshape(s_view_shape)
         pre_mul_v = pre_mul.reshape(s_view_shape)
         post_mul_v = post_mul.reshape(s_view_shape)
-
-        est_normal = spec.estimator(
-            x_view,
-            s_hi_v,
-            None,
-            encoding.format,
-            spec.rounding,
-            key,
-            jnp.float32,
+        x_hat_f32 = _mul_primal_only(
+            spec.estimator(
+                _mul_primal_only(x_view, pre_mul_v),
+                s_hi_v,
+                None,
+                encoding.format,
+                spec.rounding,
+                key,
+                jnp.float32,
+            ),
+            post_mul_v,
         )
-        fmt = encoding.format
-        v_min = (x_view * pre_mul_v) / s_hi_v
-        q_min = fmt.quantize_elements(v_min, spec.rounding, key)
-        if not fmt.is_floating:
-            q_min = jnp.where(q_min == jnp.float32(0.0), jnp.float32(0.0), q_min)
-        primal_min = (q_min * s_hi_v) * post_mul_v
-        if spec.estimator is ste_identity:
-            surr_min = x_view
-        else:
-            in_bounds = (v_min >= jnp.float32(fmt.qmin)) & (
-                v_min <= jnp.float32(fmt.qmax)
-            )
-            surr_min = jnp.where(
-                jnp.isnan(x_view),
-                x_view,
-                jnp.where(in_bounds, x_view, jax.lax.stop_gradient(primal_min)),
-            )
-        est_min = _ste_decoupled(surr_min, primal_min)
-        x_hat_view = jnp.where(is_min_v, est_min, est_normal).astype(
-            jnp.dtype(out_dtype_name)
-        )
-        return x_hat_view.reshape(x.shape)
+        return x_hat_f32.astype(jnp.dtype(out_dtype_name)).reshape(x.shape)
 
     x_hat_view = spec.estimator(
         x_view,
@@ -429,7 +426,7 @@ def quantize_raw(
         )
         if inner.scale_dtype == "float32":
             scale = scale.astype(jnp.float32)
-        elif jnp.dtype(scale.dtype) != jnp.dtype(inner.scale_dtype):
+        elif scale.dtype != jnp.dtype(inner.scale_dtype):
             msg = f"External scale dtype {scale.dtype} must match encoding scale_dtype {inner.scale_dtype!r}"
             raise ValueError(msg)
         if global_scale is not None:
@@ -490,7 +487,7 @@ def dequantize(
     """Decode ``codes`` to float32, subtract optional ``zero_point``, multiply by scale(s), and cast."""
     out_dtype_name = normalize_float_dtype_name(out_dtype)
     expected_code_dt = jnp.dtype(encoding.format.native_dtype)
-    if jnp.dtype(codes.dtype) != expected_code_dt:
+    if codes.dtype != expected_code_dt:
         msg = f"codes.dtype ({codes.dtype}) does not match encoding native_dtype ({expected_code_dt})"
         raise TypeError(msg)
     _validate_external_scales(encoding, zero_point, global_scale)

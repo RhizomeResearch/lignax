@@ -159,8 +159,9 @@ def roles(model: Any) -> Any:
 def _is_real_float(leaf: Any) -> bool:
     if not isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct, np.ndarray)):
         return False
-    dt = jnp.dtype(leaf.dtype)
-    return bool(jnp.issubdtype(dt, jnp.floating)) and dt != jnp.dtype("float8_e8m0fnu")
+    return bool(jnp.issubdtype(leaf.dtype, jnp.floating)) and leaf.dtype != jnp.dtype(
+        "float8_e8m0fnu"
+    )
 
 
 def trainable_mask(model: Any) -> Any:

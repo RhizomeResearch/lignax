@@ -634,7 +634,7 @@ class TestLayer2ExportRouting:
         with lowering_context(mode="plain_onnx"):
             assert sq_blk2(jnp.ones((2, 4, 8), dtype=jnp.float32)).shape == (2, 4, 8)
 
-        # plain_onnx with Block granularity
+        # plain_onnx with Block granularity, live MXFP4/MXFP8 QArray.dequantize, and E8M0 0x00 safety
         xb = jnp.ones((2, 8), dtype=jnp.float32) * 2.0
         sb = jnp.ones((2, 2), dtype=jnp.float32)
         with lowering_context(mode="plain_onnx"):
@@ -649,6 +649,104 @@ class TestLayer2ExportRouting:
                 block_size=4,
             )
         assert out_b.shape == (2, 8)
+
+        s_e8m0_zero = jax.lax.bitcast_convert_type(
+            jnp.zeros((2, 1), dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        for mx_sp in (presets.mxfp4, presets.mxfp8):
+            qa_mx = quantize(jnp.ones((2, 32), dtype=jnp.float32), mx_sp)
+            with lowering_context(mode="plain_onnx"):
+                jaxpr_mx = jax.make_jaxpr(lambda q: q.dequantize())(qa_mx)
+                assert "bitcast_convert_type" not in {
+                    e.primitive.name for e in jaxpr_mx.jaxpr.eqns
+                }
+                assert qa_mx.dequantize().shape == (2, 32)
+        with lowering_context(mode="plain_onnx"):
+
+            def fn_mx_zero(v: jax.Array, sc: jax.Array) -> jax.Array:
+                return export_ops.quantize_dequantize_linear(
+                    v,
+                    sc,
+                    None,
+                    qmin=-6.0,
+                    qmax=6.0,
+                    code_dtype="float4_e2m1fn",
+                    axis=1,
+                    block_size=32,
+                )
+
+            jaxpr_mx_z = jax.make_jaxpr(fn_mx_zero)(
+                jnp.zeros((2, 32), dtype=jnp.float32), s_e8m0_zero
+            )
+            assert "bitcast_convert_type" not in {
+                e.primitive.name for e in jaxpr_mx_z.jaxpr.eqns
+            }
+            out_mx_z = jax.jit(fn_mx_zero)(
+                jnp.zeros((2, 32), dtype=jnp.float32), s_e8m0_zero
+            )
+            assert bool(jnp.all(out_mx_z == 0.0))
+
+            def fn_mx_i8(v: jax.Array, sc: jax.Array) -> jax.Array:
+                return export_ops.quantize_dequantize_linear(
+                    v,
+                    sc,
+                    None,
+                    qmin=-128.0,
+                    qmax=127.0,
+                    code_dtype="int8",
+                    axis=1,
+                    block_size=32,
+                )
+
+            jaxpr_mx_i8 = jax.make_jaxpr(fn_mx_i8)(
+                jnp.zeros((2, 32), dtype=jnp.float32), s_e8m0_zero
+            )
+            assert "bitcast_convert_type" not in {
+                e.primitive.name for e in jaxpr_mx_i8.jaxpr.eqns
+            }
+            assert bool(
+                jnp.all(
+                    jax.jit(fn_mx_i8)(
+                        jnp.zeros((2, 32), dtype=jnp.float32), s_e8m0_zero
+                    )
+                    == 0.0
+                )
+            )
+
+        # 1D per-channel float8_e8m0fnu 0x00 in default and plain_onnx modes
+        s_1d_e8m0 = jax.lax.bitcast_convert_type(
+            jnp.zeros((3,), dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        codes_1d_fp4 = jnp.array([0.0, 2.0, -4.0], dtype=jnp.float4_e2m1fn)
+        dq_1d_mx = jax.jit(
+            lambda c, sc: export_ops.dequantize_linear(
+                c, sc, None, axis=0, block_size=None, out_dtype="float32"
+            )
+        )(codes_1d_fp4, s_1d_e8m0)
+        assert bool(jnp.all(jnp.isfinite(dq_1d_mx)))
+        qdq_1d_mx = jax.jit(
+            lambda v, sc: export_ops.quantize_dequantize_linear(
+                v,
+                sc,
+                None,
+                qmin=-6.0,
+                qmax=6.0,
+                code_dtype="float4_e2m1fn",
+                axis=0,
+                block_size=None,
+            )
+        )(jnp.zeros((3,), dtype=jnp.float32), s_1d_e8m0)
+        assert bool(jnp.all(qdq_1d_mx == 0.0))
+        with lowering_context(mode="plain_onnx"):
+            dq_1d_plain = export_ops.dequantize_linear(
+                codes_1d_fp4,
+                s_1d_e8m0,
+                None,
+                axis=0,
+                block_size=None,
+                out_dtype="float32",
+            )
+            assert dq_1d_plain.shape == (3,)
 
         # Error guards
         with pytest.raises(ValueError, match="non-None axis"):

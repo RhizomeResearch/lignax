@@ -206,22 +206,22 @@ class StaticQuantizer:
             raise ValueError(msg)
 
         expected_s_dt = jnp.dtype(enc.scales[0].scale_dtype)
-        if jnp.dtype(scale.dtype) != expected_s_dt:
-            msg = f"StaticQuantizer.scale dtype mismatch: got {jnp.dtype(scale.dtype)}, expected {expected_s_dt}"
+        if scale.dtype != expected_s_dt:
+            msg = f"StaticQuantizer.scale dtype mismatch: got {scale.dtype}, expected {expected_s_dt}"
             raise ValueError(msg)
         if zero_point is not None:
             expected_zp_dt = jnp.dtype(enc.format.native_dtype)
-            if jnp.dtype(zero_point.dtype) != expected_zp_dt:
+            if zero_point.dtype != expected_zp_dt:
                 msg = (
-                    f"StaticQuantizer.zero_point dtype mismatch: got {jnp.dtype(zero_point.dtype)}, "
+                    f"StaticQuantizer.zero_point dtype mismatch: got {zero_point.dtype}, "
                     f"expected {expected_zp_dt}"
                 )
                 raise ValueError(msg)
         if global_scale is not None:
             expected_gs_dt = jnp.dtype(enc.scales[1].scale_dtype)
-            if jnp.dtype(global_scale.dtype) != expected_gs_dt:
+            if global_scale.dtype != expected_gs_dt:
                 msg = (
-                    f"StaticQuantizer.global_scale dtype mismatch: got {jnp.dtype(global_scale.dtype)}, "
+                    f"StaticQuantizer.global_scale dtype mismatch: got {global_scale.dtype}, "
                     f"expected {expected_gs_dt}"
                 )
                 raise ValueError(msg)

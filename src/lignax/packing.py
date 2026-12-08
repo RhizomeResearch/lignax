@@ -40,7 +40,7 @@ def pack_values(values: Array, fmt: Format) -> tuple[Array, bool, int]:
         return values, False, 0
 
     expected_dt = jnp.dtype(fmt.native_dtype)
-    if jnp.dtype(values.dtype) != expected_dt:
+    if values.dtype != expected_dt:
         msg = f"pack_values expected values.dtype={expected_dt} for format {fmt.name!r}, got {values.dtype}"
         raise ValueError(msg)
 
@@ -76,7 +76,7 @@ def unpack_values(packed_values: Array, fmt: Format, pad_last: int) -> Array:
     if fmt.bits >= 5:
         msg = f"Cannot unpack format {fmt.name!r} with bits={fmt.bits} >= 5"
         raise ValueError(msg)
-    if jnp.dtype(packed_values.dtype) != jnp.uint8:
+    if packed_values.dtype != jnp.uint8:
         msg = f"unpack_values requires uint8 packed_values, got {packed_values.dtype}"
         raise ValueError(msg)
     lanes = lanes_per_byte(fmt.bits)
@@ -235,6 +235,10 @@ def deserialise_filter_spec(
 ) -> Any:
     """Pure-JAX drop-in replacement for eqx.default_deserialise_filter_spec supporting 1-byte ml_dtypes."""
     if isinstance(x, (jax.Array, jax.ShapeDtypeStruct, np.ndarray, np.generic)):
+        if jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+            if fallback is not None:
+                return fallback(f, x)
+            return x
         dt = np.dtype(x.dtype)
         if dt.name in _CUSTOM_1BYTE_ML_DTYPES:
             shape = () if isinstance(x, np.generic) else tuple(x.shape)

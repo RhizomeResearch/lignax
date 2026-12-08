@@ -185,11 +185,11 @@ class QArray:
         for field_name, leaf, expected_sds in checks:
             if expected_sds is None:
                 continue
-            if tuple(leaf.shape) != tuple(expected_sds.shape) or jnp.dtype(
-                leaf.dtype
-            ) != jnp.dtype(expected_sds.dtype):
+            if tuple(leaf.shape) != tuple(
+                expected_sds.shape
+            ) or leaf.dtype != jnp.dtype(expected_sds.dtype):
                 msg = (
-                    f"QArray.{field_name} mismatch: got shape={tuple(leaf.shape)}, dtype={jnp.dtype(leaf.dtype)}; "
+                    f"QArray.{field_name} mismatch: got shape={tuple(leaf.shape)}, dtype={leaf.dtype}; "
                     f"expected shape={expected_sds.shape}, dtype={expected_sds.dtype}"
                 )
                 raise ValueError(msg)

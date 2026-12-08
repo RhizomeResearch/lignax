@@ -76,11 +76,16 @@ preserve all six contracts:
 
 ## JAX and XLA Pitfalls
 
-- `float8_e8m0fnu` code `0x00` ($2^{-127}$) converts to a float32 subnormal that XLA CPU worker threads flush to `0.0`
-  (`MXCSR DAZ=1, FTZ=1`) even under `--xla_cpu_enable_fast_math=false`. Always decode `float8_e8m0fnu` scales through
-  normal float32 exponent splits (`numerics._decode_e8m0_scale_parts`), without emitting `bitcast_convert_type` on
-  `float32` or `float8_e4m3fn` scales.
+- `float8_e8m0fnu` code `0x00` ($2^{-127}$) converts to a float32 subnormal whose arithmetic ops flush to `0.0` on XLA
+  CPU worker threads (`MXCSR DAZ=1, FTZ=1`) even under `--xla_cpu_enable_fast_math=false`. In `mode="default"`, decode
+  `float8_e8m0fnu` scales through normal float32 exponent splits (`numerics._decode_e8m0_scale_parts`) and reduce
+  single-level `float8_e8m0fnu` min/max in `uint8` code order (`hygiene.quantizer_health`), without emitting
+  `bitcast_convert_type` on `float32` or `float8_e4m3fn` scales (or on `float8_e8m0fnu` under
+  `export_ops.lowering_context(mode="plain_onnx")`, which guards flushed-zero scales via `jnp.where` instead).
 - `jax.tree_util.treedef_is_leaf(td)` checks `td.num_nodes == 1`, returning `True` for 0-child containers (`{}`, `[]`,
   `()`, and empty custom PyTree nodes). Check `treedef == jax.tree_util.tree_structure(0)` (and `node is None`) instead.
-- `jnp.dtype(None)` resolves to `float64` and `jnp.issubdtype(jnp.dtype("float8_e8m0fnu"), jnp.floating)` is `True`.
-  Explicitly reject `None` and `float8_e8m0fnu` whenever validating real floating-point dtypes.
+- `jnp.dtype(None)` resolves to `float64`, `jnp.issubdtype(jnp.dtype("float8_e8m0fnu"), jnp.floating)` is `True`, and
+  calling `jnp.dtype(x.dtype)` / `np.dtype(x.dtype)` on typed JAX PRNG keys (`jax.dtypes.prng_key`, e.g. `key<fry>`)
+  raises `TypeError`. Explicitly reject `None` and `float8_e8m0fnu` on real-float paths, and check
+  `jnp.issubdtype(x.dtype, jnp.floating)` or `jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key)` directly without
+  calling `jnp.dtype(x.dtype)` / `np.dtype(x.dtype)` on arbitrary leaves.

@@ -723,13 +723,18 @@ class TestDeserialiseFilterSpec:
         assert r6 == 42 and type(r6) is int
         assert float(r7) == 2.5
 
-        # Non-array leaves pass through or invoke fallback
+        # Non-array leaves and typed PRNG keys pass through or invoke fallback
         sentinel = object()
         assert deserialise_filter_spec(stream, sentinel) is sentinel
         assert (
             deserialise_filter_spec(stream, "x", fallback=lambda _f, v: f"fb:{v}")
             == "fb:x"
         )
+        typed_key = jax.random.key(0)
+        assert deserialise_filter_spec(stream, typed_key) is typed_key
+        assert deserialise_filter_spec(
+            stream, typed_key, fallback=lambda _f, v: ("key_fb", v)
+        ) == ("key_fb", typed_key)
 
     def test_security_and_truncation_guards(self) -> None:
         # 1. > 64 KiB v2 header rejected before reading full header

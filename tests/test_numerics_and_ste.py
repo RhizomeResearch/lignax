@@ -7,6 +7,7 @@ import enum
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
 import pytest
 
@@ -70,6 +71,21 @@ def _assert_f32_bitwise_equal(
         np.testing.assert_array_equal(a[mask].view(np.uint32), b[mask].view(np.uint32))
     else:
         np.testing.assert_array_equal(a[mask], b[mask])
+
+
+def _custom_scale_equivariant_estimator(
+    x_f32: jax.Array,
+    scale: jax.Array,
+    zp_f32: jax.Array | None,
+    format: Format,
+    rounding: str,
+    key: jax.Array | None,
+    out_dtype: DTypeLike,
+    *,
+    global_scale: jax.Array | None = None,
+) -> jax.Array:
+    del zp_f32, format, rounding, key, global_scale
+    return (x_f32 * jnp.float32(0.0) + jnp.float32(2.0) * scale).astype(out_dtype)
 
 
 def _custom_top_level_estimator(
@@ -709,6 +725,21 @@ class TestMicroscalingAndSpecValidation:
         s_edge_u8 = np.asarray(jax.lax.bitcast_convert_type(s_edge, jnp.uint8))
         assert s_edge_u8[0, 0] == 254  # 2^127
         assert s_edge_u8[1, 0] == 0  # 2^-127
+
+        # Custom GradientEstimator is invoked (not bypassed) on E8M0 code 0x00 (2^-127)
+        s_e8m0_zero = jax.lax.bitcast_convert_type(
+            jnp.zeros((2, 1), dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        sp_custom_mx = QSpec(
+            presets.mxfp4.encoding, fixed, estimator=_custom_scale_equivariant_estimator
+        )
+        out_custom_mx = fake_quant(
+            jnp.zeros((2, 32), dtype=jnp.float32), sp_custom_mx, scale=s_e8m0_zero
+        )
+        np.testing.assert_allclose(
+            np.asarray(out_custom_mx),
+            np.full((2, 32), 2.0 * (2.0**-127), dtype=np.float32),
+        )
 
         # NVFP4 zero block clamps inner float8_e4m3fn scale to 2^-9, global scale = 1.0 on all-zero tensor
         x_zero = jnp.zeros((16, 16), dtype=jnp.float32)

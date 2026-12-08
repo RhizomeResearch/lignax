@@ -940,13 +940,15 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         with pytest.raises(ValueError, match="non-negative int"):
             decay_mask(params, min_ndim=-1)
 
-        # Empty containers ({}, [], (), 0-child custom PyTree) and standalone float8_e8m0fnu leaves
+        # Empty containers ({}, [], (), 0-child custom PyTree), float8_e8m0fnu, and typed PRNG key leaves
+        prng_key = jax.random.key(0)
         empty_and_e8m0 = {
             "empty_dict": {},
             "empty_list": [],
             "empty_tuple": (),
             "empty_custom": FlattenedContainer(()),
             "e8m0_scale": jnp.ones((4,), dtype=jnp.float8_e8m0fnu),
+            "rng": prng_key,
             "w": jnp.ones((4, 8), dtype=jnp.float32),
         }
         r_ec = roles(empty_and_e8m0)
@@ -955,17 +957,48 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         assert r_ec["empty_tuple"] == ()
         assert isinstance(r_ec["empty_custom"], FlattenedContainer)
         assert r_ec["e8m0_scale"] is None
+        assert r_ec["rng"] is None
         tm_ec = trainable_mask(empty_and_e8m0)
-        assert tm_ec["empty_dict"] == {} and tm_ec["e8m0_scale"] is False
+        assert (
+            tm_ec["empty_dict"] == {}
+            and tm_ec["e8m0_scale"] is False
+            and tm_ec["rng"] is False
+        )
         assert tm_ec["w"] is True
         dm_ec = decay_mask(empty_and_e8m0)
-        assert dm_ec["empty_dict"] == {} and dm_ec["e8m0_scale"] is False
+        assert (
+            dm_ec["empty_dict"] == {}
+            and dm_ec["e8m0_scale"] is False
+            and dm_ec["rng"] is False
+        )
         assert dm_ec["w"] is True
         ec_plan = QuantPlan([Rule(pattern="w", spec=presets.w8_per_channel)])
         rep_ec = explain(empty_and_e8m0, ec_plan)
-        assert rep_ec.skipped_non_float == ("e8m0_scale",)
+        assert rep_ec.skipped_non_float == ("e8m0_scale", "rng")
+        man_ec = compile_plan(empty_and_e8m0, ec_plan)
+        assert list(man_ec.entries.keys()) == ["w"]
         prep_ec = prepare(empty_and_e8m0, ec_plan)
         assert prep_ec["empty_dict"] == {} and isinstance(prep_ec["w"], FakeQuantized)
+        pt_ec = prepared_template(
+            {
+                "rng": jax.ShapeDtypeStruct(prng_key.shape, prng_key.dtype),
+                "w": jax.ShapeDtypeStruct((4, 8), jnp.float32),
+            },
+            ec_plan,
+        )
+        assert isinstance(pt_ec["w"], FakeQuantized)
+        with pytest.raises(PlanCompatibilityError) as rng_compat_exc:
+            verify_plan_compatibility(
+                {"rng": jax.ShapeDtypeStruct(prng_key.shape, prng_key.dtype)},
+                PlanManifest(
+                    entries={
+                        "rng": ManifestEntry(
+                            presets.a8_per_tensor.encoding, (), "float32"
+                        )
+                    }
+                ),
+            )
+        assert "rng" in rng_compat_exc.value.invalid_dtype_paths
 
     def test_scoped_resolve_in_jax_checkpoint_reduces_temp_memory(self) -> None:
         # Quantitative Acceptance Criterion:
