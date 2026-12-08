@@ -29,8 +29,8 @@ test in `tests/test_export_ops.py`):
    `deserialise_filter_spec`.
 1. `qarray.py` and `quantizer.py` (Layer 2, `Normative`) — `QArray`, `quantize`, `pack_tree`/`unpack_tree`, host-side
    `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`, `FakeQuantized`.
-1. `paths.py` (Layer 3, `Normative`) — Equimo-aligned escaped dot-path codec, segment-aware glob matching, single-level
-   recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
+1. `paths.py` (Layer 3, `Normative`) — Meristax-aligned escaped dot-path codec, segment-aware glob matching,
+   single-level recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
 1. `plan.py`, `roles.py`, and `hygiene.py` (Layer 3, `Normative`) — `QuantPlan`, declarative predicates, `PlanManifest`
    JSON and canonical sha256 fingerprints, `explain`, `compile_plan`, `extract_manifest`, `verify_plan_compatibility`,
    `apply_plan`; `leaf_roles`/`roles`/`trainable_mask`/`decay_mask`; `clip_latent`, `quantizer_health`,

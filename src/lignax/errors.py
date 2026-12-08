@@ -44,7 +44,7 @@ def _encode_key_entry(entry: Any) -> str:
 
 
 def format_key_path(key_path: Sequence[Any]) -> str:
-    """Encode a JAX ``KeyPath`` into an Equimo-aligned escaped dot-path string."""
+    """Encode a JAX ``KeyPath`` into a Meristax-aligned escaped dot-path string."""
     if not key_path:
         return ""
     return ".".join(_encode_key_entry(entry) for entry in key_path)

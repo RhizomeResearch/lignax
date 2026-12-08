@@ -10,11 +10,11 @@
 
 Design 01 specifies the core spine of Lignax (indexed in [SITEMAP.md](./SITEMAP.md)), a JAX-only (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) quantization library with no imports of Equinox, Flax, Optax, ONNX, ONNX Runtime, or TensorRT. Lignax serves three audiences:
 
-*   **Equimo**, which owns Equinox model definitions, activation sites, PEFT/QLoRA wrappers, checkpoint serialization, and ONNX export profiles.
-*   **Rollfast**, which owns optimizers, mixed-precision training steps, stochastic rounding streams, and optimizer-state codecs.
+*   **Meristax**, which owns Equinox model definitions, activation sites, PEFT/QLoRA wrappers, checkpoint serialization, and ONNX export profiles.
+*   **Auxinax**, which owns optimizers, mixed-precision training steps, stochastic rounding streams, and optimizer-state codecs.
 *   **Standalone JAX and Equinox users**, plus an export lowering boundary for **`jax2onnx`** to emit ONNX `QuantizeLinear` and `DequantizeLinear` (Q/DQ) nodes.
 
-Ownership follows one rule: Lignax keeps a capability only if both Equimo and Rollfast require it or if its numerical result must be bit-identical between them. Capabilities requiring layer topology, activation site names, inference engine profiles, or optimizer-specific state codecs remain in the consuming library.
+Ownership follows one rule: Lignax keeps a capability only if both Meristax and Auxinax require it or if its numerical result must be bit-identical between them. Capabilities requiring layer topology, activation site names, inference engine profiles, or optimizer-specific state codecs remain in the consuming library.
 
 This specification is organized into four acyclic internal layers (with import order `Layer 1 <- export_ops <- Layer 2 <- Layer 3` and two stability tiers, `Normative` for Layers 1–3 and `Provisional` for Layer 4) so shared storage schemas remain stable while external export hooks and microscaling extensions stabilize independently:
 
@@ -25,13 +25,13 @@ This specification is organized into four acyclic internal layers (with import o
 
 ## The Problem
 
-Equimo and Rollfast both need low-precision quantization primitives—number grids, scaling layouts, rounding modes, fake quantization, quantized weight containers, plan application, and latent-weight clipping—with bit-exact agreement across training, post-training quantization, optimizer steps, and ONNX export. Today, no shared JAX-only core satisfies both libraries:
+Meristax and Auxinax both need low-precision quantization primitives—number grids, scaling layouts, rounding modes, fake quantization, quantized weight containers, plan application, and latent-weight clipping—with bit-exact agreement across training, post-training quantization, optimizer steps, and ONNX export. Today, no shared JAX-only core satisfies both libraries:
 
-*   **Dependency contamination:** Existing JAX quantization libraries such as Qwix register `QArray` through Flax, pulling Flax into both Rollfast's and Equimo's dependency chains. Reimplementing grids and rounding independently in Equimo and Rollfast invites silent numerical drift.
+*   **Dependency contamination:** Existing JAX quantization libraries such as Qwix register `QArray` through Flax, pulling Flax into both Auxinax's and Meristax's dependency chains. Reimplementing grids and rounding independently in Meristax and Auxinax invites silent numerical drift.
 *   **Known ecosystem failure modes when quantization is added ad hoc:**
     *   *Checkpoint deserialization crashes on 1-byte `ml_dtypes`:* `eqx.tree_serialise_leaves` writes custom 1-byte `ml_dtypes` via `.npy` headers using `descr='<V1'` (`float8_e4m3fn`, `float8_e8m0fnu`, `int4`, `uint4`, `int2`, `uint2`, `float4_e2m1fn`) and `descr='<f1'` (`float8_e5m2`). Because `jax.numpy.load` special-cases only `V2` (`bfloat16`), `<V1` returns a raw NumPy void array that fails Equinox deserialization with `RuntimeError`, while `<f1` fails directly inside `numpy.load` with `ValueError: descr is not a valid dtype descriptor: '<f1'`.
-    *   *Silent training and weight decay of frozen or multi-axis scales:* JAX marks `float8_*` as inexact, so `eqx.filter(..., eqx.is_inexact_array)` treats `QArray.scale` and FP8 `QArray.values` as trainable; under AdamW, decoupled weight decay modifies frozen scales even at zero gradient and allocates 2x FP32 optimizer moments. In Equimo, leaves ending in `"scale"` with rank `>= 2` (block or keepdims per-channel scales) miss the `"vector"` exemption and decay silently. In Rollfast, leaking an FP8 leaf into trainable parameters triggers `TypePromotionError` because JAX forbids implicit `float8 -> float32` promotion.
-    *   *Rollfast PyTree metadata rejection:* Rollfast's plan fingerprinter inspects static PyTree `aux_data` by exact `type()` equality (`cls in (bool, int, str)`), rejecting any `Enum`/`StrEnum`/`IntEnum`, non-`@dataclass` object, closure, or `inf`/`nan`, while its array checkpointer requires `@dataclass` PyTrees or `.tree_flatten()`.
+    *   *Silent training and weight decay of frozen or multi-axis scales:* JAX marks `float8_*` as inexact, so `eqx.filter(..., eqx.is_inexact_array)` treats `QArray.scale` and FP8 `QArray.values` as trainable; under AdamW, decoupled weight decay modifies frozen scales even at zero gradient and allocates 2x FP32 optimizer moments. In Meristax, leaves ending in `"scale"` with rank `>= 2` (block or keepdims per-channel scales) miss the `"vector"` exemption and decay silently. In Auxinax, leaking an FP8 leaf into trainable parameters triggers `TypePromotionError` because JAX forbids implicit `float8 -> float32` promotion.
+    *   *Auxinax PyTree metadata rejection:* Auxinax's plan fingerprinter inspects static PyTree `aux_data` by exact `type()` equality (`cls in (bool, int, str)`), rejecting any `Enum`/`StrEnum`/`IntEnum`, non-`@dataclass` object, closure, or `inf`/`nan`, while its array checkpointer requires `@dataclass` PyTrees or `.tree_flatten()`.
     *   *Silent corruption under `vmap`, `lax.scan`, and `shard_map`:* Static `logical_shape` metadata breaks when leading axes are stacked or sliced; kept-axis per-channel rules pool scales silently across stacked `lax.scan` layers; calling `resolve()` at the top of a forward pass materializes 4x–8x full float HBM on scanned inference and QLoRA backward passes; and path-only PRNG keys correlate stochastic rounding noise across FSDP/TP shards and scan iterations.
     *   *Compiler and export traps:* XLA's `simplify-fp-conversions` pass can elide FP8/FP4 narrowing casts inside `jit` (diverging from reference emulation); `jax2onnx` lowers `lax.bitcast_convert_type` to ONNX `BitCast`, which requires opset 26 and raises `NotImplementedError` on opsets 18–25; and monkey-patching module attributes for `jax2onnx` is bypassed whenever callers import hook functions by value.
 
@@ -60,38 +60,38 @@ Equimo and Rollfast both need low-precision quantization primitives—number gri
     *   **Design 02 (Calibration, PTQ, and Mixed-Precision Search):** Mergeable range calibrators (min-max, histogram), offline `mse`/`percentile` finalization, GPTQ/AdaRound/AWQ/bias-correction algorithms, sensitivity score tables, and knapsack allocation solvers.
     *   **Design 03 (Low-Precision Compute):** Split forward/backward compute `Policy`, native `dot_general`/`einsum` kernels (`xla_fp8`, `jax.nn.scaled_dot_general`), random Hadamard transforms, delayed-scaling amax windows, and hardware `capabilities()`.
 *   **Deferred additive features (not in initial Design 01 scope):**
-    *   **Rollfast grid-bound parameter rounding (`grids()`):** `grids()`, `grid_specs()`, `BoundGrid`, and `grid_bound` parameter rounding contracts are deferred until Rollfast implements grid-aware parameter storage; Design 01 provides `round_to` and `representable_range` only.
+    *   **Auxinax grid-bound parameter rounding (`grids()`):** `grids()`, `grid_specs()`, `BoundGrid`, and `grid_bound` parameter rounding contracts are deferred until Auxinax implements grid-aware parameter storage; Design 01 provides `round_to` and `representable_range` only.
     *   **ONNX Opset 21 masked partial edge blocks:** Relaxing strict `Block`/`Block2D` divisibility via static trace-time validity masks is deferred as an additive future enhancement (see `## Future Improvements`).
 *   **Permanently out of Lignax:**
-    *   Neural network layer classes, activation site plans (`acts=`), and activation capture hooks (owned by Equimo).
+    *   Neural network layer classes, activation site plans (`acts=`), and activation capture hooks (owned by Meristax).
     *   Running-statistics or EMA observer leaves (`Stat`, `observe`, `reap`, `reduce`, `apply_observations`).
-    *   Inference engine profiles (`targets=`), `export_onnx`, `verify_onnx`, and ONNX/ONNX Runtime/TensorRT dependencies (owned by Equimo; Q/DQ plugins live in `jax2onnx`).
-    *   PEFT/QLoRA adapter wrappers, cross-layer PTQ (equalization, SmoothQuant, AWQ folding, Conv-BN folding), and KV-cache sites (owned by Equimo).
-    *   `Split` and `Companded` optimizer-state storage codecs (owned by Rollfast).
+    *   Inference engine profiles (`targets=`), `export_onnx`, `verify_onnx`, and ONNX/ONNX Runtime/TensorRT dependencies (owned by Meristax; Q/DQ plugins live in `jax2onnx`).
+    *   PEFT/QLoRA adapter wrappers, cross-layer PTQ (equalization, SmoothQuant, AWQ folding, Conv-BN folding), and KV-cache sites (owned by Meristax).
+    *   `Split` and `Companded` optimizer-state storage codecs (owned by Auxinax).
     *   Rule string DSL syntax (`"int4/channel"`), hidden `backend="auto"` dispatch, global registries for range estimators/gradient estimators/PTQ algorithms, multi-stage `ptq.quantize(algorithms=[...])` pipelines, mixed precision inside one tensor, learned bit widths, LiteRT/On-Device Machine Learning (ODML) export, and Qwix checkpoint converters.
 
 ## Critical User Journeys (CUJs)
 
-### CUJ 1: Learned-Scale Weight QAT on an Equinox Vision Transformer (Equimo + Rollfast)
+### CUJ 1: Learned-Scale Weight QAT on an Equinox Vision Transformer (Meristax + Auxinax)
 
-*   **Given:** A float32 Equinox Vision Transformer model, a `QuantPlan` assigning `int4_narrow` per-channel learned-scale quantization to MLP/attention linear weights (with `compute_dtype="bfloat16"` for Tensor Core matmuls over FP32 master weights) and skipping patch embeddings, norms, biases, and classification head, and a Rollfast AdamW optimizer configured with a separate no-decay learning rate group for `"quant.scale"`.
-*   **When:** The user runs `explain(model, plan)` to audit rule coverage and bit budgets, calls `qat_model = prepare(model, plan, compute_dtype="bfloat16")`, partitions trainable vs. non-trainable leaves via `trainable_mask(qat_model)`, computes `decay_mask(params)` on the partitioned trainable slice (or uses Equimo's foreign-node hook over `leaf_roles`), calls `resolve(model, key=step_key)` inside the jitted `loss_fn`, applies `clip_latent(combined_model)` in Rollfast's post-update hook, logs `quantizer_health(combined_model)` inside `jit`, and finishes with `q_model = convert(combined_model)`.
+*   **Given:** A float32 Equinox Vision Transformer model, a `QuantPlan` assigning `int4_narrow` per-channel learned-scale quantization to MLP/attention linear weights (with `compute_dtype="bfloat16"` for Tensor Core matmuls over FP32 master weights) and skipping patch embeddings, norms, biases, and classification head, and an Auxinax AdamW optimizer configured with a separate no-decay learning rate group for `"quant.scale"`.
+*   **When:** The user runs `explain(model, plan)` to audit rule coverage and bit budgets, calls `qat_model = prepare(model, plan, compute_dtype="bfloat16")`, partitions trainable vs. non-trainable leaves via `trainable_mask(qat_model)`, computes `decay_mask(params)` on the partitioned trainable slice (or uses Meristax's foreign-node hook over `leaf_roles`), calls `resolve(model, key=step_key)` inside the jitted `loss_fn`, applies `clip_latent(combined_model)` in Auxinax's post-update hook, logs `quantizer_health(combined_model)` inside `jit`, and finishes with `q_model = convert(combined_model)`.
 *   **Then:**
     *   `explain` catches dead rules and all non-divisible block shapes in one pass before training starts.
-    *   Rollfast's plan fingerprinter accepts every `FakeQuantized` and `Quantizer` node with zero `TypeError`s; rank `>= 2` scale leaves receive zero weight decay; learned scales stay strictly positive with exact linear LSQ dynamics; and `clip_latent` bounds FP32 latent drift while preserving LSQ's outer-tail scale-growth gradient.
+    *   Auxinax's plan fingerprinter accepts every `FakeQuantized` and `Quantizer` node with zero `TypeError`s; rank `>= 2` scale leaves receive zero weight decay; learned scales stay strictly positive with exact linear LSQ dynamics; and `clip_latent` bounds FP32 latent drift while preserving LSQ's outer-tail scale-growth gradient.
     *   `convert` folds normalized scale factors $s_0 \cdot u$ into positive `QArray.scale` leaves preserving `compute_dtype="bfloat16"`, and `strip(prepare(model, plan, compute_dtype="bfloat16"))` reproduces the original FP32 weights identically.
 
 ### CUJ 2: Deterministic Quantized Checkpoint Save and Shape-Only Reload
 
 *   **Given:** A converted model containing `int4` and `float8_e4m3fn` (or `float8_e5m2`) `QArray` leaves with `compute_dtype="bfloat16"`, and its `PlanManifest` (`"schema_version": 1`, `"sha256:..."` fingerprint, `logical_shape`, and `compute_dtype`, produced by `compile_plan` or `extract_manifest`).
-*   **When:** Equimo calls `pack_tree` on sub-byte `QArray`s before `eqx.tree_serialise_leaves`, writes the `PlanManifest` JSON and fingerprint into `metadata.json`, and later reloads the checkpoint into a freshly constructed default-float32 abstract model (`jax.eval_shape` / `ShapeDtypeStruct`) by running `verify_plan_compatibility(abstract_model, expected_manifest, checkpoint_manifest=checkpoint_manifest)`, building `converted_template(abstract_model, expected_manifest, packed=True)`, deserializing via `lignax.deserialise_filter_spec`, and calling `unpack_tree`.
+*   **When:** Meristax calls `pack_tree` on sub-byte `QArray`s before `eqx.tree_serialise_leaves`, writes the `PlanManifest` JSON and fingerprint into `metadata.json`, and later reloads the checkpoint into a freshly constructed default-float32 abstract model (`jax.eval_shape` / `ShapeDtypeStruct`) by running `verify_plan_compatibility(abstract_model, expected_manifest, checkpoint_manifest=checkpoint_manifest)`, building `converted_template(abstract_model, expected_manifest, packed=True)`, deserializing via `lignax.deserialise_filter_spec`, and calling `unpack_tree`.
 *   **Then:**
     *   Sub-byte weights persist at packed 2x–4x reduced raw byte size without `<V1` load failures; 1-byte FP8 `QArray` leaves (`<V1` for `float8_e4m3fn` and `<f1` for `float8_e5m2`) deserialize without `RuntimeError` or `ValueError`.
     *   Template construction allocates zero device bytes, `storage_bits(..., packed=True)` matches `template.nbytes * 8`, `converted_template` preserves `compute_dtype="bfloat16"` from the manifest, incompatible model/manifest schemas raise `PlanCompatibilityError`, manifest fingerprint verification catches `<V1` format swaps (`float8_e4m3fn` vs. `float8_e8m0fnu`, `int4` vs. `uint4`) before loading, and `resolve(loaded_q_model)` matches pre-save outputs bit-for-bit in `bfloat16`.
 
 ### CUJ 3: Standalone Equinox/Optax QLoRA Fine-Tuning Over Frozen `QArray` Weights
 
-*   **Given:** A converted model with frozen `int4` or `float8_e4m3fn` `QArray` base weights wrapped with trainable BF16 LoRA adapters, trained directly with Equinox and Optax without Equimo's fine-tuning framework.
+*   **Given:** A converted model with frozen `int4` or `float8_e4m3fn` `QArray` base weights wrapped with trainable BF16 LoRA adapters, trained directly with Equinox and Optax without Meristax's fine-tuning framework.
 *   **When:** The user partitions parameters via `params, static = eqx.partition(model, lignax.trainable_mask(model))`, constructs `optax.adamw(..., mask=lignax.decay_mask(params))` (or `mask=lignax.decay_mask`), runs scoped `resolve(block, key=step_key, layer_index=i)` inside each `jax.checkpoint`-rematerialized block forward pass, and steps AdamW.
 *   **Then:**
     *   Zero `QArray` leaves (`values`, `scale`, `zero_point`, `global_scale`) enter optimizer state or receive gradients or weight decay (even if a caller omits `trainable_mask`, `stop_gradient` in `dequantize` blocks gradients into `QArray`); `decay_mask(params)` applies weight decay to 2D+ LoRA weights while skipping 0D/1D biases/norms and aligning with `params`'s PyTree structure without `PartitionedNodeError`.
@@ -122,8 +122,8 @@ Lignax separates its **import DAG** (`Layer 1 <- export_ops <- Layer 2 <- Layer 
 ```text
 +-----------------------------------------------------------------------------+
 | External Consumers                                                          |
-|  Equimo (models, activation sites, PEFT, checkpoints, ONNX profiles)        |
-|  Rollfast (optimizers, mixed-precision steps, post-update hook, telemetry)  |
+|  Meristax (models, activation sites, PEFT, checkpoints, ONNX profiles)      |
+|  Auxinax (optimizers, mixed-precision steps, post-update hook, telemetry)   |
 |  jax2onnx (Q/DQ plugins) | Design 02 (PTQ/MPQ) | Design 03 (Low-Prec Comp.) |
 +-----------------------------------------------------------------------------+
           |                              |                           |
@@ -251,7 +251,7 @@ class Format(Protocol):
 
 #### 1.2 Granularity, `ScaleLevel`, `Encoding`, and `QSpec`
 
-All granularity, scaling, encoding, range-estimator, and gradient-estimator descriptors stored on `Encoding` or `QSpec` are frozen `@dataclass`es (`eq=True`) using plain primitives (`int`, `str`, `bool`, finite `float`, `tuple`) or top-level named functions (verified by exact `type()` checks rejecting `StrEnum`/`IntEnum` and `bool`-as-`int`) so they pass Rollfast's exact-type plan fingerprinter and serialize losslessly where required.
+All granularity, scaling, encoding, range-estimator, and gradient-estimator descriptors stored on `Encoding` or `QSpec` are frozen `@dataclass`es (`eq=True`) using plain primitives (`int`, `str`, `bool`, finite `float`, `tuple`) or top-level named functions (verified by exact `type()` checks rejecting `StrEnum`/`IntEnum` and `bool`-as-`int`) so they pass Auxinax's exact-type plan fingerprinter and serialize losslessly where required.
 
 **Granularity (unified negative-from-right reduced axes):**
 
@@ -352,7 +352,7 @@ Status: **Normative** — Layer 2 `GetAttrKey` field names, `Encoding`-determine
 
 #### 2.1 Universal PyTree Registration Invariants
 
-Every Layer 2 node (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) enforces the six Equimo/Rollfast PyTree contracts—`@dataclass(frozen=True, eq=False)`, `GetAttrKey` registration, plain-primitive `aux_data`, zero-validation construction/unflatten, no `__jax_array__` with explicit arithmetic/`__array__` `TypeError`s on `QArray`/`FakeQuantized`, and Whole-Node Integrity raising `PartitionedNodeError` (with read-only mask helpers exempt). See [`src/lignax/EGM.md`](../../src/lignax/EGM.md#pytree-node-invariants) for the normative implementation checklist.
+Every Layer 2 node (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) enforces the six Meristax/Auxinax PyTree contracts—`@dataclass(frozen=True, eq=False)`, `GetAttrKey` registration, plain-primitive `aux_data`, zero-validation construction/unflatten, no `__jax_array__` with explicit arithmetic/`__array__` `TypeError`s on `QArray`/`FakeQuantized`, and Whole-Node Integrity raising `PartitionedNodeError` (with read-only mask helpers exempt). See [`src/lignax/EGM.md`](../../src/lignax/EGM.md#pytree-node-invariants) for the normative implementation checklist.
 
 #### 2.2 `QArray`, Checkpoint Packing, and 1-Byte `ml_dtypes` Deserialization
 
@@ -426,7 +426,7 @@ class FakeQuantized:
     compute_dtype: str               # canonical output dtype name for resolve() and convert() (default: jnp.dtype(weight.dtype).name, or "float32" on None/typeless placeholders)
 ```
 
-*   **`__call__(self, x, *, key=None, out_dtype=None) -> Array` and `StaticQuantizer.from_parts`:** Evaluates fake quantization in float32 and casts the output to `out_dtype` (defaulting to `x.dtype`) in one step without intermediate double-rounding, enforcing Whole-Node Integrity on `StaticQuantizer` and `LearnedQuantizer` (so standalone Equimo activation quantizers raise `PartitionedNodeError` on partitioned slices). `StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None)` validates child presence, dtypes, and either exact `target_shape` layout when `target_shape` is supplied or structural scale/zero-point/global-scale compatibility when `target_shape=None` (`zero_point.shape == scale.shape`, all-singleton `global_scale` and `Tensor()` `scale`, and singleton dimensions at every `reduce_axes` position). For ONNX-exportable single-level specs (`rounding == "nearest"`, Section 4.1), `StaticQuantizer.__call__` converts `scale`/`zero_point` to ONNX-canonical shapes via explicit-axis operations, normalizes `axis` to `0 <= axis < x.ndim` (or `None`) and `out_dtype` via `jnp.dtype(...).name`, and routes through `lignax.export_ops.quantize_dequantize_linear(..., out_dtype=..., estimator=self.spec.estimator)` via module-attribute lookup. `LearnedQuantizer.__call__` validates non-empty reduced axes and broadcast compatibility against `x.shape`, computes `n_group = (x.size // self.raw_scale.size) if x.size > 0 else None` (avoiding `0 / 0` when an unreduced batch axis has length `0`), and delegates to Layer 1 `numerics.fake_quant` with `scale=self.scale(n_group=n_group)` and `zero_point=self.zero_point(n_group=n_group)`.
+*   **`__call__(self, x, *, key=None, out_dtype=None) -> Array` and `StaticQuantizer.from_parts`:** Evaluates fake quantization in float32 and casts the output to `out_dtype` (defaulting to `x.dtype`) in one step without intermediate double-rounding, enforcing Whole-Node Integrity on `StaticQuantizer` and `LearnedQuantizer` (so standalone Meristax activation quantizers raise `PartitionedNodeError` on partitioned slices). `StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None)` validates child presence, dtypes, and either exact `target_shape` layout when `target_shape` is supplied or structural scale/zero-point/global-scale compatibility when `target_shape=None` (`zero_point.shape == scale.shape`, all-singleton `global_scale` and `Tensor()` `scale`, and singleton dimensions at every `reduce_axes` position). For ONNX-exportable single-level specs (`rounding == "nearest"`, Section 4.1), `StaticQuantizer.__call__` converts `scale`/`zero_point` to ONNX-canonical shapes via explicit-axis operations, normalizes `axis` to `0 <= axis < x.ndim` (or `None`) and `out_dtype` via `jnp.dtype(...).name`, and routes through `lignax.export_ops.quantize_dequantize_linear(..., out_dtype=..., estimator=self.spec.estimator)` via module-attribute lookup. `LearnedQuantizer.__call__` validates non-empty reduced axes and broadcast compatibility against `x.shape`, computes `n_group = (x.size // self.raw_scale.size) if x.size > 0 else None` (avoiding `0 / 0` when an unreduced batch axis has length `0`), and delegates to Layer 1 `numerics.fake_quant` with `scale=self.scale(n_group=n_group)` and `zero_point=self.zero_point(n_group=n_group)`.
 *   **`LearnedQuantizer.init(spec, example)`:** Computes initial `(s_0, zp_init)` from `example` using `spec.range.init` (default `absmax` for symmetric, `minmax` for asymmetric). When an initial slice or tensor has `raw_scale == 0.0` (e.g., zero-initialized residual or `AdaLN-Zero` modulation layers), sets `s_0 = jnp.float32(spec.range.zero_init_scale / (format.qmax if symmetric else (format.qmax - format.qmin)))` (default `zero_init_scale = 1e-2`, keeping exact `0.0` step-0 output while shrinking the rounding deadzone to $\sim 10^{-3}$ instead of `[-0.5, +0.5]`) and centers asymmetric `zp_init` (`0` for signed formats, `round((qmin + qmax) / 2)` for unsigned formats) rather than pinning `0.0` at `qmin`. Sets `base_scale = s_0` (`stop_gradient`), `raw_scale = jnp.ones_like(s_0)`, and (when `not symmetric`) `raw_zero_point = ((zp_init.astype(jnp.float32) - jnp.float32(qmin)) / jnp.float32(qmax - qmin))` in $[0.0, 1.0]$.
 *   **Positivity and LSQ+ forward/backward:**
     *   Effective scale `.scale(self, *, n_group: int | None = None) -> Array` computes `u = _ste_lower_bound(self.raw_scale, self.spec.eps)`, where `_ste_lower_bound(u, eps)` (`@jax.custom_vjp`) outputs `jnp.maximum(u, eps)` in forward and passes gradients when `(u > eps) | (g < 0)` (updates pushing `u` upward out of the floor), preventing both permanent zero-gradient lockup and negative-trench drift when `clip_latent` is omitted.
@@ -443,7 +443,7 @@ Status: **Normative** — Layer 3 canonical path encoding, `PlanManifest` `"sche
 
 #### 3.1 Canonical Path Codec, `QuantPlan`, and `PlanManifest`
 
-*   **Canonical Path Codec:** Adopts Equimo's escaped dot-path grammar, injective within any fixed PyTree topology (not globally across distinct key types such as `GetAttrKey("a")` vs. `DictKey("a")`):
+*   **Canonical Path Codec:** Adopts Meristax's escaped dot-path grammar, injective within any fixed PyTree topology (not globally across distinct key types such as `GetAttrKey("a")` vs. `DictKey("a")`):
     *   `GetAttrKey(name)`: escapes `\` -> `\\` and `.` -> `\.`.
     *   `SequenceKey(idx)`: decimal integer `str(idx)`.
     *   `DictKey(key)`: accepts `str` and non-`bool` `int` only (`bool` via `isinstance(key, bool)` and other key types raise `TypeError`). For `str`, first inspects the **raw** string to check whether it is empty (`""`), consists solely of ASCII base-10 digits (with optional leading `-`), or starts with `#`, `\s`, or `\i`; then escapes `\` -> `\\` and `.` -> `\.`, and prepends `\s` if the raw-string check matched. For `int`, encodes as `\i<n>`.
@@ -482,7 +482,7 @@ Status: **Normative** — Layer 3 canonical path encoding, `PlanManifest` `"sche
 
     *   Each `ManifestEntry(encoding: Encoding, logical_shape: tuple[int, ...], compute_dtype: str)` requires `logical_shape` and real-float canonical `compute_dtype` (normalized via `jnp.dtype(compute_dtype).name`, always populated by `compile_plan`, `extract_manifest`, and direct `PlanManifest` construction, preventing silent `bfloat16 -> float32` reload drift on default-float32 abstract models).
     *   `extract_manifest(q_model) -> PlanManifest` walks a converted model with the canonical path codec, enforces Whole-Node Integrity on every `QArray`, records `encoding`, `logical_shape`, and `compute_dtype` per `QArray` leaf (for PTQ or `apply_plan`-built models), and raises `ValueError` if any `FakeQuantized` node is present. Across both float and QLoRA models, when `compile_plan` and `prepare` receive the same `compute_dtype`, `compile_plan(model, plan, compute_dtype=...)` and `extract_manifest(convert(prepare(model, plan, compute_dtype=...)))` produce identical manifests and fingerprints.
-    *   `PlanManifest` provides fail-closed `.to_dict()` / `.from_dict()` and canonical JSON helpers `.to_json()` / `.from_json(payload)` (`sort_keys=True`, compact separators). `PlanManifest.fingerprint() -> str` returns `"sha256:<hex>"` computed over canonical UTF-8 JSON (`sort_keys=True`, compact separators) of `{"schema_version": ..., "entries": ...}` **excluding** `lignax_version` (so library patch upgrades do not invalidate identical checkpoints), plugging directly into Equimo's `ModelLineage.quantization_fingerprint`. Deserialization is fail-closed: unknown `schema_version`, unknown top-level/entry keys, or unregistered formats raise `ValueError`. Equimo's `TargetSpec` can instantiate `PlanManifest` directly without using `QuantPlan`.
+    *   `PlanManifest` provides fail-closed `.to_dict()` / `.from_dict()` and canonical JSON helpers `.to_json()` / `.from_json(payload)` (`sort_keys=True`, compact separators). `PlanManifest.fingerprint() -> str` returns `"sha256:<hex>"` computed over canonical UTF-8 JSON (`sort_keys=True`, compact separators) of `{"schema_version": ..., "entries": ...}` **excluding** `lignax_version` (so library patch upgrades do not invalidate identical checkpoints), plugging directly into Meristax's `ModelLineage.quantization_fingerprint`. Deserialization is fail-closed: unknown `schema_version`, unknown top-level/entry keys, or unregistered formats raise `ValueError`. Meristax's `TargetSpec` can instantiate `PlanManifest` directly without using `QuantPlan`.
 *   **`explain(model, plan, *, check_values: bool = False) -> PlanReport`:** Zero-allocation dry run returning a structured report (with human-readable `__str__`) listing per-leaf matched rule, encoding, nominal bits, physical `storage_bits(..., packed=True)`, dead rules, shadowed rules (such as a skip rule placed after a broader matching rule), skipped non-float leaves, **all** shape-divisibility and double-quantization errors in one pass (never stopping at the first error), and total physical memory savings vs. baseline (adding existing packed bits of skipped/unmatched `QArray`/`FakeQuantized` nodes equally to `baseline_bits` and `quantized_bits`). Default `check_values=False` performs zero device computation and zero host synchronization; setting `check_values=True` additionally warns in `PlanReport` whenever a concrete matched float leaf is all-zero (skipping `ShapeDtypeStruct` and traced arrays).
 *   **`apply_plan(model, plan_or_manifest, leaf_fn)`:** Shared PyTree-rewriting primitive mapping `leaf_fn(canonical_path, leaf, spec_or_entry)` over matched float leaves while leaving skipped/unmatched `FakeQuantized`/`QArray` nodes unchanged and raising `ValueError` on non-skip matches against existing `FakeQuantized`/`QArray` nodes (enforcing `allow_empty=False` dead-rule checks and passing `QSpec` for `QuantPlan`, or validating via `verify_plan_compatibility` first and passing `ManifestEntry` for `PlanManifest`). Reused by `prepare`, `converted_template`, `prepared_template`, and planned sibling spec `Design 02` PTQ (see [SITEMAP.md](./SITEMAP.md)). `allow_empty=False` dead-rule validation runs uniformly across `compile_plan`, `apply_plan` (`QuantPlan` mode), `prepare`, and `prepared_template`.
 
@@ -540,7 +540,7 @@ Status: **Normative** — Layer 3 canonical path encoding, `PlanManifest` `"sche
 
 #### 4.1 Provisional `jax2onnx` Lowering Seam ([`lignax.export_ops`](../../src/lignax/export_ops.py))
 
-Status: **Provisional** — sits between Layer 1 and Layer 2 in the import DAG (`Layer 1 <- export_ops <- Layer 2 <- Layer 3`) so imports stay strictly acyclic; signatures remain adjustable during initial Equimo QAT/PTQ integration and freeze only after upstream `jax2onnx` PR alignment.
+Status: **Provisional** — sits between Layer 1 and Layer 2 in the import DAG (`Layer 1 <- export_ops <- Layer 2 <- Layer 3`) so imports stay strictly acyclic; signatures remain adjustable during initial Meristax QAT/PTQ integration and freeze only after upstream `jax2onnx` PR alignment.
 
 ```python
 def dequantize_linear(
@@ -579,7 +579,7 @@ def quantize_dequantize_linear(
     *   **Bypass list:** Multi-axis `Channel` (e.g., 3D `per_token`), `Block` with `reduce_axes != ()`, `Block2D`, two-level scales, `CodebookFormat`, odd integer widths (`int3`, `int5`–`int7`, `uint3`, `uint5`–`uint7`), and `"floor"`/`"stochastic"` rounding bypass `export_ops` and trace to plain float32 arithmetic.
     *   **Inner `@jax.jit` trace-cache limit:** JAX's JIT cache does not key on `ContextVar` state or module globals; submodules compiled under `@jax.jit` or `@eqx.filter_jit` prior to entering `lowering_context(...)` reuse cached plain-arithmetic jaxprs unless traced inside `lowering_context(...)`.
 *   **Minimum ONNX opsets (`MIN_ONNX_OPSET`):** Opset 18 (`int8`/`uint8` tensor/channel), Opset 19 (`float8_e4m3fn`/`float8_e5m2`, BF16/FP16 output), Opset 21 (`int4`/`uint4`/`int16`/`uint16` and `block_size`), Opset 23 (`float4_e2m1fn`, `float8_e8m0fnu`), Opset 25 (`int2`/`uint2`).
-*   **Export notes:** Live `QArray`s (`packed=False`) with `float32` or `float8_e4m3fn` scales pass straight through both plugin-less `to_onnx` and `to_onnx(..., state=...)` with zero bitwise unpack ops and zero opset-26 `BitCast` ops; live `float8_e8m0fnu` (`mxfp4`/`mxfp8`) `QArray`s likewise emit zero `BitCast` ops when traced inside `lowering_context(mode="plain_onnx")`. Packed `QArray`s (`packed=True`) unpack before calling `export_ops.dequantize_linear`, and Equimo export helpers must call `unpack_tree` before `to_onnx(..., state=...)`.
+*   **Export notes:** Live `QArray`s (`packed=False`) with `float32` or `float8_e4m3fn` scales pass straight through both plugin-less `to_onnx` and `to_onnx(..., state=...)` with zero bitwise unpack ops and zero opset-26 `BitCast` ops; live `float8_e8m0fnu` (`mxfp4`/`mxfp8`) `QArray`s likewise emit zero `BitCast` ops when traced inside `lowering_context(mode="plain_onnx")`. Packed `QArray`s (`packed=True`) unpack before calling `export_ops.dequantize_linear`, and Meristax export helpers must call `unpack_tree` before `to_onnx(..., state=...)`.
 
 #### 4.2 Provisional Additive Extensions (on `Encoding.scales` and `Format`)
 
@@ -600,8 +600,8 @@ Status: **Provisional** — interfaces sit on existing Layer 1–2 schema slots 
 
 ### Consumer Integration Contracts (Boundaries Only)
 
-*   **Equimo:** Register Lignax node types (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) in `equimo.core.parameters.module_tags` via `lignax.leaf_roles` (`"quant.frozen"` -> `"buffer"`, `"quant.scale"` / `"quant.zero_point"` -> `"quant.scale"` in `DEFAULT_NO_DECAY_TAGS`); adopt `lignax.deserialise_filter_spec` in checkpoint loaders; bind `PlanManifest.fingerprint()` (from `compile_plan` or `extract_manifest`) into `ModelLineage.quantization_fingerprint` and include integer `QArray.values` + `Encoding` in quantized model signatures; update `count_params` to read `QArray.logical_shape`; bump ONNX export opset from 18 to 21/23 when exporting INT4/FP8/blockwise models; wrap plugin-less static FP8 export in `lignax.export_ops.lowering_context(mode="plain_onnx")`; keep PEFT merging/construction on float or stripped models.
-*   **Rollfast:** Wire `RNGStreams.quantization` into training-step `loss_fn` calls when stochastic quantization is used; pass the combined model into the post-update hook when invoking `lignax.clip_latent`; add `"quant.scale"` and `"quant.zero_point"` to `keep_fp32_tags` defaults; declare `lignax` as an optional extra (`jax>=0.11.1`).
+*   **Meristax:** Register Lignax node types (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) in `meristax.core.parameters.module_tags` via `lignax.leaf_roles` (`"quant.frozen"` -> `"buffer"`, `"quant.scale"` / `"quant.zero_point"` -> `"quant.scale"` in `DEFAULT_NO_DECAY_TAGS`); adopt `lignax.deserialise_filter_spec` in checkpoint loaders; bind `PlanManifest.fingerprint()` (from `compile_plan` or `extract_manifest`) into `ModelLineage.quantization_fingerprint` and include integer `QArray.values` + `Encoding` in quantized model signatures; update `count_params` to read `QArray.logical_shape`; bump ONNX export opset from 18 to 21/23 when exporting INT4/FP8/blockwise models; wrap plugin-less static FP8 export in `lignax.export_ops.lowering_context(mode="plain_onnx")`; keep PEFT merging/construction on float or stripped models.
+*   **Auxinax:** Wire `RNGStreams.quantization` into training-step `loss_fn` calls when stochastic quantization is used; pass the combined model into the post-update hook when invoking `lignax.clip_latent`; add `"quant.scale"` and `"quant.zero_point"` to `keep_fp32_tags` defaults; declare `lignax` as an optional extra (`jax>=0.11.1`).
 *   **`jax2onnx`:** Bind Q/DQ lowering primitives to `lignax.export_ops.dequantize_linear` and `lignax.export_ops.quantize_dequantize_linear` once signatures freeze; verify no unlowered eligible quantizers remain in exported graphs via `expect_graph`.
 
 ## Alternatives Considered
@@ -609,20 +609,20 @@ Status: **Provisional** — interfaces sit on existing Layer 1–2 schema slots 
 ### Alternative 1: Wrapping Qwix Instead of Writing a JAX-Only Core
 
 *   **Pros:** Reuses an existing JAX quantization implementation covering integers, FP8, MX formats, and NVFP4.
-*   **Cons:** Qwix registers `QArray` through Flax, pulling Flax into both Rollfast's and Equimo's dependency chains, and hooks into Flax module interception rather than pure PyTree rewrites.
-*   **Reason for Rejection:** Keeping Flax out of Rollfast and Equimo is a strict dependency boundary, and Equinox models are PyTrees requiring explicit plan-based transforms rather than module interception.
+*   **Cons:** Qwix registers `QArray` through Flax, pulling Flax into both Auxinax's and Meristax's dependency chains, and hooks into Flax module interception rather than pure PyTree rewrites.
+*   **Reason for Rejection:** Keeping Flax out of Auxinax and Meristax is a strict dependency boundary, and Equinox models are PyTrees requiring explicit plan-based transforms rather than module interception.
 
 ### Alternative 2: Placing Neural Layers, Activation Sites, and Inference Engine Profiles in Lignax
 
 *   **Pros:** Centralizes layer classes (`lignax.nn`), `acts=` activation plan rules, and ONNX/TensorRT/Qualcomm Neural Network (QNN) engine profiles (`export_onnx`, `verify_onnx`) inside one package.
-*   **Cons:** Activations are not PyTree leaves, so Lignax cannot validate activation site names or catch dead `acts=` rules; engine profiles pull ONNX Runtime and TensorRT dependencies that Rollfast does not use.
-*   **Reason for Rejection:** Violates the two-consumer ownership rule; capabilities tied to layer topology or export runtimes remain in Equimo.
+*   **Cons:** Activations are not PyTree leaves, so Lignax cannot validate activation site names or catch dead `acts=` rules; engine profiles pull ONNX Runtime and TensorRT dependencies that Auxinax does not use.
+*   **Reason for Rejection:** Violates the two-consumer ownership rule; capabilities tied to layer topology or export runtimes remain in Meristax.
 
 ### Alternative 3: Placing EMA Observer Leaves (`reap`) and Optimizer-State Codecs (`Split`/`Companded`) in Lignax
 
 *   **Pros:** Provides built-in running-statistics observers and compressed optimizer-state storage inside the core library.
-*   **Cons:** Stateful `reap` hooks lack a pure-JAX mechanism under `vmap` and `lax.scan` (whereas Rollfast carries non-optimized model state and Equimo owns `StatePolicy`), and `Split`/`Companded` are Rollfast-only optimizer codecs with shard-aware codebook IDs.
-*   **Reason for Rejection:** Violates the two-consumer ownership rule; running-statistics state management stays in Equimo/Rollfast and optimizer codecs remain in Rollfast.
+*   **Cons:** Stateful `reap` hooks lack a pure-JAX mechanism under `vmap` and `lax.scan` (whereas Auxinax carries non-optimized model state and Meristax owns `StatePolicy`), and `Split`/`Companded` are Auxinax-only optimizer codecs with shard-aware codebook IDs.
+*   **Reason for Rejection:** Violates the two-consumer ownership rule; running-statistics state management stays in Meristax/Auxinax and optimizer codecs remain in Auxinax.
 
 ### Alternative 4: Global Registries for Training-Time Protocols and String DSL Rules (`"int4/channel"`)
 
@@ -675,8 +675,8 @@ Status: **Provisional** — interfaces sit on existing Layer 1–2 schema slots 
 ### Alternative 12: Relying on Documentation Instead of Structural Safeguards and Plain-Primitive `aux_data`
 
 *   **Pros:** Avoids shipping `leaf_roles`/`trainable_mask`/`decay_mask` helpers and permits Python `Enum`/`StrEnum` fields inside descriptors.
-*   **Cons:** Under naive `eqx.is_inexact_array`, AdamW decays frozen `QArray.scale` at zero gradient, allocates 2x FP32 moments, breaks Equimo regularization/merging, and triggers `TypePromotionError` in Rollfast when FP8 enters trainable leaves; separately, Rollfast's exact-type plan fingerprinter rejects any `Enum` or non-`@dataclass` in PyTree `aux_data`.
-*   **Reason for Rejection:** Silent model corruption and Rollfast runtime failures require structural guards (`stop_gradient`, `trainable_mask`/`decay_mask`, and frozen `@dataclass` nodes with plain-primitive `aux_data`).
+*   **Cons:** Under naive `eqx.is_inexact_array`, AdamW decays frozen `QArray.scale` at zero gradient, allocates 2x FP32 moments, breaks Meristax regularization/merging, and triggers `TypePromotionError` in Auxinax when FP8 enters trainable leaves; separately, Auxinax's exact-type plan fingerprinter rejects any `Enum` or non-`@dataclass` in PyTree `aux_data`.
+*   **Reason for Rejection:** Silent model corruption and Auxinax runtime failures require structural guards (`stop_gradient`, `trainable_mask`/`decay_mask`, and frozen `@dataclass` nodes with plain-primitive `aux_data`).
 
 ### Alternative 13: `log_scale`, `softplus + eps`, or Direct Unnormalized Linear `scale` on `LearnedQuantizer`
 
@@ -710,9 +710,9 @@ Status: **Provisional** — interfaces sit on existing Layer 1–2 schema slots 
 
 ### Alternative 18: Shipping `grids()`/`grid_bound` in Design 01
 
-*   **Pros:** Locks Rollfast grid-rounding contracts immediately.
-*   **Cons:** No consumer exists before Rollfast implements grid-aware parameter storage, and combined-model data flow remains unsettled.
-*   **Reason for Rejection:** Deferred until Rollfast's grid-aware storage work; Design 01 exposes `round_to` and `representable_range` only.
+*   **Pros:** Locks Auxinax grid-rounding contracts immediately.
+*   **Cons:** No consumer exists before Auxinax implements grid-aware parameter storage, and combined-model data flow remains unsettled.
+*   **Reason for Rejection:** Deferred until Auxinax's grid-aware storage work; Design 01 exposes `round_to` and `representable_range` only.
 
 ### Alternative 19: Custom `jax.extend.core.Primitive` for `export_ops` Lowering
 
@@ -773,16 +773,16 @@ Status: **Provisional** — interfaces sit on existing Layer 1–2 schema slots 
 *   **Persistence, Compatibility, and Rollout Safety:**
     *   `GetAttrKey` field names on Layer 2 nodes, `Encoding`-determined child presence, and the LSB-first `pack()`/`unpack()` byte layout are versioned wire contracts that must be covered by golden byte-vector regression tests.
     *   `PlanManifest` JSON must maintain `"schema_version": 1`, deterministic canonical `"sha256:..."` fingerprinting (over `(schema_version, entries)` excluding `lignax_version`), and fail-closed deserialization on unknown versions, keys, or unregistered formats.
-    *   Layer 4 `lignax.export_ops` signatures and microscaling/codebook/odd-width extensions remain provisional until validated by Equimo QAT/PTQ, CPU/GPU conformance runs, and upstream `jax2onnx` alignment.
+    *   Layer 4 `lignax.export_ops` signatures and microscaling/codebook/odd-width extensions remain provisional until validated by Meristax QAT/PTQ, CPU/GPU conformance runs, and upstream `jax2onnx` alignment.
 
 ---
 
 ## Future Improvements
 
 *   **ONNX Opset 21 masked partial edge blocks:** Relax strict `Block`/`Block2D` divisibility additively via static trace-time validity masks (`where=valid`, zero overhead on divisible dimensions) if non-skipped ViT layers require partial edge blocks.
-*   **Rollfast grid-bound parameter rounding contract:** Add static `grid_specs(model)` and trace-time `grids(model) -> BoundGrid(spec, scale)` (rejecting only LSQ's genuine $\text{round}(w/s) - w/s \equiv 0$ degeneracy) when Rollfast implements grid-aware parameter storage.
+*   **Auxinax grid-bound parameter rounding contract:** Add static `grid_specs(model)` and trace-time `grids(model) -> BoundGrid(spec, scale)` (rejecting only LSQ's genuine $\text{round}(w/s) - w/s \equiv 0$ degeneracy) when Auxinax implements grid-aware parameter storage.
 *   **Self-service hardware cast-elision canary:** Once planned sibling spec `Design 03` (see [SITEMAP.md](./SITEMAP.md)) introduces `capabilities()`, probe `f32 -> fp8/fp4 -> f32` against the integer-ALU oracle so callers can opt into `emulation="native_cast"` once XLA fixes `simplify-fp-conversions`.
-*   **Deferred minor utilities:** `Log2Format`, additional `presets` catalog entries, `export_class(encoding, opset)`, `QArray` signed-to-unsigned re-encoding (for Equimo QNN profiles), `absmean` and `rms` range estimators, and `"noise"` rounding mode.
+*   **Deferred minor utilities:** `Log2Format`, additional `presets` catalog entries, `export_class(encoding, opset)`, `QArray` signed-to-unsigned re-encoding (for Meristax QNN profiles), `absmean` and `rms` range estimators, and `"noise"` rounding mode.
 
 ---
 
