@@ -28,7 +28,9 @@ lint:
 test:
   stage: test
   script:
-    - uv run --locked --no-dev python -c 'import lignax'
+    - uv run --locked --no-dev python -c "import sys, lignax; banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt'}; assert not (banned & set(sys.modules))"
+    - uv run --locked coverage run -m pytest && uv run --locked coverage report
+    - XLA_FLAGS=--xla_cpu_enable_fast_math=false uv run --locked pytest tests/test_formats_conformance.py tests/test_numerics_and_ste.py
 
 build:
   stage: build

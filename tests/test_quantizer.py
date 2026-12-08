@@ -1,0 +1,485 @@
+"""Layer 2 QAT quantizer and FakeQuantized node unit tests (zero Layer 3 imports)."""
+
+from __future__ import annotations
+
+import math
+import operator
+
+import jax
+import jax.numpy as jnp
+import jax.tree_util as jtu
+import numpy as np
+import pytest
+
+from lignax import formats, presets
+from lignax.errors import PartitionedNodeError
+from lignax.quantizer import (
+    DynamicQuantizer,
+    FakeQuantized,
+    LearnedQuantizer,
+    StaticQuantizer,
+)
+from lignax.spec import (
+    Block,
+    Encoding,
+    QSpec,
+    ScaleLevel,
+    Tensor,
+    fixed,
+    learned,
+    per_channel_linear,
+)
+from tests.conftest import assert_aux_data_allowed
+
+
+class TestQuantizerNodes:
+    def test_dynamic_static_and_fake_quantized_pytree_contracts(self) -> None:
+        # DynamicQuantizer
+        dq = DynamicQuantizer(presets.w8_per_channel)
+        children, _aux = jtu.tree_flatten_with_path(dq)
+        assert children == []
+        assert_aux_data_allowed(dq.spec)
+        assert "DynamicQuantizer(" in repr(dq)
+        x = jax.random.normal(jax.random.key(0), (4, 8), dtype=jnp.float32)
+        out = dq(x, out_dtype=jnp.bfloat16)
+        assert out.dtype == jnp.bfloat16
+
+        # StaticQuantizer.from_parts (single-level symmetric, asymmetric, and two-level NVFP4)
+        enc_sym = Encoding(
+            formats.get("int8"), (ScaleLevel(Tensor(), "float32", True),)
+        )
+        sq_sym = StaticQuantizer.from_parts(
+            jnp.ones((1, 1), dtype=jnp.float32),
+            QSpec(enc_sym, fixed),
+            target_shape=(4, 8),
+        )
+        sq_keys = [p[0].name for p, _ in jtu.tree_flatten_with_path(sq_sym)[0]]
+        assert sq_keys == ["scale"]
+        assert_aux_data_allowed(sq_sym.spec)
+        assert "StaticQuantizer(" in repr(sq_sym)
+
+        enc_asym = Encoding(
+            formats.get("uint4"), (ScaleLevel(per_channel_linear(), "float32", False),)
+        )
+        sq_asym = StaticQuantizer.from_parts(
+            jnp.ones((4, 1), dtype=jnp.float32),
+            QSpec(enc_asym, fixed),
+            zero_point=jnp.full((4, 1), 2, dtype=jnp.uint4),
+            target_shape=(4, 8),
+        )
+        assert [p[0].name for p, _ in jtu.tree_flatten_with_path(sq_asym)[0]] == [
+            "scale",
+            "zero_point",
+        ]
+        assert sq_asym(x).shape == (4, 8)
+
+        # Two-level NVFP4 StaticQuantizer
+        sq_nv = StaticQuantizer.from_parts(
+            jnp.ones((4, 1), dtype=jnp.float8_e4m3fn),
+            QSpec(presets.nvfp4.encoding, fixed),
+            global_scale=jnp.ones((1, 1), dtype=jnp.float32),
+            target_shape=(4, 16),
+        )
+        assert [p[0].name for p, _ in jtu.tree_flatten_with_path(sq_nv)[0]] == [
+            "scale",
+            "global_scale",
+        ]
+        assert sq_nv(jnp.ones((4, 16), dtype=jnp.float32)).shape == (4, 16)
+
+        # StaticQuantizer.from_parts validation errors
+        with pytest.raises(ValueError, match="dtype mismatch"):
+            StaticQuantizer.from_parts(
+                jnp.ones((1, 1), dtype=jnp.float16), QSpec(enc_sym, fixed)
+            )
+        with pytest.raises(ValueError, match="shape mismatch"):
+            StaticQuantizer.from_parts(
+                jnp.ones((2, 1), dtype=jnp.float32),
+                QSpec(enc_sym, fixed),
+                target_shape=(4, 8),
+            )
+        with pytest.raises(ValueError, match="zero_point is required"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 1), dtype=jnp.float32), QSpec(enc_asym, fixed)
+            )
+        with pytest.raises(ValueError, match="singleton dimensions"):
+            StaticQuantizer.from_parts(
+                jnp.ones((2, 1), dtype=jnp.float32), QSpec(enc_sym, fixed)
+            )
+        with pytest.raises(ValueError, match="incompatible with Channel"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 2), dtype=jnp.float32),
+                QSpec(presets.w8_per_channel.encoding, fixed),
+            )
+        with pytest.raises(ValueError, match="zero_point shape"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 1), dtype=jnp.float32),
+                QSpec(enc_asym, fixed),
+                zero_point=jnp.zeros((2, 1), dtype=jnp.uint4),
+            )
+        with pytest.raises(ValueError, match="zero_point dtype"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 1), dtype=jnp.float32),
+                QSpec(enc_asym, fixed),
+                zero_point=jnp.zeros((4, 1), dtype=jnp.int4),
+            )
+        with pytest.raises(ValueError, match="global_scale dtype"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 1), dtype=jnp.float8_e4m3fn),
+                QSpec(presets.nvfp4.encoding, fixed),
+                global_scale=jnp.ones((1, 1), dtype=jnp.float16),
+            )
+        with pytest.raises(ValueError, match="global_scale shape"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 1), dtype=jnp.float8_e4m3fn),
+                QSpec(presets.nvfp4.encoding, fixed),
+                global_scale=jnp.ones((2, 1), dtype=jnp.float32),
+            )
+        with pytest.raises(ValueError, match="zero_point must be None"):
+            StaticQuantizer.from_parts(
+                jnp.ones((1, 1), dtype=jnp.float32),
+                QSpec(enc_sym, fixed),
+                zero_point=jnp.zeros((1, 1), dtype=jnp.int8),
+            )
+        with pytest.raises(ValueError, match="global_scale must be None"):
+            StaticQuantizer.from_parts(
+                jnp.ones((1, 1), dtype=jnp.float32),
+                QSpec(enc_sym, fixed),
+                global_scale=jnp.ones((1, 1), dtype=jnp.float32),
+            )
+
+        # PartitionedNodeError on direct StaticQuantizer.__call__
+        sq_part = StaticQuantizer(
+            scale=None, zero_point=None, global_scale=None, spec=QSpec(enc_sym, fixed)
+        )
+        with pytest.raises(PartitionedNodeError) as exc_info:
+            sq_part(x)
+        assert exc_info.value.node_type == "StaticQuantizer"
+        assert exc_info.value.missing_fields == ("scale",)
+
+        # FakeQuantized invariants, GetAttrKey, repr, and arithmetic/array TypeErrors
+        assert not hasattr(DynamicQuantizer, "__jax_array__")
+        assert not hasattr(StaticQuantizer, "__jax_array__")
+        assert not hasattr(LearnedQuantizer, "__jax_array__")
+        fq = FakeQuantized(weight=x, quantizer=dq, compute_dtype="bfloat16")
+        assert [p[0].name for p, _ in jtu.tree_flatten_with_path(fq)[0]] == ["weight"]
+        fq_sq = FakeQuantized(weight=x.astype(jnp.bfloat16), quantizer=sq_sym)
+        assert fq_sq.compute_dtype == "bfloat16"
+        assert [p[0].name for p, _ in jtu.tree_flatten_with_path(fq_sq)[0]] == [
+            "weight",
+            "quantizer",
+        ]
+        assert_aux_data_allowed(fq.compute_dtype)
+        assert not hasattr(FakeQuantized, "__jax_array__")
+        assert "FakeQuantized(" in repr(fq)
+        assert "FakeQuantized(" in repr(
+            FakeQuantized(weight=None, quantizer=None, compute_dtype="float32")
+        )
+
+        for op in (
+            operator.add,
+            operator.sub,
+            operator.mul,
+            operator.matmul,
+            operator.truediv,
+        ):
+            with pytest.raises(TypeError, match="FakeQuantized"):
+                op(fq, 1.0)
+            with pytest.raises(TypeError, match="FakeQuantized"):
+                op(1.0, fq)
+        with pytest.raises(TypeError, match="FakeQuantized"):
+            _ = -fq
+        with pytest.raises(TypeError, match="FakeQuantized"):
+            np.asarray(fq)
+
+    def test_learned_quantizer_init_zero_slices_and_empty_batch(self) -> None:
+        # Symmetric with one all-zero channel -> zero_init_scale / qmax
+        spec_sym = QSpec(
+            Encoding(
+                formats.get("int4_narrow"),
+                (ScaleLevel(per_channel_linear(), "float32", True),),
+            ),
+            learned(zero_init_scale=0.07),
+        )
+        ex = jnp.array(
+            [[0.0, 0.0, 0.0, 0.0], [1.4, -0.7, 0.0, 0.35]], dtype=jnp.float32
+        )
+        lq = LearnedQuantizer.init(spec_sym, ex)
+        assert [p[0].name for p, _ in jtu.tree_flatten_with_path(lq)[0]] == [
+            "base_scale",
+            "raw_scale",
+        ]
+        assert_aux_data_allowed(lq.spec)
+        np.testing.assert_allclose(
+            np.asarray(lq.base_scale),
+            np.array([[0.01], [0.2]], dtype=np.float32),
+            atol=1e-6,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lq.raw_scale), np.ones((2, 1), dtype=jnp.float32)
+        )
+        # Step-0 output on all-zero row is exact 0.0
+        np.testing.assert_array_equal(
+            np.asarray(lq(ex)[0]), np.zeros((4,), dtype=jnp.float32)
+        )
+
+        # Asymmetric unsigned with zero slice -> centered zp_init == round((0 + 15)/2) == 8
+        spec_u4 = QSpec(
+            Encoding(
+                formats.get("uint4"),
+                (ScaleLevel(per_channel_linear(), "float32", False),),
+            ),
+            learned(zero_init_scale=0.15),
+        )
+        lq_u4 = LearnedQuantizer.init(spec_u4, ex)
+        assert [p[0].name for p, _ in jtu.tree_flatten_with_path(lq_u4)[0]] == [
+            "base_scale",
+            "raw_scale",
+            "raw_zero_point",
+        ]
+        assert float(lq_u4.base_scale[0, 0]) == pytest.approx(0.15 / 15.0)
+        zp0 = lq_u4.zero_point()
+        assert zp0 is not None
+        assert float(zp0[0, 0]) == 8.0
+
+        # Asymmetric signed with zero slice -> centered zp_init == 0
+        spec_i4_asym = QSpec(
+            Encoding(
+                formats.get("int4"),
+                (ScaleLevel(per_channel_linear(), "float32", False),),
+            ),
+            learned(zero_init_scale=0.15),
+        )
+        lq_i4 = LearnedQuantizer.init(spec_i4_asym, ex)
+        zp_i4 = lq_i4.zero_point()
+        assert zp_i4 is not None
+        assert float(zp_i4[0, 0]) == 0.0
+
+        # Empty unreduced batch axis x.size == 0 does not divide by zero
+        empty_x = jnp.zeros((0, 2, 4), dtype=jnp.float32)
+        out_empty = lq(empty_x)
+        assert out_empty.shape == (0, 2, 4)
+
+        # PartitionedNodeError on missing base_scale
+        lq_part = LearnedQuantizer(
+            base_scale=None, raw_scale=lq.raw_scale, raw_zero_point=None, spec=spec_sym
+        )
+        with pytest.raises(PartitionedNodeError) as exc_info:
+            lq_part(ex)
+        assert exc_info.value.node_type == "LearnedQuantizer"
+        assert exc_info.value.missing_fields == ("base_scale",)
+
+    def test_learned_quantizer_ste_recovery_grad_scale_and_input_only_jvp(self) -> None:
+        # 1. _ste_lower_bound recovery from u <= eps without negative-trench drift
+        spec_lsq = QSpec(
+            Encoding(
+                formats.get("int4_narrow"), (ScaleLevel(Tensor(), "float32", True),)
+            ),
+            learned(grad_scale="lsq"),
+            eps=1e-4,
+        )
+        x = jnp.array([[2.0, -2.0, 2.0, -2.0]], dtype=jnp.float32)
+        lq = LearnedQuantizer.init(spec_lsq, x)
+        # Force raw_scale below eps (tiny effective scale -> |x| >> s * qmax -> loss wants scale to GROW, g < 0)
+        lq_low = LearnedQuantizer(
+            base_scale=lq.base_scale,
+            raw_scale=jnp.array([[1e-5]], dtype=jnp.float32),
+            raw_zero_point=None,
+            spec=spec_lsq,
+        )
+
+        def _mse(q: LearnedQuantizer) -> jax.Array:
+            return jnp.mean((q(x) - x) ** 2)
+
+        grad_low = jax.grad(_mse)(lq_low)
+        # Gradient wrt raw_scale must be strictly negative (pushing raw_scale UPWARD out of floor)
+        assert float(grad_low.raw_scale[0, 0]) < 0.0
+
+        # Force target to shrink scale while already at floor -> g >= 0 must be zeroed (no negative trench drift)
+        def _shrink(q: LearnedQuantizer) -> jax.Array:
+            return jnp.sum(q.scale())
+
+        grad_shrink = jax.grad(_shrink)(lq_low)
+        assert float(grad_shrink.raw_scale[0, 0]) == 0.0
+
+        # 2. Equal grad_scale ("lsq" and float) applied to BOTH raw_scale and raw_zero_point
+        spec_asym_none = QSpec(
+            Encoding(formats.get("uint4"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(grad_scale=None),
+        )
+        spec_asym_lsq = QSpec(
+            Encoding(formats.get("uint4"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(grad_scale="lsq"),
+        )
+        spec_asym_const = QSpec(
+            Encoding(formats.get("uint4"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(grad_scale=0.25),
+        )
+        x_a = jnp.array([[-3.0, -1.0, 2.0, 10.0]], dtype=jnp.float32)
+        q_none = LearnedQuantizer.init(spec_asym_none, x_a)
+        # Put raw_zero_point at boundary 0.0 to also verify _ste_box_bound recovery
+        q_none = LearnedQuantizer(
+            base_scale=q_none.base_scale,
+            raw_scale=jnp.array([[0.5]], dtype=jnp.float32),
+            raw_zero_point=jnp.array([[0.0]], dtype=jnp.float32),
+            spec=spec_asym_none,
+        )
+        q_lsq = LearnedQuantizer(
+            q_none.base_scale, q_none.raw_scale, q_none.raw_zero_point, spec_asym_lsq
+        )
+        q_const = LearnedQuantizer(
+            q_none.base_scale, q_none.raw_scale, q_none.raw_zero_point, spec_asym_const
+        )
+
+        def _asym_loss(q: LearnedQuantizer) -> jax.Array:
+            return jnp.sum((q(x_a) - x_a) ** 2)
+
+        g_none = jax.grad(_asym_loss)(q_none)
+        g_lsq = jax.grad(_asym_loss)(q_lsq)
+        g_const = jax.grad(_asym_loss)(q_const)
+
+        # At raw_zero_point == 0.0, negative outlier -3.0 wants zp to grow (g < 0 -> passes through _ste_box_bound!)
+        assert float(g_none.raw_zero_point[0, 0]) < 0.0
+        lsq_factor = 1.0 / math.sqrt(x_a.size * formats.get("uint4").qmax)
+        np.testing.assert_allclose(
+            np.asarray(g_lsq.raw_scale),
+            np.asarray(g_none.raw_scale) * lsq_factor,
+            rtol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(g_lsq.raw_zero_point),
+            np.asarray(g_none.raw_zero_point) * lsq_factor,
+            rtol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(g_const.raw_scale),
+            np.asarray(g_none.raw_scale) * 0.25,
+            rtol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(g_const.raw_zero_point),
+            np.asarray(g_none.raw_zero_point) * 0.25,
+            rtol=1e-5,
+        )
+
+        # 3. vmap and vjp over LearnedQuantizer
+        q_batch = jax.vmap(lambda v: LearnedQuantizer.init(spec_asym_lsq, v))(
+            jnp.stack([x_a, x_a * 2.0])
+        )
+        grads_v = jax.vmap(jax.grad(_asym_loss))(q_batch)
+        assert grads_v.raw_scale.shape == (2, 1, 1)
+
+        # 4. Input-only jax.jvp with closed-over LearnedQuantizer state (eager and jit)
+        y_jvp, dy_jvp = jax.jvp(lambda v: q_lsq(v), (x_a,), (jnp.ones_like(x_a),))
+        assert y_jvp.shape == x_a.shape and dy_jvp.shape == x_a.shape
+        y_jvp_jit, dy_jvp_jit = jax.jit(
+            lambda v, dv: jax.jvp(lambda z: q_lsq(z), (v,), (dv,))
+        )(x_a, jnp.ones_like(x_a))
+        np.testing.assert_allclose(np.asarray(y_jvp_jit), np.asarray(y_jvp))
+        np.testing.assert_allclose(np.asarray(dy_jvp_jit), np.asarray(dy_jvp))
+
+        # 5. Block LearnedQuantizer works & 0D Tensor LearnedQuantizer works
+        spec_blk = QSpec(
+            Encoding(
+                formats.get("int4_narrow"), (ScaleLevel(Block(-1, 4), "float32", True),)
+            ),
+            learned(),
+        )
+        lq_blk = LearnedQuantizer.init(spec_blk, jnp.ones((2, 8), dtype=jnp.float32))
+        assert lq_blk.raw_scale.shape == (2, 2)
+        assert lq_blk(jnp.ones((2, 8), dtype=jnp.float32)).shape == (2, 8)
+
+        spec_0d_sym = QSpec(
+            Encoding(
+                formats.get("int4_narrow"), (ScaleLevel(Tensor(), "float32", True),)
+            ),
+            learned(),
+        )
+        lq_0d_sym = LearnedQuantizer.init(spec_0d_sym, jnp.float32(2.0))
+        assert lq_0d_sym(jnp.float32(1.5)).shape == ()
+
+        spec_0d_asym = QSpec(
+            Encoding(formats.get("uint4"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(),
+        )
+        lq_0d_asym = LearnedQuantizer.init(spec_0d_asym, jnp.float32(2.0))
+        assert lq_0d_asym(jnp.float32(1.5)).shape == ()
+
+        # Error guards on LearnedQuantizer.init, StaticQuantizer, and FakeQuantized integrity
+        with pytest.raises(ValueError, match="range=Learned"):
+            LearnedQuantizer.init(
+                presets.w8_per_channel, jnp.ones((4, 4), dtype=jnp.float32)
+            )
+        with pytest.raises(TypeError, match="real floating"):
+            LearnedQuantizer.init(spec_blk, jnp.ones((2, 8), dtype=jnp.int32))
+        with pytest.raises(TypeError, match="real floating"):
+            lq_blk(jnp.ones((2, 8), dtype=jnp.int32))
+
+        sq_ch = StaticQuantizer.from_parts(
+            jnp.ones((4, 1), dtype=jnp.float32),
+            QSpec(presets.w8_per_channel.encoding, fixed),
+            target_shape=(4, 8),
+        )
+        # Rank-mismatched broadcast (3D batch over 2D Channel scale) falls back cleanly to Layer 1
+        assert sq_ch(jnp.ones((2, 4, 8), dtype=jnp.float32)).shape == (2, 4, 8)
+        with pytest.raises(TypeError, match="real floating"):
+            sq_ch(jnp.ones((4, 8), dtype=jnp.int32))
+
+        # Two-level StaticQuantizer.from_parts validation errors & missing global_scale PartitionedNodeError
+        with pytest.raises(ValueError, match="global_scale is required"):
+            StaticQuantizer.from_parts(
+                jnp.ones((4, 1), dtype=jnp.float8_e4m3fn),
+                QSpec(presets.nvfp4.encoding, fixed),
+            )
+        sq_nv_missing = StaticQuantizer(
+            scale=jnp.ones((4, 1), dtype=jnp.float8_e4m3fn),
+            zero_point=None,
+            global_scale=None,
+            spec=QSpec(presets.nvfp4.encoding, fixed),
+        )
+        with pytest.raises(PartitionedNodeError) as sq_nv_exc:
+            sq_nv_missing(jnp.ones((4, 16), dtype=jnp.float32))
+        assert sq_nv_exc.value.missing_fields == ("global_scale",)
+
+        # FakeQuantized missing weight/quantizer raises PartitionedNodeError
+        fq_missing = FakeQuantized(weight=None, quantizer=None, compute_dtype="float32")
+        with pytest.raises(PartitionedNodeError) as fq_exc:
+            fq_missing._check_integrity(path="w")
+        assert fq_exc.value.missing_fields == ("weight", "quantizer")
+
+        # _ste_box_bound upper-bound recovery from 1.0 and outward zeroing at 0.0 & 1.0
+        q_hi = LearnedQuantizer(
+            base_scale=q_none.base_scale,
+            raw_scale=jnp.array([[0.5]], dtype=jnp.float32),
+            raw_zero_point=jnp.array([[1.0]], dtype=jnp.float32),
+            spec=spec_asym_none,
+        )
+        # Positive outlier +20.0 at zp=15 wants zp to shrink (g > 0 -> passes downward from 1.0)
+        g_hi_in = jax.grad(
+            lambda q: jnp.sum((q(jnp.array([[20.0]], dtype=jnp.float32)) - 20.0) ** 2)
+        )(q_hi)
+        assert float(g_hi_in.raw_zero_point[0, 0]) > 0.0
+        # Pushing zp upward past 1.0 (g < 0) or downward past 0.0 (g > 0) is blocked (zero gradient)
+        assert (
+            float(
+                jax.grad(lambda q: -jnp.sum(q.zero_point()))(q_hi).raw_zero_point[0, 0]
+            )
+            == 0.0
+        )
+        assert (
+            float(
+                jax.grad(lambda q: jnp.sum(q.zero_point()))(q_none).raw_zero_point[0, 0]
+            )
+            == 0.0
+        )
+
+        # Incompatible call shapes raise ValueError rather than ZeroDivisionError
+        lq_ch = LearnedQuantizer.init(
+            presets.w4_per_channel, jnp.ones((4, 8), dtype=jnp.float32)
+        )
+        with pytest.raises(ValueError, match="not broadcast-compatible"):
+            lq_ch(jnp.ones((1, 2), dtype=jnp.float32))
+        lq_empty_ch = LearnedQuantizer.init(
+            presets.w4_per_channel, jnp.zeros((0, 4), dtype=jnp.float32)
+        )
+        with pytest.raises(ValueError, match="broadcast"):
+            lq_empty_ch(jnp.ones((2, 4), dtype=jnp.float32))
