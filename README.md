@@ -1,50 +1,57 @@
 # Lignax
 
-Lignax is a JAX-only quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero dependencies on Equinox, Flax,
-Optax, ONNX, ONNX Runtime, or TensorRT.
+A pure-JAX quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero dependencies on Equinox, Flax, Optax,
+ONNX, ONNX Runtime, or TensorRT.
 
-## Architecture
+The name *Lignax* is a botanical analogy (*lignin* + the `-ax` suffix for JAX): just as lignin hardens soft plant tissue
+into a compact, rigid structure, quantization hardens floating-point weights into compact low-precision formats. It
+works standalone or in tandem with *Meristax* (*meristem*) and *Auxinax* (*auxin*).
 
-Lignax is organized into four acyclic layers (import order: `Layer 1 <- export_ops <- Layer 2 <- Layer 3`):
+## Installation
 
-- **Layer 1 — Numerics, Formats, and `Encoding` (`Normative`):** Element `Format` protocol and bijective registry
-  (`IntFormat`, `FloatFormat`), pure serializable `Encoding` separated from runtime `QSpec`, negative-from-right
-  reduced-axis granularities (`Tensor`, `Channel`, `Block`), float32 `round_to` / `fake_quant` / `quantize` /
-  `dequantize` with finite-input ONNX `"nearest"` parity, and integer-ALU IEEE-754 bit-manipulation emulation for
-  FP8/FP4.
-- **Layer 2 — Storage and QAT PyTree Nodes (`Normative`):** Frozen `@dataclass(frozen=True, eq=False)` PyTree nodes
-  (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) registered with `GetAttrKey`,
-  live native `ml_dtypes` storage with explicit checkpoint `pack()`/`unpack()`, a pure-JAX 1-byte `ml_dtypes`
-  `deserialise_filter_spec` helper, `compute_dtype` preservation, and Whole-Node Integrity guards.
-- **Layer 3 — Plans, Lifecycle, Roles, and Telemetry (`Normative`):** Declarative `QuantPlan` rules compiled into
-  schema-versioned `PlanManifest` JSON (and `extract_manifest`), single-pass `explain`, lifecycle transforms (`prepare`,
-  scoped `resolve`, `convert`, `strip`), pure-Python `Encoding.layout` templates (`converted_template`,
-  `prepared_template`, `storage_bits`), semantic `leaf_roles`/`roles` and partition-safe `trainable_mask`/`decay_mask`,
-  ULP-safe `clip_latent`, and JIT-safe `quantizer_health`/`quantization_snr`.
-- **Layer 4 — Export Seam and Additive Extensions (`Provisional`):** Flat unpacked `lignax.export_ops` lowering
-  boundaries (`dequantize_linear`, `quantize_dequantize_linear`, `lowering_context`) and provisional contracts for
-  `Block2D`, FP8 scale dtypes (`float8_e8m0fnu`, `float8_e4m3fn`), MXFP4/MXFP8/NVFP4 scaling, `CodebookFormat` (`nf4`),
-  and odd integer bit widths (`int3`, `int5`–`int7`).
-
-See [Design 01: Lignax Core Spine](./docs/designs/01-core-spine.md) for the full specification.
-
-## Requirements
-
-- Python `>=3.12`
-- `jax>=0.11.1`
-- `ml-dtypes>=0.5.0`
-
-## Development
-
-Use Python 3.12 and [uv](https://docs.astral.sh/uv/):
+Requires Python `>=3.12`.
 
 ```sh
-uv sync --locked
-uv run --locked pytest
-uv run --locked coverage run -m pytest && uv run --locked coverage report
-XLA_FLAGS=--xla_cpu_enable_fast_math=false uv run --locked pytest tests/test_formats_conformance.py tests/test_numerics_and_ste.py
-uv run --locked ruff check .
-uv run --locked ruff format --check .
-uv run --locked ty check .
-uv run --locked mdformat --check --wrap 120 ./*.md src
+pip install lignax
 ```
+
+## Quickstart
+
+```python
+import jax
+import jax.numpy as jnp
+import lignax
+
+model = {
+    "linear": {
+        "weight": jax.random.normal(jax.random.key(0), (16, 32)),
+        "bias": jnp.zeros((16,)),
+    }
+}
+
+plan = lignax.QuantPlan(
+    rules=[
+        lignax.Rule(pattern="**.bias", skip=True),
+        lignax.Rule(min_ndim=2, spec=lignax.presets.w4_per_channel),
+    ]
+)
+
+qat_model = lignax.prepare(model, plan, compute_dtype="bfloat16")
+resolved = lignax.resolve(qat_model)  # fake-quantized bfloat16 weights
+q_model = lignax.convert(qat_model)  # frozen native int4 QArray weights
+```
+
+## Documentation
+
+- [Getting Started](./docs/getting-started.md) — Installation, core concepts, end-to-end QAT walkthrough, and built-in
+  presets.
+- [Formats, Encodings, and Specs](./docs/formats-and-specs.md) — Element formats, negative-from-right granularities,
+  `Encoding`, `QSpec`, rounding, and numerical guarantees.
+- [Plans, Lifecycle, and QAT](./docs/plans-and-qat.md) — `QuantPlan` rules, `explain`, `PlanManifest`, quantizer nodes,
+  optimizer masks, `clip_latent`, telemetry, and scanned/sharded stochastic rounding.
+- [Storage, Checkpoints, and Export](./docs/storage-and-export.md) — `QArray` storage, sub-byte packing, sharding
+  validation, 1-byte `ml_dtypes` deserialization, and the provisional `export_ops` ONNX lowering seam.
+- [API Reference](./docs/api-reference.md) — Reference of all public modules, classes, functions, and exceptions.
+- [Development and Architecture](./docs/development.md) — Local setup, tests, checks, layer architecture, and stability
+  tiers.
+- [Design Specifications](./docs/designs/SITEMAP.md) — Authoritative architectural specifications.
