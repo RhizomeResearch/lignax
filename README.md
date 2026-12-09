@@ -55,3 +55,8 @@ q_model = lignax.convert(qat_model)  # frozen native int4 QArray weights
 - [Development and Architecture](./docs/development.md) — Local setup, tests, checks, layer architecture, and stability
   tiers.
 - [Design Specifications](./docs/designs/SITEMAP.md) — Authoritative architectural specifications.
+- [Changelog](./CHANGELOG.md) — Release history and notable changes.
+
+## License
+
+Lignax is licensed under the [MIT License](./LICENSE.md).
