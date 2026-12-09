@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import enum
+from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-from jax.typing import DTypeLike
 import numpy as np
 import pytest
+from jax.typing import DTypeLike
+from tests.conftest import (
+    assert_aux_data_allowed,
+    ref_onnx_dequantize_linear,
+    ref_onnx_quantize_linear,
+)
+from tests.conftest import (
+    assert_bitwise_equal as _assert_f32_bitwise_equal,
+)
 
 from lignax import formats, presets
 from lignax.formats import Format
@@ -46,12 +54,6 @@ from lignax.spec import (
     per_channel_linear,
     per_token,
     storage_bits,
-)
-from tests.conftest import (
-    assert_aux_data_allowed,
-    assert_bitwise_equal as _assert_f32_bitwise_equal,
-    ref_onnx_dequantize_linear,
-    ref_onnx_quantize_linear,
 )
 
 

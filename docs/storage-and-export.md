@@ -57,9 +57,9 @@ Packing details:
 
 - **Lane layout:** LSB-first along axis `-1` (`lanes_per_byte`: 4 lanes/byte for 2-bit formats; 2 lanes/byte for 3-bit
   and 4-bit formats).
-- **Trailing padding:** If `logical_shape[-1]` is not divisible by `lanes_per_byte`, `pad_last` (`0 <= pad_last < lanes`)
-  records the trailing zero-fill lane count. Storing `pad_last` instead of a full `logical_shape` keeps packed `QArray`s
-  invariant under leading-axis `vmap` and `lax.scan`.
+- **Trailing padding:** If `logical_shape[-1]` is not divisible by `lanes_per_byte`, `pad_last`
+  (`0 <= pad_last < lanes`) records the trailing zero-fill lane count. Storing `pad_last` instead of a full
+  `logical_shape` keeps packed `QArray`s invariant under leading-axis `vmap` and `lax.scan`.
 - **No-op formats:** Formats with `bits >= 5` (e.g. `int8`, `fp8_e4m3fn`) and 0D scalars are left unchanged
   (`packed=False`, `pad_last=0`).
 - **Auto-unpack on dequantize:** `q.dequantize()` automatically unpacks if `q.packed` is `True`, though keeping live
@@ -103,15 +103,19 @@ headers and restores all eight 1-byte `ml_dtypes` alongside standard JAX arrays,
 ### Save and Reload Workflow
 
 1. **Save:**
+
    - Freeze the trained model with `q_model = lignax.convert(qat_model)`.
    - Extract the manifest: `manifest = lignax.extract_manifest(q_model)`.
    - Pack sub-byte weights: `packed_model = lignax.pack_tree(q_model)`.
    - Persist `manifest.to_json()` (and optionally `manifest.fingerprint()`) alongside the serialized leaves of
      `packed_model`.
 
-2. **Reload (zero device allocation for template construction):**
+1. **Reload (zero device allocation for template construction):**
+
    - Build a float abstract model (`abstract_model = jax.eval_shape(...)`).
+
    - Load `checkpoint_manifest = lignax.PlanManifest.from_json(payload)`.
+
    - Verify compatibility against the expected manifest (catches path, shape, dtype, and `<V1` format-swap mismatches
      via the `sha256` fingerprint before reading any bytes):
 
@@ -174,9 +178,9 @@ fall back transparently to `lignax.numerics`.
       out = forward_fn(q_model, x)
   ```
 
-- **Hooked Q/DQ lowering:** Exporters register trace-time callbacks via `export_ops.lowering_context(dequantize=..., qdq=...)`
-  (thread/coroutine-safe `ContextVar`) to intercept eligible calls and emit native ONNX `DequantizeLinear` /
-  `QuantizeLinear` nodes:
+- **Hooked Q/DQ lowering:** Exporters register trace-time callbacks via
+  `export_ops.lowering_context(dequantize=..., qdq=...)` (thread/coroutine-safe `ContextVar`) to intercept eligible
+  calls and emit native ONNX `DequantizeLinear` / `QuantizeLinear` nodes:
 
   ```python
   with export_ops.lowering_context(dequantize=my_dq_hook, qdq=my_qdq_hook):
@@ -188,10 +192,10 @@ module-attribute patches always take effect during tracing.
 
 ### Minimum ONNX Opset Reference (`export_ops.MIN_ONNX_OPSET`)
 
-| Feature / Dtype | Minimum ONNX Opset |
-| --- | --- |
-| `int8`, `uint8` | 18 |
-| `float8_e4m3fn`, `float8_e5m2`, `float16_out`, `bfloat16_out` | 19 |
-| `int4`, `uint4`, `int16`, `uint16`, `block_size` | 21 |
-| `float4_e2m1fn`, `float8_e8m0fnu` | 23 |
-| `int2`, `uint2` | 25 |
+| Feature / Dtype                                               | Minimum ONNX Opset |
+| ------------------------------------------------------------- | ------------------ |
+| `int8`, `uint8`                                               | 18                 |
+| `float8_e4m3fn`, `float8_e5m2`, `float16_out`, `bfloat16_out` | 19                 |
+| `int4`, `uint4`, `int16`, `uint16`, `block_size`              | 21                 |
+| `float4_e2m1fn`, `float8_e8m0fnu`                             | 23                 |
+| `int2`, `uint2`                                               | 25                 |

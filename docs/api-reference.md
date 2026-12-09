@@ -93,7 +93,8 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `DynamicQuantizer(spec)` — Stateless dynamic-scale quantizer (`__call__(x, *, key=None, out_dtype=None)`).
 - `StaticQuantizer` — Frozen calibrated quantizer (`scale`, optional `zero_point`/`global_scale`, static `spec`).
   - `StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None) -> StaticQuantizer`
-- `LearnedQuantizer` — Trainable LSQ/LSQ+ quantizer (`base_scale`, `raw_scale`, optional `raw_zero_point`, static `spec`).
+- `LearnedQuantizer` — Trainable LSQ/LSQ+ quantizer (`base_scale`, `raw_scale`, optional `raw_zero_point`, static
+  `spec`).
   - `LearnedQuantizer.init(spec, example) -> LearnedQuantizer`
   - `.scale(*, n_group=None) -> Array`, `.zero_point(*, n_group=None) -> Array | None`
 - `FakeQuantized(weight, quantizer, compute_dtype=...)` — QAT PyTree node pairing a latent master weight with a
@@ -114,8 +115,8 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `compile_plan(model, plan, *, compute_dtype=None) -> PlanManifest` — Compile a `QuantPlan` against a concrete or
   abstract model.
 - `extract_manifest(q_model) -> PlanManifest` — Extract a `PlanManifest` from a converted model holding `QArray` leaves.
-- `verify_plan_compatibility(abstract_model, expected_manifest, *, checkpoint_manifest=None) -> None` — Verify model
-  and optional checkpoint manifest compatibility (raises `PlanCompatibilityError`).
+- `verify_plan_compatibility(abstract_model, expected_manifest, *, checkpoint_manifest=None) -> None` — Verify model and
+  optional checkpoint manifest compatibility (raises `PlanCompatibilityError`).
 - `apply_plan(model, plan_or_manifest, leaf_fn)` — Apply `leaf_fn(path, leaf, spec_or_entry)` to every matched float
   leaf.
 
@@ -151,10 +152,12 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 
 - `export_ops.dequantize_linear(codes, scale, zero_point, *, axis, block_size, out_dtype) -> Array` — Flat unpacked
   `DequantizeLinear` lowering boundary.
-- `export_ops.quantize_dequantize_linear(x, scale, zero_point, *, qmin, qmax, code_dtype, axis, block_size, out_dtype=None, estimator=ste_clipped) -> Array` — Flat unpacked `QuantizeLinear` + `DequantizeLinear` lowering boundary.
+- `export_ops.quantize_dequantize_linear(x, scale, zero_point, *, qmin, qmax, code_dtype, axis, block_size, out_dtype=None, estimator=ste_clipped) -> Array`
+  — Flat unpacked `QuantizeLinear` + `DequantizeLinear` lowering boundary.
 - `export_ops.lowering_context(*, dequantize=None, qdq=None, mode="default")` — Context manager configuring trace-time
   export hooks or `"plain_onnx"` mode.
-- `export_ops.onnx_lowering_params(encoding, ndim, *, rounding="nearest") -> tuple[bool, int | None, int | None, tuple[int, ...]]` — Eligibility check and canonical `(axis, block_size, squeeze_axes)`.
+- `export_ops.onnx_lowering_params(encoding, ndim, *, rounding="nearest") -> tuple[bool, int | None, int | None, tuple[int, ...]]`
+  — Eligibility check and canonical `(axis, block_size, squeeze_axes)`.
 - `export_ops.to_onnx_canonical_param(arr, encoding, squeeze_axes) -> Array` — Reshape keepdims scale/zero-point leaves
   to ONNX-canonical shapes.
 - `export_ops.MIN_ONNX_OPSET: dict[str, int]` — Minimum ONNX opset per dtype / feature.

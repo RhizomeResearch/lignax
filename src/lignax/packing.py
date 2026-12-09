@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
 import math
 import struct
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 import jax

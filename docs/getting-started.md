@@ -1,9 +1,9 @@
 # Getting Started
 
-Lignax is a pure-JAX quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero runtime dependencies on
-Equinox, Flax, Optax, ONNX, ONNX Runtime, or TensorRT. It provides the core numerical primitives, PyTree containers,
-declarative plans, and lifecycle transforms needed for quantization-aware training (QAT), quantized weight storage,
-checkpoint serialization, and ONNX export lowering.
+Lignax is a pure-JAX quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero runtime dependencies on Equinox,
+Flax, Optax, ONNX, ONNX Runtime, or TensorRT. It provides the core numerical primitives, PyTree containers, declarative
+plans, and lifecycle transforms needed for quantization-aware training (QAT), quantized weight storage, checkpoint
+serialization, and ONNX export lowering.
 
 ## Installation
 
@@ -24,14 +24,14 @@ uv add lignax
 Lignax separates *what a quantized tensor looks like on disk* from *how it is produced during training*:
 
 1. **`Format`** — Scalar number grid (`int4_narrow`, `int8`, `fp8_e4m3fn`, `fp4_e2m1fn`, `nf4`, and more).
-2. **`Encoding`** — Pure, hashable, JSON-serializable storage schema pairing a `Format` with one or two `ScaleLevel`s
+1. **`Encoding`** — Pure, hashable, JSON-serializable storage schema pairing a `Format` with one or two `ScaleLevel`s
    (granularity, scale dtype, symmetric/asymmetric).
-3. **`QSpec`** — Runtime quantization policy pairing an `Encoding` with a range estimator (`absmax`, `minmax`, `fixed`,
+1. **`QSpec`** — Runtime quantization policy pairing an `Encoding` with a range estimator (`absmax`, `minmax`, `fixed`,
    or `learned(...)`), rounding mode (`"nearest"`, `"stochastic"`, `"floor"`), gradient estimator (`ste_clipped`,
    `ste_identity`), and numerical floor `eps`.
-4. **PyTree nodes** — `QArray` for frozen quantized storage and `FakeQuantized` for QAT latent weights paired with a
+1. **PyTree nodes** — `QArray` for frozen quantized storage and `FakeQuantized` for QAT latent weights paired with a
    `DynamicQuantizer`, `StaticQuantizer`, or `LearnedQuantizer`.
-5. **`QuantPlan` & lifecycle** — Ordered selection rules audited with `explain`, compiled into a `PlanManifest`, and
+1. **`QuantPlan` & lifecycle** — Ordered selection rules audited with `explain`, compiled into a `PlanManifest`, and
    applied via `prepare` → `resolve` → `convert` (or `strip`).
 
 ## Quickstart: Array Quantization
@@ -112,21 +112,24 @@ raw_weights = lignax.strip(qat_model)
 
 `lignax.presets` ships ready-to-use `QSpec` definitions:
 
-| Preset | Format | Scale Granularity | Scale Dtype | Range | Tier |
-| --- | --- | --- | --- | --- | --- |
-| `presets.w4_per_channel` | `int4_narrow` | `Channel((-1,))` | `float32` | `learned()` | Normative |
-| `presets.w8_per_channel` | `int8_narrow` | `Channel((-1,))` | `float32` | `absmax` | Normative |
-| `presets.a8_per_tensor` | `int8` | `Tensor()` | `float32` | `absmax` | Normative |
-| `presets.mxfp4` | `fp4_e2m1fn` | `Block(-1, 32)` | `float8_e8m0fnu` | `absmax` | Provisional |
-| `presets.mxfp8` | `fp8_e4m3fn` | `Block(-1, 32)` | `float8_e8m0fnu` | `absmax` | Provisional |
-| `presets.nvfp4` | `fp4_e2m1fn` | `Block(-1, 16)` + `Tensor()` | `float8_e4m3fn` + `float32` | `absmax` | Provisional |
-| `presets.nvfp4_2d` | `fp4_e2m1fn` | `Block2D((-2, -1), (16, 16))` + `Tensor()` | `float8_e4m3fn` + `float32` | `absmax` | Provisional |
+| Preset                   | Format        | Scale Granularity                          | Scale Dtype                 | Range       | Tier        |
+| ------------------------ | ------------- | ------------------------------------------ | --------------------------- | ----------- | ----------- |
+| `presets.w4_per_channel` | `int4_narrow` | `Channel((-1,))`                           | `float32`                   | `learned()` | Normative   |
+| `presets.w8_per_channel` | `int8_narrow` | `Channel((-1,))`                           | `float32`                   | `absmax`    | Normative   |
+| `presets.a8_per_tensor`  | `int8`        | `Tensor()`                                 | `float32`                   | `absmax`    | Normative   |
+| `presets.mxfp4`          | `fp4_e2m1fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Provisional |
+| `presets.mxfp8`          | `fp8_e4m3fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Provisional |
+| `presets.nvfp4`          | `fp4_e2m1fn`  | `Block(-1, 16)` + `Tensor()`               | `float8_e4m3fn` + `float32` | `absmax`    | Provisional |
+| `presets.nvfp4_2d`       | `fp4_e2m1fn`  | `Block2D((-2, -1), (16, 16))` + `Tensor()` | `float8_e4m3fn` + `float32` | `absmax`    | Provisional |
 
 All presets use `rounding="nearest"`, `estimator=ste_clipped`, `eps=1e-7`, and symmetric scaling.
 
 ## Next Steps
 
-- [Formats, Encodings, and Specs](./formats-and-specs.md) — Custom formats, granularities, rounding, and numerical guarantees.
-- [Plans, Lifecycle, and QAT](./plans-and-qat.md) — Rules, manifests, optimizer masks, hygiene, telemetry, and `lax.scan` / sharded stochastic rounding.
-- [Storage, Checkpoints, and Export](./storage-and-export.md) — `QArray` packing, 1-byte `ml_dtypes` checkpoint reload, sharding validation, and `export_ops`.
+- [Formats, Encodings, and Specs](./formats-and-specs.md) — Custom formats, granularities, rounding, and numerical
+  guarantees.
+- [Plans, Lifecycle, and QAT](./plans-and-qat.md) — Rules, manifests, optimizer masks, hygiene, telemetry, and
+  `lax.scan` / sharded stochastic rounding.
+- [Storage, Checkpoints, and Export](./storage-and-export.md) — `QArray` packing, 1-byte `ml_dtypes` checkpoint reload,
+  sharding validation, and `export_ops`.
 - [API Reference](./api-reference.md) — Complete reference of public modules, classes, functions, and exceptions.

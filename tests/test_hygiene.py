@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tests.conftest import MockLinear, combine_tree_with_none, partition_tree_with_none
 
 import lignax
 from lignax import (
@@ -41,7 +42,6 @@ from lignax import (
     strip,
     trainable_mask,
 )
-from tests.conftest import MockLinear, combine_tree_with_none, partition_tree_with_none
 
 
 class TestWholeNodeIntegrityAndLifecyclePrecision:

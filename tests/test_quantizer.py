@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 import pytest
+from tests.conftest import assert_aux_data_allowed
 
 from lignax import formats, presets
 from lignax.errors import PartitionedNodeError
@@ -29,7 +30,6 @@ from lignax.spec import (
     learned,
     per_channel_linear,
 )
-from tests.conftest import assert_aux_data_allowed
 
 
 class TestQuantizerNodes:

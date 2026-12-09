@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
 import enum
 import math
 import types
+from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
@@ -59,7 +59,7 @@ def validate_aux_data_object(obj: Any, *, context: str = "aux_data") -> None:
         return
     if isinstance(obj, enum.Enum):
         msg = f"{context}: Enum subclass {cls.__name__!r} is not allowed in aux_data"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     if cls in (bool, int, str):
         return
     if cls is float:
@@ -261,7 +261,7 @@ def granularity_from_dict(d: dict[str, Any]) -> Granularity:
     """Reconstruct a Granularity from its JSON dictionary (fail-closed)."""
     if not isinstance(d, dict):
         msg = f"Granularity descriptor must be a dict, got {type(d).__name__}"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     kind = d.get("kind")
     if kind == "tensor":
         _require_exact_keys(d, {"kind", "reduce_axes"}, "Tensor descriptor")
@@ -487,7 +487,7 @@ class ScaleLevel:
     def __post_init__(self) -> None:
         if not isinstance(self.granularity, (Tensor, Channel, Block, Block2D)):
             msg = f"Invalid granularity {self.granularity!r}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if (
             type(self.scale_dtype) is not str
             or self.scale_dtype not in VALID_SCALE_DTYPES
@@ -573,14 +573,14 @@ class Encoding:
         for method in _REQUIRED_FORMAT_METHODS:
             if not callable(getattr(self.format, method, None)):
                 msg = f"Encoding.format missing required method {method!r}"
-                raise ValueError(msg)  # noqa: TRY004
+                raise ValueError(msg)
         if type(self.scales) is not tuple or not (1 <= len(self.scales) <= 2):
             msg = f"Encoding.scales must be a tuple of 1 or 2 ScaleLevels, got {self.scales!r}"
             raise ValueError(msg)
         for lvl in self.scales:
             if not isinstance(lvl, ScaleLevel):
                 msg = f"Encoding.scales elements must be ScaleLevel, got {type(lvl).__name__}"
-                raise ValueError(msg)  # noqa: TRY004
+                raise ValueError(msg)
             if not lvl.symmetric:
                 if not self.format.supports_zero_point:
                     msg = f"Asymmetric scaling is not supported for format {self.format.name!r}"
@@ -677,7 +677,7 @@ class Encoding:
         raw_scales = d["scales"]
         if not isinstance(raw_scales, (list, tuple)):
             msg = "Encoding.scales must be a list"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         return cls(
             format=formats.from_descriptor(d["format"]),
             scales=tuple(ScaleLevel.from_dict(s) for s in raw_scales),
@@ -786,7 +786,7 @@ class QSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.encoding, Encoding):
             msg = f"QSpec.encoding must be an Encoding, got {type(self.encoding).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if type(self.rounding) is not str or self.rounding not in VALID_ROUNDING_MODES:
             msg = f"Invalid QSpec.rounding {self.rounding!r}; expected one of {sorted(VALID_ROUNDING_MODES)}"
             raise ValueError(msg)
@@ -796,7 +796,7 @@ class QSpec:
 
         if not callable(self.estimator):
             msg = "QSpec.estimator must be callable"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         validate_aux_data_object(self.estimator, context="QSpec.estimator")
 
         sym = self.encoding.scales[0].symmetric
@@ -834,7 +834,7 @@ class QSpec:
         else:
             if not callable(getattr(self.range, "estimate", None)):
                 msg = "Custom RangeEstimator must define an estimate(x_f32, encoding, eps) method"
-                raise ValueError(msg)  # noqa: TRY004
+                raise ValueError(msg)
             validate_aux_data_object(self.range, context="QSpec.range")
 
     def to_dict(self) -> dict[str, Any]:
@@ -882,7 +882,7 @@ class QSpec:
         raw_range = d["range"]
         if not isinstance(raw_range, dict):
             msg = "QSpec.range descriptor must be a dict"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         r_kind = raw_range.get("kind")
         if r_kind in _RANGE_SINGLETONS:
             _require_exact_keys(raw_range, {"kind"}, f"{r_kind} range descriptor")

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import math
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
@@ -82,7 +82,7 @@ class QArray(_NoDirectOpsMixin):
         """Validating constructor checking child presence, pad_last bounds, and Encoding.layout."""
         if not isinstance(encoding, Encoding):
             msg = f"encoding must be an Encoding, got {type(encoding).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         compute_dtype_name = normalize_float_dtype_name(compute_dtype)
         if type(packed) is not bool:
             msg = f"packed must be a bool, got {packed!r}"

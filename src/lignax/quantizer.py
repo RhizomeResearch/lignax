@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
@@ -143,7 +143,7 @@ class StaticQuantizer:
         """Validating constructor checking child presence, dtypes, and optional target_shape layout."""
         if not isinstance(spec, QSpec):
             msg = f"spec must be a QSpec, got {type(spec).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if scale is None:
             msg = "scale must not be None"
             raise ValueError(msg)
@@ -339,7 +339,7 @@ class LearnedQuantizer:
         """Initialize base_scale s_0, unit raw_scale, and optional normalized raw_zero_point from ``example``."""
         if not isinstance(spec, QSpec) or not isinstance(spec.range, Learned):
             msg = "LearnedQuantizer.init requires a QSpec with range=Learned(...)"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         _check_real_floating(example, name="example")
 
         enc = spec.encoding
@@ -403,7 +403,7 @@ class LearnedQuantizer:
     def _grad_scale_factor(self, n_group: int | None) -> float | None:
         if not isinstance(self.spec.range, Learned):
             msg = "LearnedQuantizer requires QSpec.range to be Learned(...)"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if n_group is not None and (type(n_group) is not int or n_group <= 0):
             msg = f"n_group must be a positive int or None, got {n_group!r}"
             raise ValueError(msg)

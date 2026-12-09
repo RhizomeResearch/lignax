@@ -11,6 +11,15 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 import pytest
+from tests.conftest import (
+    assert_aux_data_allowed,
+    build_npy_stream,
+    build_raw_npy_bytes,
+    make_mock_vit,
+)
+from tests.conftest import (
+    assert_bitwise_equal as _assert_bitwise_equal,
+)
 
 from lignax import formats, numerics, presets
 from lignax.errors import PartitionedNodeError
@@ -29,13 +38,6 @@ from lignax.spec import (
     fixed,
     minmax,
     per_channel_linear,
-)
-from tests.conftest import (
-    assert_aux_data_allowed,
-    assert_bitwise_equal as _assert_bitwise_equal,
-    build_npy_stream,
-    build_raw_npy_bytes,
-    make_mock_vit,
 )
 
 

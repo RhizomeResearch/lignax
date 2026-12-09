@@ -26,17 +26,17 @@ plan = lignax.QuantPlan(
 
 Every populated field on a `Rule` combines by logical **AND**:
 
-| Field | Type | Behavior |
-| --- | --- | --- |
-| `pattern` | `str \| None` | Segment-aware glob over canonical leaf paths (`*` = 1 segment, `**` = 0+ segments, intra-segment `fnmatch`). |
-| `type_qualname` | `str \| None` | Matches if any enclosing PyTree ancestor's MRO contains `"{module}.{qualname}"`. |
-| `type_cls` | `type \| None` | Matches if any enclosing ancestor satisfies `isinstance(anc, type_cls)`. Serializes as `type_qualname`. |
-| `min_ndim` / `max_ndim` | `int \| None` | Inclusive rank bounds (`len(shape)`). |
-| `min_size` | `int \| None` | Inclusive minimum element count (`math.prod(shape)`). |
-| `predicate` | `LeafPredicate \| None` | Composable declarative AST: `Pattern`, `TypeQualname`, `MinNdim`, `MaxNdim`, `MinSize`, `And`, `Or`, `Not`. |
-| `where` | `Callable[[str, Any], bool] \| None` | Python escape hatch receiving `(canonical_path, leaf)`. Not JSON-serializable. |
-| `spec` / `skip` | `QSpec \| None` / `bool` | **Exactly one** of `spec=...` or `skip=True` must be set. |
-| `allow_empty` | `bool` | Defaults to `False`. When `False`, `compile_plan`/`prepare`/`apply_plan` raise `ValueError` if the rule wins zero leaves. |
+| Field                   | Type                                 | Behavior                                                                                                                  |
+| ----------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `pattern`               | `str \| None`                        | Segment-aware glob over canonical leaf paths (`*` = 1 segment, `**` = 0+ segments, intra-segment `fnmatch`).              |
+| `type_qualname`         | `str \| None`                        | Matches if any enclosing PyTree ancestor's MRO contains `"{module}.{qualname}"`.                                          |
+| `type_cls`              | `type \| None`                       | Matches if any enclosing ancestor satisfies `isinstance(anc, type_cls)`. Serializes as `type_qualname`.                   |
+| `min_ndim` / `max_ndim` | `int \| None`                        | Inclusive rank bounds (`len(shape)`).                                                                                     |
+| `min_size`              | `int \| None`                        | Inclusive minimum element count (`math.prod(shape)`).                                                                     |
+| `predicate`             | `LeafPredicate \| None`              | Composable declarative AST: `Pattern`, `TypeQualname`, `MinNdim`, `MaxNdim`, `MinSize`, `And`, `Or`, `Not`.               |
+| `where`                 | `Callable[[str, Any], bool] \| None` | Python escape hatch receiving `(canonical_path, leaf)`. Not JSON-serializable.                                            |
+| `spec` / `skip`         | `QSpec \| None` / `bool`             | **Exactly one** of `spec=...` or `skip=True` must be set.                                                                 |
+| `allow_empty`           | `bool`                               | Defaults to `False`. When `False`, `compile_plan`/`prepare`/`apply_plan` raise `ValueError` if the rule wins zero leaves. |
 
 Key matching rules:
 
@@ -44,11 +44,11 @@ Key matching rules:
   standalone `Quantizer` nodes are ignored by plan matching.
 - **No silent double-quantization:** existing `FakeQuantized` or `QArray` leaves raise `ValueError` if matched by a
   non-skip rule or `default`. Match them with `Rule(..., skip=True)` or leave them unmatched (`default=None`).
-- **Canonical path encoding:** PyTree key paths are joined by `.` with literal `.` and `\` escaped (`\.`, `\\`).
-  Integer `DictKey`s use `\i<n>`; ambiguous string `DictKey`s (empty, digits, or prefixed with `#`, `\s`, `\i`) use
-  `\s<key>`; `FlattenedIndexKey` uses `#<idx>`.
-- **Serialization:** `QuantPlan.to_dict()` and `QuantPlan.from_dict(d)` round-trip declarative plans (`schema_version: 1`).
-  Plans using `where=` or custom range/gradient estimators raise `TypeError` when serialized.
+- **Canonical path encoding:** PyTree key paths are joined by `.` with literal `.` and `\` escaped (`\.`, `\\`). Integer
+  `DictKey`s use `\i<n>`; ambiguous string `DictKey`s (empty, digits, or prefixed with `#`, `\s`, `\i`) use `\s<key>`;
+  `FlattenedIndexKey` uses `#<idx>`.
+- **Serialization:** `QuantPlan.to_dict()` and `QuantPlan.from_dict(d)` round-trip declarative plans
+  (`schema_version: 1`). Plans using `where=` or custom range/gradient estimators raise `TypeError` when serialized.
 
 ## Auditing with `explain`
 
@@ -67,7 +67,8 @@ print(report)
 - `shadowed_rules`: `(rule_idx, shadowing_rule_idx)` pairs for rules that matched leaves only after an earlier rule won
 - `skipped_non_float`: canonical paths of skipped non-float leaves
 - `shape_errors`: `dict[path, message]` collecting every divisibility or double-quantization error
-- `zero_leaf_warnings`: paths of non-empty concrete matched leaves whose values are all zero (only when `check_values=True`)
+- `zero_leaf_warnings`: paths of non-empty concrete matched leaves whose values are all zero (only when
+  `check_values=True`)
 - `baseline_bits`, `quantized_bits`, `savings_ratio`: aggregate bit accounting using packed storage sizes
 
 ## `PlanManifest` and `apply_plan`
@@ -107,16 +108,16 @@ Lignax provides three non-nullable quantizer PyTree nodes and the `FakeQuantized
   calibrated quantizer holding fixed scale leaves (for PTQ / calibrated activation sites).
 - **`LearnedQuantizer.init(spec, example)`** — Trainable LSQ / LSQ+ quantizer parameterizing the effective scale as
   `s = stop_gradient(base_scale) * max(raw_scale, eps)` with `raw_scale` initialized to `1.0` and an inward-passing STE
-  at `eps`. When asymmetric, also learns `raw_zero_point` normalized to `[0, 1]` with a two-sided box STE. Supports
-  LSQ gradient scaling (`grad_scale="lsq"`) or a constant float factor.
+  at `eps`. When asymmetric, also learns `raw_zero_point` normalized to `[0, 1]` with a two-sided box STE. Supports LSQ
+  gradient scaling (`grad_scale="lsq"`) or a constant float factor.
 - **`FakeQuantized(weight, quantizer, compute_dtype=...)`** — Pairs a latent master weight (e.g. `float32`) with a
   quantizer and target `compute_dtype` (e.g. `"bfloat16"`).
 
 ### Structural Safeguards
 
 - **No silent arithmetic:** `FakeQuantized` and `QArray` do not implement `__jax_array__` and reject `__array__` and
-  arithmetic operators (`+`, `-`, `*`, `@`, `/`, unary `-`) with a `TypeError` directing callers to `lignax.resolve()` or
-  `.dequantize()`.
+  arithmetic operators (`+`, `-`, `*`, `@`, `/`, unary `-`) with a `TypeError` directing callers to `lignax.resolve()`
+  or `.dequantize()`.
 - **Whole-Node Integrity:** Numerical and lifecycle operations verify that no expected dynamic child has been replaced
   by `None` (for example after `eqx.partition`), raising `PartitionedNodeError` with the exact node path and missing
   fields. Always pass the *combined* model to `resolve`, `convert`, `strip`, `clip_latent`, `quantizer_health`, and
@@ -124,14 +125,14 @@ Lignax provides three non-nullable quantizer PyTree nodes and the `FakeQuantized
 
 ## Lifecycle Transforms and Zero-Allocation Templates
 
-| Operation | Input | Output | Notes |
-| --- | --- | --- | --- |
-| `prepare(model, plan, *, compute_dtype=None)` | Float model + `QuantPlan` | Model with `FakeQuantized` leaves | Rejects `range=fixed` (reserved for `StaticQuantizer`). |
-| `resolve(subtree, *, key=None, layer_index=None, partition_axes=None)` | Model or sub-module (`FakeQuantized` / `QArray`) | Floating-point weights in `compute_dtype` | Requires `key=` if any `FakeQuantized` leaf uses stochastic rounding. |
-| `convert(model, *, key=None, layer_index=None, partition_axes=None)` | Prepared model | Model with live unpacked `QArray` leaves | Preserves `compute_dtype`; stochastic leaves fall back to `"nearest"` if `key=None`. |
-| `strip(model)` | Prepared model | Original latent float weights | Raises `TypeError` on `QArray` (use `resolve` or `.dequantize()` instead). |
-| `prepared_template(abstract_model, plan, *, compute_dtype=None)` | Abstract float tree | Abstract `FakeQuantized` template | Zero device bytes (memoized `jax.eval_shape`). |
-| `converted_template(abstract_model, manifest, *, packed=False)` | Abstract float tree + `PlanManifest` | Abstract `QArray` template | Pure-Python `Encoding.layout`; zero device bytes. |
+| Operation                                                              | Input                                            | Output                                    | Notes                                                                                |
+| ---------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------- | ------------------------------------------------------------------------------------ |
+| `prepare(model, plan, *, compute_dtype=None)`                          | Float model + `QuantPlan`                        | Model with `FakeQuantized` leaves         | Rejects `range=fixed` (reserved for `StaticQuantizer`).                              |
+| `resolve(subtree, *, key=None, layer_index=None, partition_axes=None)` | Model or sub-module (`FakeQuantized` / `QArray`) | Floating-point weights in `compute_dtype` | Requires `key=` if any `FakeQuantized` leaf uses stochastic rounding.                |
+| `convert(model, *, key=None, layer_index=None, partition_axes=None)`   | Prepared model                                   | Model with live unpacked `QArray` leaves  | Preserves `compute_dtype`; stochastic leaves fall back to `"nearest"` if `key=None`. |
+| `strip(model)`                                                         | Prepared model                                   | Original latent float weights             | Raises `TypeError` on `QArray` (use `resolve` or `.dequantize()` instead).           |
+| `prepared_template(abstract_model, plan, *, compute_dtype=None)`       | Abstract float tree                              | Abstract `FakeQuantized` template         | Zero device bytes (memoized `jax.eval_shape`).                                       |
+| `converted_template(abstract_model, manifest, *, packed=False)`        | Abstract float tree + `PlanManifest`             | Abstract `QArray` template                | Pure-Python `Encoding.layout`; zero device bytes.                                    |
 
 **Scoped resolution for memory efficiency:** Call `lignax.resolve(block)` inside each layer or `jax.checkpoint` /
 `lax.scan` body rather than once at the top of a full model forward pass. That keeps base weights compressed in memory
@@ -145,12 +146,12 @@ weight-decay filters therefore risk training frozen `QArray` leaves or decaying 
 Lignax assigns every child leaf of its PyTree nodes one of four plain-string roles (also importable via
 `from lignax.roles import ROLE_LATENT_WEIGHT, ROLE_QUANT_SCALE, ROLE_QUANT_ZERO_POINT, ROLE_QUANT_FROZEN`):
 
-| Role String | Assigned To | `trainable_mask` | `decay_mask` |
-| --- | --- | --- | --- |
-| `"latent_weight"` | `FakeQuantized.weight` | `True` (real float) | `True` if `ndim >= min_ndim` |
-| `"quant.scale"` | `LearnedQuantizer.raw_scale` | `True` (real float) | `False` |
-| `"quant.zero_point"` | `LearnedQuantizer.raw_zero_point` | `True` (real float) | `False` |
-| `"quant.frozen"` | `QArray.*`, `StaticQuantizer.*`, `LearnedQuantizer.base_scale` | `False` | `False` |
+| Role String          | Assigned To                                                    | `trainable_mask`    | `decay_mask`                 |
+| -------------------- | -------------------------------------------------------------- | ------------------- | ---------------------------- |
+| `"latent_weight"`    | `FakeQuantized.weight`                                         | `True` (real float) | `True` if `ndim >= min_ndim` |
+| `"quant.scale"`      | `LearnedQuantizer.raw_scale`                                   | `True` (real float) | `False`                      |
+| `"quant.zero_point"` | `LearnedQuantizer.raw_zero_point`                              | `True` (real float) | `False`                      |
+| `"quant.frozen"`     | `QArray.*`, `StaticQuantizer.*`, `LearnedQuantizer.base_scale` | `False`             | `False`                      |
 
 Helper functions:
 
@@ -170,8 +171,8 @@ params, static = eqx.partition(qat_model, lignax.trainable_mask(qat_model))
 optimizer = optax.adamw(learning_rate=1e-4, weight_decay=0.01, mask=lignax.decay_mask(params))
 ```
 
-To assign a separate learning rate to `"quant.scale"` / `"quant.zero_point"`, build an Optax `multi_transform` label tree
-from `lignax.roles(params)`.
+To assign a separate learning rate to `"quant.scale"` / `"quant.zero_point"`, build an Optax `multi_transform` label
+tree from `lignax.roles(params)`.
 
 ## Hygiene and Telemetry
 
@@ -195,8 +196,8 @@ Behavior by quantizer type:
 - `StaticQuantizer`: clips `weight` strictly to `representable_range`.
 - `LearnedQuantizer`: clamps `raw_scale >= eps` and `raw_zero_point` to `[0, 1]`, and clips `weight` to
   `[lo - delta_lo, hi + delta_hi]`, where `delta = max(learned_margin_steps * outer_step_width * scale, 2 * ulp)`. The
-  ULP-floored margin keeps weights just outside the outer grid endpoints when needed so LSQ's scale-growth gradient stays
-  alive.
+  ULP-floored margin keeps weights just outside the outer grid endpoints when needed so LSQ's scale-growth gradient
+  stays alive.
 
 ### JIT-Safe Telemetry (`quantizer_health` & `quantization_snr`)
 
@@ -222,10 +223,11 @@ deterministic PRNG key per leaf by folding the 64-bit `blake2b` digest of the le
 
 - **`layer_index` (`int | Array | None`):** Pass the scan index (inside `lax.scan`) or block index (for unstacked
   rematerialized blocks) so every layer receives an independent rounding stream even when parameter paths repeat.
-- **`partition_axes` (`tuple[str, ...] | Callable[[str, Any], tuple[str, ...]] | None`):** Inside `shard_map`, pass
-  only the mesh axis names along which a parameter is sharded so `jax.lax.axis_index` decorrelates rounding noise across
-  shards while keeping replicated devices bit-identical. Use a callable `(canonical_path, weight) -> tuple[str, ...]` when
-  leaves in the same subtree have different sharding layouts (for example FSDP-sharded vs. tensor-parallel-replicated).
+- **`partition_axes` (`tuple[str, ...] | Callable[[str, Any], tuple[str, ...]] | None`):** Inside `shard_map`, pass only
+  the mesh axis names along which a parameter is sharded so `jax.lax.axis_index` decorrelates rounding noise across
+  shards while keeping replicated devices bit-identical. Use a callable `(canonical_path, weight) -> tuple[str, ...]`
+  when leaves in the same subtree have different sharding layouts (for example FSDP-sharded vs.
+  tensor-parallel-replicated).
 
 ```python
 # Inside a lax.scan body over stacked layers (layer_idx is a traced scalar int32)

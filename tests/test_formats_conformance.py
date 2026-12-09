@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from tests.conftest import assert_bitwise_equal
 
 from lignax import formats
 from lignax.formats import (
@@ -21,7 +22,6 @@ from lignax.formats import (
     lanes_per_byte,
 )
 from lignax.spec import Encoding, ScaleLevel, Tensor
-from tests.conftest import assert_bitwise_equal
 
 
 def _assert_f32_bitwise_equal(actual: Any, expected: Any) -> None:

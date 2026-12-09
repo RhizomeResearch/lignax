@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 import hashlib
 import importlib.metadata
 import json
 import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import jax
@@ -91,7 +91,7 @@ class _BasePredicate:
                 f"Expected {cls.__name__} descriptor (kind={cls._kind!r}), "
                 f"got {type(pred).__name__}"
             )
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         return pred
 
 
@@ -200,12 +200,12 @@ class MinSize(_BasePredicate):
 def _validate_predicates_seq(predicates: Any, label: str) -> tuple[LeafPredicate, ...]:
     if not isinstance(predicates, Sequence) or isinstance(predicates, (str, bytes)):
         msg = f"{label}.predicates must be a sequence of predicates"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     preds = tuple(predicates)
     for p in preds:
         if not isinstance(p, _PREDICATE_TYPES):
             msg = f"Invalid predicate in {label}: {type(p).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
     return preds
 
 
@@ -261,7 +261,7 @@ class Not(_BasePredicate):
     def __post_init__(self) -> None:
         if not isinstance(self.predicate, _PREDICATE_TYPES):
             msg = f"Invalid predicate in Not: {type(self.predicate).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
 
     def matches(
         self, path: str, shape: tuple[int, ...], ancestors: tuple[Any, ...]
@@ -293,7 +293,7 @@ def _predicate_from_dict(d: dict[str, Any], *, _depth: int = 0) -> LeafPredicate
         raise ValueError(msg)
     if not isinstance(d, dict):
         msg = f"Predicate descriptor must be a dict, got {type(d).__name__}"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     kind = d.get("kind")
     if kind == "pattern":
         _require_exact_keys(d, {"kind", "glob"}, "Pattern")
@@ -480,7 +480,7 @@ class QuantPlan:
     ) -> None:
         if not isinstance(rules, Sequence) or isinstance(rules, (str, bytes)):
             msg = "QuantPlan.rules must be a sequence of Rule objects"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         rules_tuple = tuple(rules)
         if len(rules_tuple) > _MAX_PLAN_RULES:
             msg = f"QuantPlan exceeds maximum allowed rules ({_MAX_PLAN_RULES}), got {len(rules_tuple)}"
@@ -488,7 +488,7 @@ class QuantPlan:
         for r in rules_tuple:
             if not isinstance(r, Rule):
                 msg = f"QuantPlan.rules elements must be Rule, got {type(r).__name__}"
-                raise ValueError(msg)  # noqa: TRY004
+                raise ValueError(msg)
         if default is not None and not isinstance(default, QSpec):
             msg = f"QuantPlan.default must be a QSpec or None, got {type(default).__name__}"
             raise ValueError(msg)
@@ -513,7 +513,7 @@ class QuantPlan:
         raw_rules = d["rules"]
         if not isinstance(raw_rules, list):
             msg = "QuantPlan.rules must be a list"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if len(raw_rules) > _MAX_PLAN_RULES:
             msg = f"QuantPlan exceeds maximum allowed rules ({_MAX_PLAN_RULES}), got {len(raw_rules)}"
             raise ValueError(msg)
@@ -538,10 +538,10 @@ class ManifestEntry:
     def __post_init__(self) -> None:
         if not isinstance(self.encoding, Encoding):
             msg = f"ManifestEntry.encoding must be an Encoding, got {type(self.encoding).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if not isinstance(self.logical_shape, (tuple, list)):
             msg = f"ManifestEntry.logical_shape must be a tuple of ints, got {type(self.logical_shape).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         shape_t = tuple(
             _require_nonneg_int(dim, "ManifestEntry.logical_shape dim")
             for dim in self.logical_shape
@@ -566,7 +566,7 @@ class ManifestEntry:
         raw_shape = d["logical_shape"]
         if not isinstance(raw_shape, (list, tuple)):
             msg = f"ManifestEntry.logical_shape must be a list or tuple, got {type(raw_shape).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         raw_cd = d["compute_dtype"]
         if type(raw_cd) is not str:
             msg = f"ManifestEntry.compute_dtype must be a str, got {raw_cd!r}"
@@ -595,7 +595,7 @@ class PlanManifest:
             raise ValueError(msg)
         if not isinstance(self.entries, dict):
             msg = f"PlanManifest.entries must be a dict, got {type(self.entries).__name__}"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if len(self.entries) > _MAX_MANIFEST_ENTRIES:
             msg = f"PlanManifest exceeds maximum allowed entries ({_MAX_MANIFEST_ENTRIES}), got {len(self.entries)}"
             raise ValueError(msg)
@@ -605,7 +605,7 @@ class PlanManifest:
                 raise ValueError(msg)
             if not isinstance(v, ManifestEntry):
                 msg = f"PlanManifest entry values must be ManifestEntry, got {type(v).__name__}"
-                raise ValueError(msg)  # noqa: TRY004
+                raise ValueError(msg)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -625,7 +625,7 @@ class PlanManifest:
         raw_entries = d["entries"]
         if not isinstance(raw_entries, dict):
             msg = "PlanManifest.entries must be a dict"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if len(raw_entries) > _MAX_MANIFEST_ENTRIES:
             msg = f"PlanManifest exceeds maximum allowed entries ({_MAX_MANIFEST_ENTRIES}), got {len(raw_entries)}"
             raise ValueError(msg)
@@ -955,7 +955,7 @@ def extract_manifest(q_model: Any) -> PlanManifest:
         if isinstance(leaf, FakeQuantized):
             leaf._check_integrity(path=path)
             msg = f"extract_manifest encountered unconverted FakeQuantized at path {path!r}; call convert() first"
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         if isinstance(leaf, QArray):
             leaf._check_integrity(path=path)
             entries[path] = ManifestEntry(

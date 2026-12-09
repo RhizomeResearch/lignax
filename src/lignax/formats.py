@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-import math
 from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
@@ -496,7 +496,7 @@ def _codebook_from_descriptor(d: dict[str, Any]) -> CodebookFormat:
     levels = d["levels"]
     if not isinstance(levels, (list, tuple)):
         msg = "CodebookFormat descriptor 'levels' must be a list or tuple"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     return CodebookFormat(name=d["name"], levels=tuple(levels))
 
 
@@ -576,7 +576,7 @@ def register(
         raise ValueError(msg)
     if not callable(factory):
         msg = "Format factory must be callable"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     validated_aliases: list[tuple[str, Format]] = []
     for alias, fmt in aliases:
         if type(alias) is not str or not alias:
@@ -653,7 +653,7 @@ def from_descriptor(d: dict[str, Any]) -> Format:
     """Reconstruct a Format from its JSON-serializable descriptor (fail-closed)."""
     if not isinstance(d, dict):
         msg = f"Format descriptor must be a dict, got {type(d).__name__}"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     kind = d.get("kind")
     if type(kind) is not str or kind not in _KIND_FACTORIES:
         msg = f"Unknown format descriptor kind {kind!r}"

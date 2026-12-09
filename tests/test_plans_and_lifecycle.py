@@ -10,6 +10,17 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 import pytest
+from tests.conftest import (
+    FlattenedContainer,
+    MockConv2d,
+    MockLinear,
+    MockLoRALinear,
+    MockNorm,
+    build_npy_stream,
+    make_mock_vit,
+    make_stacked_model,
+    partition_tree_with_none,
+)
 
 import lignax
 from lignax import (
@@ -69,17 +80,6 @@ from lignax.paths import (
     key_path_to_str,
     map_tree_leaves,
     match_glob,
-)
-from tests.conftest import (
-    FlattenedContainer,
-    MockConv2d,
-    MockLinear,
-    MockLoRALinear,
-    MockNorm,
-    build_npy_stream,
-    make_mock_vit,
-    make_stacked_model,
-    partition_tree_with_none,
 )
 
 

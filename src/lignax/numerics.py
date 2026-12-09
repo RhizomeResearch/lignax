@@ -211,7 +211,7 @@ def _estimate_dynamic(
 ) -> tuple[Array, Array | None, Array | None]:
     if isinstance(spec.range, (Fixed, Learned)):
         msg = f"scale must be explicitly supplied when spec.range is {type(spec.range).__name__}"
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     if isinstance(spec.range, AbsMax):
         scale, zp, gs = estimate_absmax(x_f32, spec.encoding, spec.eps)
     elif isinstance(spec.range, MinMax):

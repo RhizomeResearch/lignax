@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
 import enum
 import io
 import math
 import struct
 import types
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 import jax

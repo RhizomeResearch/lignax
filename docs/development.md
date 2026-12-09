@@ -6,6 +6,7 @@ Lignax targets Python `>=3.12` and uses [uv](https://docs.astral.sh/uv/) for dep
 
 ```sh
 uv sync --locked
+uv run pre-commit install
 ```
 
 ## Checks and Tests
@@ -14,10 +15,10 @@ Run the full suite of linters, type checks, formatting checks, dependency-isolat
 
 ```sh
 # Lint, format, and type-check
-uv run --locked ruff check .
-uv run --locked ruff format --check .
-uv run --locked ty check .
-uv run --locked mdformat --check --wrap 120 ./*.md src
+uv run --locked ruff check src tests
+uv run --locked ruff format --check src tests
+uv run --locked mdformat --check --wrap 120 ./*.md docs src tests
+uv run --locked ty check src
 
 # Verify pure-JAX runtime boundary (no framework or export-runtime imports)
 uv run --locked --no-dev python -c "import sys, lignax; banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt'}; assert not (banned & set(sys.modules))"

@@ -68,7 +68,7 @@ def prepare(
                 f"Cannot prepare leaf {path!r} with range=fixed; "
                 "range=fixed is reserved for calibrated StaticQuantizer / PTQ"
             )
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         eff_cd = (
             normalize_float_dtype_name(leaf.dtype)
             if override_cd is None
@@ -225,7 +225,7 @@ def _reject_quantized_template_inputs(abstract_model: Any, *, fn_name: str) -> N
                 f"{fn_name}() expects a float abstract model without existing {type(leaf).__name__} "
                 f"nodes (found at path {path!r})"
             )
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
 
 
 def converted_template(
@@ -281,7 +281,7 @@ def prepared_template(
                 f"Cannot build prepared_template for leaf {path!r} with range=fixed; "
                 "range=fixed is reserved for calibrated StaticQuantizer / PTQ"
             )
-            raise ValueError(msg)  # noqa: TRY004
+            raise ValueError(msg)
         w_shape = tuple(leaf.shape)
         w_dtype_name = jnp.dtype(leaf.dtype).name
         eff_cd = (

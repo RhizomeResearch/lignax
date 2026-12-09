@@ -11,17 +11,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tests.conftest import ref_onnx_dequantize_linear, ref_onnx_quantize_linear
 
 from lignax import export_ops, formats, numerics, presets, spec
 from lignax.export_ops import (
     MIN_ONNX_OPSET,
-    dequantize_linear as imported_dq,
     lowering_context,
+)
+from lignax.export_ops import (
+    dequantize_linear as imported_dq,
+)
+from lignax.export_ops import (
     quantize_dequantize_linear as imported_qdq,
 )
 from lignax.qarray import QArray, quantize
 from lignax.quantizer import StaticQuantizer
-from tests.conftest import ref_onnx_dequantize_linear, ref_onnx_quantize_linear
 
 # 12-tier runtime import DAG (siblings within a tier must not import each other)
 _IMPORT_TIERS: dict[str, int] = {

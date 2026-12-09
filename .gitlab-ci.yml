@@ -20,10 +20,10 @@ lint:
   stage: lint
   script:
     - uv sync --locked
-    - uv run --locked ruff check .
-    - uv run --locked ruff format --check .
-    - uv run --locked ty check .
-    - uv run --locked mdformat --check --wrap 120 ./*.md src
+    - uv run --locked ruff check src tests
+    - uv run --locked ruff format --check src tests
+    - uv run --locked mdformat --check --wrap 120 ./*.md docs src tests
+    - uv run --locked ty check src
 
 test:
   stage: test
