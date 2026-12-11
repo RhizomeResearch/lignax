@@ -10,9 +10,16 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 
-from lignax.formats import Format, IntFormat, compute_pad_last, lanes_per_byte
+from lignax.formats import (
+    CodebookFormat,
+    Format,
+    IntFormat,
+    compute_pad_last,
+    lanes_per_byte,
+)
 
 if TYPE_CHECKING:
     from jax import Array
@@ -29,6 +36,248 @@ _CUSTOM_1BYTE_ML_DTYPES: dict[str, str] = {
     "float8_e8m0fnu": "V1",
     "float8_e5m2": "f1",
 }
+
+_SUBBYTE_HOST_DTYPES: dict[str, np.dtype[Any]] = {
+    "int2": np.dtype(ml_dtypes.int2),
+    "uint2": np.dtype(ml_dtypes.uint2),
+    "int4": np.dtype(ml_dtypes.int4),
+    "uint4": np.dtype(ml_dtypes.uint4),
+    "float4_e2m1fn": np.dtype(ml_dtypes.float4_e2m1fn),
+}
+
+
+def _native_host_dtype(fmt: Format) -> np.dtype[Any]:
+    sub = _SUBBYTE_HOST_DTYPES.get(fmt.native_dtype)
+    if sub is not None:
+        return sub
+    return np.dtype(fmt.native_dtype)
+
+
+def _empty_aligned_u8(shape: tuple[int, ...], align_bytes: int) -> np.ndarray:
+    nbytes = math.prod(shape)
+    if align_bytes == 1:
+        return np.empty(shape, dtype=np.uint8)
+    if nbytes == 0:
+        raw = np.empty(align_bytes, dtype=np.uint8)
+        offset = (-raw.ctypes.data) % align_bytes
+        # Slice a 1-byte aligned window first; NumPy's empty raw[offset:offset] skips adding offset.
+        return raw[offset : offset + 1][:0].reshape(shape)
+    raw = np.empty(nbytes + align_bytes - 1, dtype=np.uint8)
+    offset = (-raw.ctypes.data) % align_bytes
+    return raw[offset : offset + nbytes].reshape(shape)
+
+
+_VALIDATE_CHUNK_SIZE = 65536
+
+
+def _has_uint8_in_open_interval(u8: np.ndarray, lo_excl: int, hi_excl: int) -> bool:
+    """Return True if any element of ``u8`` satisfies ``lo_excl < x < hi_excl`` using O(1) extra memory."""
+    if u8.ndim == 0:
+        v = int(u8)
+        return lo_excl < v < hi_excl
+    lo_u8 = np.uint8(lo_excl)
+    hi_u8 = np.uint8(hi_excl)
+    with np.nditer(
+        u8,
+        flags=["external_loop", "buffered"],
+        op_flags=[["readonly"]],
+        buffersize=_VALIDATE_CHUNK_SIZE,
+    ) as it:
+        while not it.finished:
+            chunk = it[0]
+            if bool(np.any((chunk > lo_u8) & (chunk < hi_u8))):
+                return True
+            it.iternext()
+    return False
+
+
+def validate_codes_host(codes: np.ndarray, fmt: Format) -> None:
+    """Validate untrusted host code values against ``fmt`` bounds in pure NumPy."""
+    if not isinstance(codes, np.ndarray):
+        msg = (
+            f"validate_codes_host requires a numpy.ndarray, got {type(codes).__name__}"
+        )
+        raise TypeError(msg)
+    expected_dt = _native_host_dtype(fmt)
+    if codes.dtype != expected_dt:
+        msg = f"validate_codes_host expected codes.dtype={expected_dt} for format {fmt.name!r}, got {codes.dtype}"
+        raise ValueError(msg)
+    if codes.size == 0:
+        return
+
+    if isinstance(fmt, IntFormat):
+        qmin_i = int(fmt.qmin)
+        qmax_i = int(fmt.qmax)
+        if fmt.native_dtype in ("int2", "uint2", "int4", "uint4"):
+            container_bits = 2 if fmt.native_dtype in ("int2", "uint2") else 4
+            container_mask = (1 << container_bits) - 1
+            if fmt.signed:
+                full_min = -(1 << (container_bits - 1))
+                full_max = (1 << (container_bits - 1)) - 1
+                if qmin_i == full_min and qmax_i == full_max:
+                    return
+                u8 = codes.view(np.uint8)
+                neg_min = (1 << container_bits) + qmin_i
+                out_of_range = int(
+                    u8.max()
+                ) > container_mask or _has_uint8_in_open_interval(u8, qmax_i, neg_min)
+            else:
+                if qmin_i == 0 and qmax_i == container_mask:
+                    return
+                u8 = codes.view(np.uint8)
+                out_of_range = int(u8.max()) > qmax_i
+            if out_of_range:
+                msg = (
+                    f"Code values out of range for format {fmt.name!r} "
+                    f"(expected [{qmin_i}, {qmax_i}])"
+                )
+                raise ValueError(msg)
+            return
+
+        info = np.iinfo(expected_dt)
+        if qmin_i == info.min and qmax_i == info.max:
+            return
+        if int(codes.min()) < qmin_i or int(codes.max()) > qmax_i:
+            msg = (
+                f"Code values out of range for format {fmt.name!r} "
+                f"(expected [{qmin_i}, {qmax_i}])"
+            )
+            raise ValueError(msg)
+        return
+
+    if isinstance(fmt, CodebookFormat):
+        n_levels = len(fmt.levels)
+        if fmt.native_dtype == "uint8" and n_levels == 256:
+            return
+        u8 = codes.view(np.uint8)
+        if int(u8.max()) >= n_levels:
+            msg = (
+                f"Codebook indices out of range for format {fmt.name!r} "
+                f"(expected [0, {n_levels - 1}])"
+            )
+            raise ValueError(msg)
+        return
+
+
+def pack_values_host(values: np.ndarray, fmt: Format) -> tuple[np.ndarray, bool, int]:
+    """Pack sub-byte native ml_dtypes codes into last-axis LSB-first uint8 lanes in pure NumPy.
+
+    Formats with ``bits >= 5`` and 0D scalars are no-ops returning ``(values, False, 0)``.
+    """
+    if not isinstance(values, np.ndarray):
+        msg = f"pack_values_host requires a numpy.ndarray, got {type(values).__name__}"
+        raise TypeError(msg)
+    expected_dt = _native_host_dtype(fmt)
+    if values.dtype != expected_dt:
+        msg = f"pack_values_host expected values.dtype={expected_dt} for format {fmt.name!r}, got {values.dtype}"
+        raise ValueError(msg)
+    if fmt.bits >= 5 or values.ndim == 0:
+        return values, False, 0
+    if fmt.native_dtype not in _SUBBYTE_HOST_DTYPES:
+        msg = (
+            f"pack_values_host does not support sub-byte format {fmt.name!r} "
+            f"with native_dtype={fmt.native_dtype!r}"
+        )
+        raise ValueError(msg)
+
+    lanes = lanes_per_byte(fmt.bits)
+    w = 8 // lanes
+    lane_mask = np.uint8((1 << w) - 1)
+    logical_last = values.shape[-1]
+    pad_last = compute_pad_last(logical_last, fmt.bits)
+    packed_last = (logical_last + pad_last) // lanes
+    packed_shape = (*values.shape[:-1], packed_last)
+
+    if values.size == 0:
+        return np.empty(packed_shape, dtype=np.uint8), True, pad_last
+
+    u = values.view(np.uint8)
+    packed = np.empty(packed_shape, dtype=np.uint8)
+    np.bitwise_and(u[..., 0::lanes], lane_mask, out=packed)
+    tmp: np.ndarray | None = None
+    for k in range(1, lanes):
+        src_k = u[..., k::lanes]
+        n_k = src_k.shape[-1]
+        if n_k > 0:
+            if tmp is None:
+                tmp = np.empty(src_k.shape, dtype=np.uint8)
+            tmp_k = tmp[..., :n_k]
+            np.bitwise_and(src_k, lane_mask, out=tmp_k)
+            np.left_shift(tmp_k, np.uint8(k * w), out=tmp_k)
+            packed[..., :n_k] |= tmp_k
+    return packed, True, pad_last
+
+
+def unpack_values_host(
+    packed_values: np.ndarray,
+    fmt: Format,
+    pad_last: int,
+    *,
+    align_bytes: int = 64,
+) -> np.ndarray:
+    """Unpack last-axis LSB-first uint8 lanes into an aligned pure-NumPy ml_dtypes array."""
+    if not isinstance(packed_values, np.ndarray):
+        msg = f"unpack_values_host requires a numpy.ndarray, got {type(packed_values).__name__}"
+        raise TypeError(msg)
+    if fmt.bits >= 5:
+        msg = f"Cannot unpack format {fmt.name!r} with bits={fmt.bits} >= 5"
+        raise ValueError(msg)
+    if fmt.native_dtype not in _SUBBYTE_HOST_DTYPES:
+        msg = (
+            f"unpack_values_host does not support sub-byte format {fmt.name!r} "
+            f"with native_dtype={fmt.native_dtype!r}"
+        )
+        raise ValueError(msg)
+    if packed_values.dtype != np.uint8:
+        msg = f"unpack_values_host requires uint8 packed_values, got {packed_values.dtype}"
+        raise ValueError(msg)
+    lanes = lanes_per_byte(fmt.bits)
+    if type(pad_last) is not int or not (0 <= pad_last < lanes):
+        msg = f"pad_last must satisfy 0 <= pad_last < {lanes}, got {pad_last!r}"
+        raise ValueError(msg)
+    if packed_values.ndim == 0:
+        msg = "Cannot unpack a 0D array"
+        raise ValueError(msg)
+    if (
+        type(align_bytes) is not int
+        or align_bytes < 1
+        or (align_bytes & (align_bytes - 1)) != 0
+    ):
+        msg = f"align_bytes must be a positive power-of-two int, got {align_bytes!r}"
+        raise ValueError(msg)
+
+    flat_last = packed_values.shape[-1] * lanes
+    if pad_last > flat_last:
+        msg = f"pad_last ({pad_last}) exceeds unpacked lane count ({flat_last})"
+        raise ValueError(msg)
+
+    w = 8 // lanes
+    lane_mask = np.uint8((1 << w) - 1)
+    valid_lanes = lanes - pad_last
+    if pad_last > 0 and packed_values.size > 0:
+        pad_mask = np.uint8(0xFF & ~((1 << (valid_lanes * w)) - 1))
+        if bool(np.any(packed_values[..., -1] & pad_mask)):
+            msg = (
+                f"Non-zero trailing padding bits detected in packed_values for "
+                f"format {fmt.name!r} (pad_last={pad_last})"
+            )
+            raise ValueError(msg)
+
+    out_shape = (*packed_values.shape[:-1], flat_last - pad_last)
+    out_u8 = _empty_aligned_u8(out_shape, align_bytes)
+    if packed_values.size > 0:
+        np.bitwise_and(packed_values, lane_mask, out=out_u8[..., 0::lanes])
+        for k in range(1, lanes):
+            src = packed_values if k < valid_lanes else packed_values[..., :-1]
+            if src.shape[-1] > 0:
+                dst = out_u8[..., k::lanes]
+                np.right_shift(src, np.uint8(k * w), out=dst)
+                if k < lanes - 1:
+                    dst &= lane_mask
+
+    out = out_u8.view(_SUBBYTE_HOST_DTYPES[fmt.native_dtype])
+    validate_codes_host(out, fmt)
+    return out
 
 
 def pack_values(values: Array, fmt: Format) -> tuple[Array, bool, int]:
@@ -301,5 +550,8 @@ def deserialise_filter_spec(
 __all__ = [
     "deserialise_filter_spec",
     "pack_values",
+    "pack_values_host",
     "unpack_values",
+    "unpack_values_host",
+    "validate_codes_host",
 ]

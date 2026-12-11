@@ -73,6 +73,7 @@ from lignax import (
     trainable_mask,
     unpack_tree,
     verify_plan_compatibility,
+    with_compute_dtype,
 )
 from lignax.paths import (
     derive_leaf_key,
@@ -235,6 +236,47 @@ class TestPathCodecGlobsAndPlanSerialization:
         assert "#0.base.weight" in compile_plan(tree, plan_where).entries
         with pytest.raises(TypeError, match="Rule\\[0\\]"):
             plan_where.to_dict()
+
+        # Or O(1) exact-path fast-path preserves semantics, equality, hash, and JSON
+        or_exact = Or(
+            (
+                Pattern("blocks.0.qkv.weight"),
+                Pattern("a\\.b.weight"),
+                Pattern(""),
+            )
+        )
+        assert or_exact._exact_paths == frozenset(
+            {"blocks.0.qkv.weight", "a\\.b.weight", ""}
+        )
+        assert or_exact._fallback == ()
+        assert or_exact.matches("blocks.0.qkv.weight", (4, 4), ())
+        assert or_exact.matches("a\\.b.weight", (4, 4), ())
+        assert or_exact.matches("", (), ())
+        assert not or_exact.matches("a.b.weight", (4, 4), ())
+        assert not or_exact.matches("blocks.1.qkv.weight", (4, 4), ())
+
+        or_mixed = Or(
+            (
+                Pattern("blocks.0.qkv.weight"),
+                Pattern("blocks.*.fc?.weight"),
+                Pattern("head.[ab]"),
+                Pattern("**.proj.weight"),
+                MinNdim(3),
+            )
+        )
+        assert or_mixed._exact_paths == frozenset({"blocks.0.qkv.weight"})
+        assert len(or_mixed._fallback) == 4
+        assert or_mixed.matches("blocks.0.qkv.weight", (4, 4), ())
+        assert or_mixed.matches("blocks.2.fc1.weight", (4, 4), ())
+        assert or_mixed.matches("head.a", (4,), ())
+        assert or_mixed.matches("deep.layer.proj.weight", (4, 4), ())
+        assert or_mixed.matches("other", (2, 2, 2), ())
+        assert not or_mixed.matches("other", (4, 4), ())
+
+        or_reloaded = Or.from_dict(or_mixed.to_dict())
+        assert or_reloaded == or_mixed
+        assert hash(or_reloaded) == hash(or_mixed)
+        assert or_reloaded.to_dict() == or_mixed.to_dict()
 
         # Rule & QuantPlan validation errors
         with pytest.raises(ValueError, match="exactly one"):
@@ -898,6 +940,157 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
             axis_name="dp",
         )(jnp.arange(2))
         np.testing.assert_array_equal(np.asarray(r_vmap), np.asarray(r_vmap_sel))
+
+        # resolve(..., prefix=...) matches root resolve bit-for-bit (including callable partition_axes & diagnostics)
+        vit = make_mock_vit()
+        vit_plan = QuantPlan([Rule(pattern="blocks.*.qkv.weight", spec=spec_st)])
+        qat_vit = prepare(vit, vit_plan, compute_dtype="bfloat16")
+        root_resolved = resolve(qat_vit, key=k_typed)
+        sub_resolved = resolve(
+            qat_vit.blocks[1].qkv, key=k_typed, prefix="blocks.1.qkv"
+        )
+        np.testing.assert_array_equal(
+            np.asarray(sub_resolved.weight),
+            np.asarray(root_resolved.blocks[1].qkv.weight),
+        )
+        # Bare FakeQuantized leaf with prefix=full root path (no trailing dot)
+        leaf_resolved = resolve(
+            qat_vit.blocks[1].qkv.weight, key=k_typed, prefix="blocks.1.qkv.weight"
+        )
+        np.testing.assert_array_equal(
+            np.asarray(leaf_resolved),
+            np.asarray(root_resolved.blocks[1].qkv.weight),
+        )
+        # Callable partition_axes receives full prefixed path
+        seen_paths: list[str] = []
+
+        def _record_axes(p: str, _w: Any) -> tuple[str, ...]:
+            seen_paths.append(p)
+            return ("dp",)
+
+        sub_vmap = jax.vmap(
+            lambda _i: (
+                resolve(
+                    qat_vit.blocks[0].qkv,
+                    key=k_typed,
+                    partition_axes=_record_axes,
+                    prefix="blocks.0.qkv",
+                ).weight
+            ),
+            axis_name="dp",
+        )(jnp.arange(2))
+        root_vmap = jax.vmap(
+            lambda _i: (
+                resolve(qat_vit, key=k_typed, partition_axes=("dp",))
+                .blocks[0]
+                .qkv.weight
+            ),
+            axis_name="dp",
+        )(jnp.arange(2))
+        assert seen_paths == ["blocks.0.qkv.weight"]
+        np.testing.assert_array_equal(np.asarray(sub_vmap), np.asarray(root_vmap))
+
+        # Empty GetAttrKey("") container with prefix preserves canonical separator
+        class _EmptyPrefixBox:
+            def __init__(self, child: Any) -> None:
+                self.child = child
+
+        jtu.register_pytree_with_keys(
+            _EmptyPrefixBox,
+            lambda n: ([(jtu.GetAttrKey(""), n.child)], None),
+            lambda _aux, cs: _EmptyPrefixBox(next(iter(cs))),
+            lambda n: ([n.child], None),
+        )
+        fq_one = qat_vit.blocks[0].qkv.weight
+        root_empty = {"p": _EmptyPrefixBox({"w": fq_one})}
+        np.testing.assert_array_equal(
+            np.asarray(resolve(root_empty, key=k_typed)["p"].child["w"]),
+            np.asarray(
+                resolve(_EmptyPrefixBox({"w": fq_one}), key=k_typed, prefix="p").child[
+                    "w"
+                ]
+            ),
+        )
+
+        # Missing key and PartitionedNodeError report full prefixed path; non-str prefix -> TypeError
+        with pytest.raises(ValueError, match="blocks\\.1\\.qkv\\.weight"):
+            resolve(qat_vit.blocks[1].qkv, prefix="blocks.1.qkv")
+        part_fq = FakeQuantized(
+            weight=None, quantizer=fq_one.quantizer, compute_dtype="bfloat16"
+        )
+        with pytest.raises(PartitionedNodeError) as pref_exc:
+            resolve({"weight": part_fq}, prefix="blocks.0.qkv")
+        assert pref_exc.value.path == "blocks.0.qkv.weight"
+        with pytest.raises(TypeError, match="prefix must be a str"):
+            resolve(qat_vit.blocks[0].qkv, prefix=cast(Any, 123))
+
+    def test_with_compute_dtype_updates_quantized_nodes_only(self) -> None:
+        w = jnp.ones((8, 16), dtype=jnp.float32)
+        b = jnp.zeros((8,), dtype=jnp.float32)
+        q_unpacked = quantize(w, presets.w8_per_channel, compute_dtype="float32")
+        q_packed = pack_tree(
+            quantize(w, presets.make_nf4(block_size=8), compute_dtype="float32")
+        )
+        fq = FakeQuantized(
+            w, LearnedQuantizer.init(presets.w4_per_channel, w), "float32"
+        )
+        sq = StaticQuantizer.from_parts(
+            jnp.ones((8, 1), dtype=jnp.float32),
+            QSpec(presets.w8_per_channel.encoding, fixed),
+            target_shape=(8, 16),
+        )
+        tree = {
+            "q_unpacked": q_unpacked,
+            "q_packed": q_packed,
+            "fq": fq,
+            "sq": sq,
+            "bias": b,
+            "tag": "keep",
+        }
+
+        updated = with_compute_dtype(tree, jnp.bfloat16)
+        assert updated["q_unpacked"].compute_dtype == "bfloat16"
+        assert updated["q_packed"].compute_dtype == "bfloat16"
+        assert updated["q_packed"].packed is True
+        assert updated["fq"].compute_dtype == "bfloat16"
+        assert updated["fq"].weight.dtype == jnp.float32
+        assert updated["bias"] is b and updated["bias"].dtype == jnp.float32
+        assert updated["sq"] is sq
+        assert updated["tag"] == "keep"
+        assert resolve(updated)["q_unpacked"].dtype == jnp.bfloat16
+        assert resolve(updated)["fq"].dtype == jnp.bfloat16
+
+        # No-op identity when already matching target compute_dtype
+        same = with_compute_dtype(updated, "bfloat16")
+        assert same["q_unpacked"] is updated["q_unpacked"]
+        assert same["fq"] is updated["fq"]
+
+        # Directly constructed non-str np.dtype aux_data is canonicalized to str (preventing jit cache splits)
+        fq_dtype_obj = FakeQuantized(w, fq.quantizer, cast(Any, jnp.dtype("bfloat16")))
+        fq_canon = with_compute_dtype(fq_dtype_obj, "bfloat16")
+        assert (
+            type(fq_canon.compute_dtype) is str and fq_canon.compute_dtype == "bfloat16"
+        )
+
+        # Works on abstract templates (converted_template & prepared_template)
+        abs_m = {"w": jax.ShapeDtypeStruct((8, 16), jnp.float32)}
+        plan = QuantPlan([Rule(pattern="w", spec=presets.w4_per_channel)])
+        c_tmpl = converted_template(abs_m, compile_plan(abs_m, plan), packed=False)
+        p_tmpl = prepared_template(abs_m, plan)
+        assert with_compute_dtype(c_tmpl, "float16")["w"].compute_dtype == "float16"
+        assert with_compute_dtype(p_tmpl, "float16")["w"].compute_dtype == "float16"
+
+        # Invalid compute_dtype rejected with ValueError; partitioned nodes raise PartitionedNodeError
+        for bad_cd in (None, jnp.int32, "float8_e8m0fnu", "not_a_dtype"):
+            with pytest.raises(ValueError, match="floating dtype"):
+                with_compute_dtype(tree, cast(Any, bad_cd))
+
+        part_sq = StaticQuantizer(
+            scale=None, zero_point=None, global_scale=None, spec=sq.spec
+        )
+        with pytest.raises(PartitionedNodeError) as sq_exc:
+            with_compute_dtype({"s": part_sq}, "bfloat16")
+        assert sq_exc.value.path == "s"
 
     def test_roles_trainable_mask_and_decay_mask_on_partitioned_qlora_and_qat(
         self,

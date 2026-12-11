@@ -776,6 +776,9 @@ class TestMicroscalingAndSpecValidation:
             presets.a8_per_tensor,
             presets.mxfp4,
             presets.mxfp8,
+            presets.nf4,
+            presets.make_nf4(32),
+            presets.make_nf4(16, two_level_scale=True),
             presets.nvfp4,
             presets.nvfp4_2d,
             QSpec(
@@ -1073,3 +1076,9 @@ class TestMicroscalingAndSpecValidation:
                 formats.get("int8"),
                 (ScaleLevel(Block(-2, 2, reduce_axes=(-1,)), "float32", True),),
             ).layout((4, 0), "float32")
+        assert presets.nf4 == presets.make_nf4(64, two_level_scale=False)
+        assert len(presets.make_nf4(32, two_level_scale=True).encoding.scales) == 2
+        with pytest.raises(ValueError, match="two_level_scale must be a bool"):
+            presets.make_nf4(64, two_level_scale=1)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValueError, match="Block.size"):
+            presets.make_nf4(1)

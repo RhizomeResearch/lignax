@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import io
 import operator
-from typing import BinaryIO, cast
+import tracemalloc
+from typing import Any, BinaryIO, cast
 
 import jax
 import jax.numpy as jnp
@@ -23,7 +24,14 @@ from tests.conftest import (
 
 from lignax import formats, numerics, presets
 from lignax.errors import PartitionedNodeError
-from lignax.packing import deserialise_filter_spec
+from lignax.packing import (
+    deserialise_filter_spec,
+    pack_values,
+    pack_values_host,
+    unpack_values,
+    unpack_values_host,
+    validate_codes_host,
+)
 from lignax.qarray import QArray, pack_tree, quantize, unpack_tree, validate_sharding
 from lignax.rounding import ste_identity
 from lignax.spec import (
@@ -106,6 +114,8 @@ class TestQArrayContractsAndParity:
             ),
             presets.mxfp4,
             presets.mxfp8,
+            presets.nf4,
+            presets.make_nf4(block_size=16, two_level_scale=True),
             presets.nvfp4,
             presets.nvfp4_2d,
             QSpec(
@@ -121,7 +131,7 @@ class TestQArrayContractsAndParity:
     def test_fake_quant_matches_qarray_dequantize_eager_and_jit(
         self, spec: QSpec
     ) -> None:
-        x = jax.random.normal(jax.random.key(5), (16, 32), dtype=jnp.float32) * 2.5
+        x = jax.random.normal(jax.random.key(5), (16, 64), dtype=jnp.float32) * 2.5
         x = x.at[0, 0].set(jnp.float32(-0.0))
         if spec.estimator is ste_identity:
             x = x.at[1, 0].set(jnp.float32(1e10))
@@ -871,3 +881,399 @@ class TestDeserialiseFilterSpec:
         trap_stream = build_npy_stream([np.asarray(v2_ascii_trap)])
         with pytest.raises(ValueError, match="Expected scalar"):
             deserialise_filter_spec(trap_stream, 0.0)
+
+
+class _DummySubByteInt8Format:
+    """Custom Format with bits <= 4 backed by int8 (unsupported by host bit-lane view)."""
+
+    name = "custom_i4_in_i8"
+    bits = 4
+    native_dtype = "int8"
+    is_floating = False
+    supports_zero_point = True
+    qmin = -8.0
+    qmax = 7.0
+    outer_step_width = 1.0
+
+    def quantize_elements(
+        self, x_scaled: jax.Array, rounding: str, key: jax.Array | None
+    ) -> jax.Array:
+        del rounding, key
+        return x_scaled
+
+    def encode(self, q_float32: jax.Array) -> jax.Array:
+        return q_float32.astype(jnp.int8)
+
+    def decode(self, codes: jax.Array) -> jax.Array:
+        return codes.astype(jnp.float32)
+
+    def to_descriptor(self) -> dict[str, Any]:
+        return {"kind": "custom_i4_in_i8"}
+
+
+class TestHostPackingAndCodeValidation:
+    @pytest.mark.parametrize(
+        ("fmt", "shape", "codes_i32"),
+        [
+            (formats.get("int2"), (2, 5), [-2, -1, 0, 1, -1, 1, 0, -2, -1, 0]),
+            (
+                formats.get("int2"),
+                (2, 7),
+                [-2, -1, 0, 1, 1, -2, -1, 0, 1, -2, -1, 1, 0, -2],
+            ),
+            (formats.get("ternary"), (2, 5), [-1, 0, 1, 0, -1, 1, -1, 0, 1, 0]),
+            (formats.get("uint2"), (2, 6), [0, 1, 2, 3, 1, 2, 3, 0, 2, 1, 3, 0]),
+            (
+                formats.get("uint2"),
+                (2, 8),
+                [0, 1, 2, 3, 3, 2, 1, 0, 1, 3, 0, 2, 2, 0, 3, 1],
+            ),
+            (formats.get("int3"), (2, 5), [-4, -1, 0, 3, -2, 3, 1, -4, 0, 2]),
+            (formats.get("int3_narrow"), (1, 3), [-3, 0, 3]),
+            (formats.get("uint3"), (1, 5), [0, 1, 4, 7, 3]),
+            (formats.get("int4"), (2, 5), [-8, -1, 0, 7, -3, 5, -7, 2, 0, -8]),
+            (formats.get("int4_narrow"), (2, 5), [-7, -1, 0, 7, -3, 5, -7, 2, 0, 1]),
+            (formats.get("uint4"), (1, 3), [1, 15, 9]),
+            (formats.get("nf4"), (2, 5), [0, 7, 15, 8, 1, 14, 3, 0, 12, 9]),
+            (
+                formats.CodebookFormat("cb3", (-1.0, 0.0, 1.0)),
+                (2, 5),
+                [0, 1, 2, 0, 2, 1, 2, 0, 1, 0],
+            ),
+            (
+                formats.CodebookFormat("cb5", (-1.0, -0.5, 0.0, 0.5, 1.0)),
+                (1, 3),
+                [0, 4, 2],
+            ),
+        ],
+    )
+    def test_pack_unpack_host_parity_alignment_and_zero_jax_calls(
+        self,
+        fmt: formats.Format,
+        shape: tuple[int, ...],
+        codes_i32: list[int],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        native_dt = np.dtype(fmt.native_dtype)
+        vals_np = np.array(codes_i32, dtype=native_dt).reshape(shape)
+        dev_packed, dev_did, dev_pad = pack_values(jnp.asarray(vals_np), fmt)
+        dev_unpacked = unpack_values(dev_packed, fmt, dev_pad)
+
+        # Ensure host codec executes zero JAX array/device calls
+        import lignax.packing as packing_mod
+
+        monkeypatch.setattr(packing_mod, "jax", None)
+        monkeypatch.setattr(packing_mod, "jnp", None)
+
+        host_packed, host_did, host_pad = pack_values_host(vals_np, fmt)
+        assert host_did is dev_did is True
+        assert host_pad == dev_pad
+        assert isinstance(host_packed, np.ndarray)
+        assert host_packed.dtype == np.uint8
+        np.testing.assert_array_equal(host_packed, np.asarray(dev_packed))
+
+        host_unpacked = unpack_values_host(host_packed, fmt, host_pad)
+        assert isinstance(host_unpacked, np.ndarray)
+        assert host_unpacked.dtype == native_dt
+        assert host_unpacked.shape == shape
+        assert host_unpacked.flags.c_contiguous and host_unpacked.flags.writeable
+        assert host_unpacked.ctypes.data % 64 == 0
+        np.testing.assert_array_equal(
+            host_unpacked.view(np.uint8), np.asarray(dev_unpacked).view(np.uint8)
+        )
+
+        # Non-contiguous transposed input produces identical bytes
+        vals_t = np.asfortranarray(vals_np)
+        p_t, did_t, pad_t = pack_values_host(vals_t, fmt)
+        assert did_t is True and pad_t == host_pad
+        np.testing.assert_array_equal(p_t, host_packed)
+
+    def test_fp4_host_parity_dirty_upper_bits_empty_noops_and_device_put(
+        self,
+    ) -> None:
+        fmt_fp4 = formats.get("fp4_e2m1fn")
+        fp4_dt = np.dtype("float4_e2m1fn")
+        vals_fp4 = np.array([0.5, -6.0, -0.0, 0.0, 3.0], dtype=fp4_dt)
+        dev_p, _, dev_pad = pack_values(jnp.asarray(vals_fp4), fmt_fp4)
+        host_p, did_p, host_pad = pack_values_host(vals_fp4, fmt_fp4)
+        assert did_p is True and host_pad == dev_pad == 1
+        np.testing.assert_array_equal(host_p, np.asarray(dev_p))
+
+        # Dirty upper nibble in input is masked cleanly by pack_values_host
+        dirty_fp4 = (vals_fp4.view(np.uint8) | np.uint8(0xF0)).view(fp4_dt)
+        dirty_p, _, dirty_pad = pack_values_host(dirty_fp4, fmt_fp4)
+        assert dirty_pad == host_pad
+        np.testing.assert_array_equal(dirty_p, host_p)
+
+        unpacked_fp4 = unpack_values_host(host_p, fmt_fp4, host_pad, align_bytes=64)
+        assert unpacked_fp4.ctypes.data % 64 == 0
+        np.testing.assert_array_equal(
+            unpacked_fp4.view(np.uint8), vals_fp4.view(np.uint8)
+        )
+
+        # 64-byte aligned outputs for all 5 sub-byte ml_dtypes adopt cleanly via CPU device_put(may_alias=True)
+        cpu = jax.devices("cpu")[0]
+        for fmt_name in ("int2", "uint2", "int4", "uint4", "fp4_e2m1fn"):
+            f = formats.get(fmt_name)
+            raw = np.zeros((4, 8), dtype=np.dtype(f.native_dtype))
+            p, _, pad = pack_values_host(raw, f)
+            u = unpack_values_host(p, f, pad, align_bytes=64)
+            assert u.ctypes.data % 64 == 0
+            adopted = jax.device_put(u, cpu, may_alias=True)
+            assert adopted.dtype == jnp.dtype(f.native_dtype)
+            assert adopted.shape == (4, 8)
+
+        # Custom align_bytes (1 and 128) and empty shapes (4, 0) / (0, 5) + length-1 edge
+        fmt_i4 = formats.get("int4")
+        u_a1 = unpack_values_host(
+            np.array([0x71], dtype=np.uint8), fmt_i4, 0, align_bytes=1
+        )
+        assert u_a1.shape == (2,)
+        u_a128 = unpack_values_host(
+            np.array([0x71], dtype=np.uint8), fmt_i4, 0, align_bytes=128
+        )
+        assert u_a128.ctypes.data % 128 == 0
+
+        len1 = np.array([3], dtype=np.dtype("int4"))
+        p1, did1, pad1 = pack_values_host(len1, fmt_i4)
+        assert did1 is True and pad1 == 1 and p1.tolist() == [0x03]
+        assert unpack_values_host(p1, fmt_i4, pad1).tolist() == [3]
+
+        for empty_shape, expected_packed_shape, expected_pad in (
+            ((4, 0), (4, 0), 0),
+            ((0, 5), (0, 3), 1),
+        ):
+            empty_arr = np.empty(empty_shape, dtype=np.dtype("int4"))
+            ep, edid, epad = pack_values_host(empty_arr, fmt_i4)
+            assert (
+                edid is True
+                and ep.shape == expected_packed_shape
+                and epad == expected_pad
+            )
+            eu = unpack_values_host(ep, fmt_i4, epad, align_bytes=64)
+            assert eu.shape == empty_shape and eu.ctypes.data % 64 == 0
+
+        # No-ops: bits >= 5 and 0D scalar
+        arr_i8 = np.array([[1, -2, 3]], dtype=np.int8)
+        out_i8, did_i8, pad_i8 = pack_values_host(arr_i8, formats.get("int8"))
+        assert out_i8 is arr_i8 and did_i8 is False and pad_i8 == 0
+
+        arr_0d = np.array(-3, dtype=np.dtype("int4"))
+        out_0d, did_0d, pad_0d = pack_values_host(arr_0d, fmt_i4)
+        assert out_0d is arr_0d and did_0d is False and pad_0d == 0
+
+    def test_host_packing_and_validate_codes_fail_closed_guards(self) -> None:
+        fmt_i4 = formats.get("int4")
+        fmt_i4_n = formats.get("int4_narrow")
+        fmt_i2_n = formats.get("int2_narrow")
+        fmt_i3 = formats.get("int3")
+        fmt_u3 = formats.get("uint3")
+
+        # TypeError on non-np.ndarray inputs (e.g. jax.Array)
+        j_arr = jnp.zeros((4,), dtype=jnp.int4)
+        j_u8 = jnp.zeros((2,), dtype=jnp.uint8)
+        with pytest.raises(TypeError, match="numpy.ndarray"):
+            pack_values_host(cast(Any, j_arr), fmt_i4)
+        with pytest.raises(TypeError, match="numpy.ndarray"):
+            unpack_values_host(cast(Any, j_u8), fmt_i4, 0)
+        with pytest.raises(TypeError, match="numpy.ndarray"):
+            validate_codes_host(cast(Any, j_arr), fmt_i4)
+
+        # Wrong dtype rejected unconditionally (including bits >= 5 and 0D no-ops)
+        with pytest.raises(ValueError, match="expected values.dtype"):
+            pack_values_host(np.zeros((4,), dtype=np.float32), formats.get("int8"))
+        with pytest.raises(ValueError, match="expected values.dtype"):
+            pack_values_host(np.array(1.0, dtype=np.float32), fmt_i4)
+        with pytest.raises(ValueError, match="expected codes.dtype"):
+            validate_codes_host(np.zeros((4,), dtype=np.int8), fmt_i4)
+
+        # Unsupported custom sub-byte format backed by int8
+        dummy_fmt = _DummySubByteInt8Format()
+        with pytest.raises(ValueError, match="does not support sub-byte"):
+            pack_values_host(np.zeros((4,), dtype=np.int8), dummy_fmt)
+        with pytest.raises(ValueError, match="does not support sub-byte"):
+            unpack_values_host(np.zeros((2,), dtype=np.uint8), dummy_fmt, 0)
+        # validate_codes_host still accepts custom Format with matching dtype
+        validate_codes_host(np.zeros((4,), dtype=np.int8), dummy_fmt)
+
+        # unpack_values_host structural & alignment guards
+        with pytest.raises(ValueError, match="bits=8 >= 5"):
+            unpack_values_host(np.zeros((4,), dtype=np.uint8), formats.get("int8"), 0)
+        with pytest.raises(ValueError, match="uint8 packed_values"):
+            unpack_values_host(np.zeros((4,), dtype=np.int8), fmt_i4, 0)
+        with pytest.raises(ValueError, match="0 <= pad_last < 2"):
+            unpack_values_host(np.zeros((2,), dtype=np.uint8), fmt_i4, 2)
+        with pytest.raises(ValueError, match="0D array"):
+            unpack_values_host(np.array(0, dtype=np.uint8), fmt_i4, 0)
+        with pytest.raises(ValueError, match="exceeds unpacked lane count"):
+            unpack_values_host(np.zeros((4, 0), dtype=np.uint8), fmt_i4, 1)
+        for bad_align in (0, -64, 3, 48, True):
+            with pytest.raises(ValueError, match="power-of-two"):
+                unpack_values_host(
+                    np.zeros((2,), dtype=np.uint8),
+                    fmt_i4,
+                    0,
+                    align_bytes=cast(Any, bad_align),
+                )
+
+        # Non-zero trailing padding bits rejected (both 4-bit and 2-bit)
+        with pytest.raises(ValueError, match="Non-zero trailing padding bits"):
+            unpack_values_host(np.array([0x10], dtype=np.uint8), fmt_i4, pad_last=1)
+        with pytest.raises(ValueError, match="Non-zero trailing padding bits"):
+            unpack_values_host(
+                np.array([0x04], dtype=np.uint8), formats.get("int2"), pad_last=3
+            )
+        with pytest.raises(ValueError, match="Non-zero trailing padding bits"):
+            unpack_values_host(
+                np.array([0x40], dtype=np.uint8), formats.get("int2"), pad_last=1
+            )
+
+        # unpack_values_host fails closed on out-of-range narrow/odd IntFormat & CodebookFormat codes
+        with pytest.raises(ValueError, match="Code values out of range"):
+            unpack_values_host(
+                np.array([0x08], dtype=np.uint8), fmt_i4_n, pad_last=0
+            )  # lane 0 == -8
+        with pytest.raises(ValueError, match="Code values out of range"):
+            unpack_values_host(
+                np.array([0x02], dtype=np.uint8), fmt_i2_n, pad_last=0
+            )  # lane 0 == -2
+        with pytest.raises(ValueError, match="Code values out of range"):
+            unpack_values_host(
+                np.array([0x04], dtype=np.uint8), fmt_i3, pad_last=0
+            )  # lane 0 == +4
+        with pytest.raises(ValueError, match="Code values out of range"):
+            unpack_values_host(
+                np.array([0x0B], dtype=np.uint8), fmt_i3, pad_last=0
+            )  # lane 0 == -5
+        with pytest.raises(ValueError, match="Code values out of range"):
+            unpack_values_host(
+                np.array([0x08], dtype=np.uint8), fmt_u3, pad_last=0
+            )  # lane 0 == 8
+        cb3 = formats.CodebookFormat("cb3", (-1.0, 0.0, 1.0))
+        with pytest.raises(ValueError, match="Codebook indices out of range"):
+            unpack_values_host(
+                np.array([0x03], dtype=np.uint8), cb3, pad_last=0
+            )  # index 3 >= 3
+
+        # Standalone validate_codes_host: O(1) full-range / float / 256-codebook + empty arrays
+        for full_name in (
+            "int2",
+            "uint2",
+            "int4",
+            "uint4",
+            "int8",
+            "uint8",
+            "int16",
+            "uint16",
+            "fp8_e4m3fn",
+            "fp8_e5m2",
+            "fp4_e2m1fn",
+        ):
+            f_full = formats.get(full_name)
+            validate_codes_host(
+                np.zeros((4,), dtype=np.dtype(f_full.native_dtype)), f_full
+            )
+        cb256 = formats.CodebookFormat(
+            "cb256", tuple(np.linspace(-1.0, 1.0, 256).tolist())
+        )
+        validate_codes_host(np.arange(256, dtype=np.uint8), cb256)
+        validate_codes_host(np.empty((0,), dtype=np.dtype("int4")), fmt_i4_n)
+
+        # Dirty upper bits caught on narrow sub-byte IntFormat (0x88 -> -8, 0xF0 -> dirty 0) and uint4 CodebookFormat
+        for dirty_byte in (0x88, 0xF0):
+            dirty_i4 = np.array([dirty_byte], dtype=np.uint8).view(np.dtype("int4"))
+            with pytest.raises(ValueError, match="Code values out of range"):
+                validate_codes_host(dirty_i4, fmt_i4_n)
+        dirty_nf4 = np.array([0x10], dtype=np.uint8).view(np.dtype("uint4"))
+        with pytest.raises(ValueError, match="Codebook indices out of range"):
+            validate_codes_host(dirty_nf4, formats.get("nf4"))
+
+        # 8-bit and 16-bit narrow/odd IntFormat & 17..255-level uint8 CodebookFormat bounds
+        validate_codes_host(np.array([-16, 0, 15], dtype=np.int8), formats.get("int5"))
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(np.array([16], dtype=np.int8), formats.get("int5"))
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(np.array([-17], dtype=np.int8), formats.get("int5"))
+        validate_codes_host(np.array([0, 31], dtype=np.uint8), formats.get("uint5"))
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(np.array([32], dtype=np.uint8), formats.get("uint5"))
+        validate_codes_host(
+            np.array([-127, 0, 127], dtype=np.int8), formats.get("int8_narrow")
+        )
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(
+                np.array([-128], dtype=np.int8), formats.get("int8_narrow")
+            )
+        validate_codes_host(
+            np.array([-32767, 0, 32767], dtype=np.int16), formats.get("int16_narrow")
+        )
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(
+                np.array([-32768], dtype=np.int16), formats.get("int16_narrow")
+            )
+
+        cb20 = formats.CodebookFormat(
+            "cb20", tuple(np.linspace(-1.0, 1.0, 20).tolist())
+        )
+        validate_codes_host(np.arange(20, dtype=np.uint8), cb20)
+        with pytest.raises(ValueError, match="Codebook indices out of range"):
+            validate_codes_host(np.array([0, 20], dtype=np.uint8), cb20)
+
+    def test_host_codec_peak_memory_bounds_and_nd_validate_edges(self) -> None:
+        # 0D, read-only, and non-contiguous strided arrays in signed narrow sub-byte validate_codes_host
+        fmt_i4_n = formats.get("int4_narrow")
+        validate_codes_host(np.array(-7, dtype=np.dtype("int4")), fmt_i4_n)
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(np.array(-8, dtype=np.dtype("int4")), fmt_i4_n)
+        base = np.full((64, 64), 3, dtype=np.dtype("int4"))
+        ro_view = base[:, ::2]
+        ro_view.flags.writeable = False
+        validate_codes_host(ro_view, fmt_i4_n)
+        base[-1, 62] = np.dtype("int4").type(-8)
+        with pytest.raises(ValueError, match="Code values out of range"):
+            validate_codes_host(base[:, ::2], fmt_i4_n)
+
+        # Peak host allocation bounds on ~1 MiB tensors (odd & even trailing lengths)
+        # Constant overhead budget covers chunked validation buffers (<= 256 KiB) + alignment slack.
+        const_overhead = 320 * 1024
+
+        def _measure_peak(fn: Any) -> tuple[Any, int]:
+            tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                res = fn()
+                _, peak = tracemalloc.get_traced_memory()
+                return res, peak
+            finally:
+                tracemalloc.stop()
+
+        for fmt_name, shape in (
+            ("int4_narrow", (1024, 1025)),
+            ("int2_narrow", (1024, 1025)),
+            ("nf4", (1024, 1024)),
+        ):
+            fmt = formats.get(fmt_name)
+            vals = np.zeros(shape, dtype=np.dtype(fmt.native_dtype))
+            (packed, did_pack, pad_last), pack_peak = _measure_peak(
+                lambda v=vals, f=fmt: pack_values_host(v, f)
+            )
+            assert did_pack is True
+            assert pack_peak <= vals.nbytes + const_overhead
+
+            unpacked, unpack_peak = _measure_peak(
+                lambda p=packed, f=fmt, pl=pad_last: unpack_values_host(p, f, pl)
+            )
+            assert unpacked.shape == shape
+            assert unpacked.ctypes.data % 64 == 0
+            assert unpack_peak <= unpacked.nbytes + const_overhead
+
+            _, val_peak = _measure_peak(
+                lambda u=unpacked, f=fmt: validate_codes_host(u, f)
+            )
+            assert val_peak <= const_overhead
+
+        vals_i8_n = np.zeros((1024, 1024), dtype=np.int8)
+        _, val_i8_peak = _measure_peak(
+            lambda: validate_codes_host(vals_i8_n, formats.get("int8_narrow"))
+        )
+        assert val_i8_peak <= const_overhead

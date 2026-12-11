@@ -2,7 +2,7 @@
 
 - **Author:** clementpoiret
 - **Status:** Approved
-- **Date:** 2026-12-05
+- **Date:** 2026-12-11
 
 ______________________________________________________________________
 
@@ -315,18 +315,18 @@ import order):
 | Layer 1 (`Normative`)     | [`src/lignax/rounding.py`](../../src/lignax/rounding.py)     | `VALID_ROUNDING_MODES`, `round_to`, `GradientEstimator`, `ste_clipped`, `ste_identity`, and internal decoupled STE / `_grad_scale` primitives                                                                                                                                                                                                                                                                                                                                                 |
 | Layer 1 + 4.2             | [`src/lignax/formats.py`](../../src/lignax/formats.py)       | `Format`, `IntFormat`, `FloatFormat`, `CodebookFormat`, `ALLOWED_INT_BITS`, `NF4_LEVELS`, `lanes_per_byte`, `compute_pad_last`, `register`, `get`, `from_descriptor`, `from_native_dtype`, `list_formats`                                                                                                                                                                                                                                                                                     |
 | Layer 1 + 4.2             | [`src/lignax/spec.py`](../../src/lignax/spec.py)             | `Tensor`, `Channel`, `Block`, `Block2D`, `Granularity`, `per_channel_linear`, `per_channel_conv2d`, `per_token`, `granularity_from_dict`, `BlockedViewSpec`, `compute_blocked_view`, `scale_to_blocked_view_shape`, `VALID_SCALE_DTYPES`, `ScaleLevel`, `Encoding`, `EncodingLayout`, `storage_bits`, `AbsMax`/`absmax`, `MinMax`/`minmax`, `Fixed`/`fixed`, `Learned`/`learned`, `CustomRangeEstimator`, `RangeEstimator`, `QSpec`, `normalize_float_dtype_name`, `validate_aux_data_object` |
-| Layer 1 + 4.2             | [`src/lignax/presets.py`](../../src/lignax/presets.py)       | Built-in `QSpec` presets: `w4_per_channel`, `w8_per_channel`, `a8_per_tensor`, `mxfp4`, `mxfp8`, `nvfp4`, `nvfp4_2d`                                                                                                                                                                                                                                                                                                                                                                          |
+| Layer 1 + 4.2             | [`src/lignax/presets.py`](../../src/lignax/presets.py)       | Built-in `QSpec` presets: `w4_per_channel`, `w8_per_channel`, `a8_per_tensor`, `mxfp4`, `mxfp8`, `nvfp4`, `nvfp4_2d`, `make_nf4`, `nf4`                                                                                                                                                                                                                                                                                                                                                       |
 | Layer 1 + 4.2             | [`src/lignax/numerics.py`](../../src/lignax/numerics.py)     | `estimate_absmax`, `estimate_minmax`, `representable_range`, `fake_quant`, `quantize_raw`, `dequantize`                                                                                                                                                                                                                                                                                                                                                                                       |
 | Layer 4.1 (`Provisional`) | [`src/lignax/export_ops.py`](../../src/lignax/export_ops.py) | `MIN_ONNX_OPSET`, `lowering_context`, `onnx_lowering_params`, `to_onnx_canonical_param`, `dequantize_linear`, `quantize_dequantize_linear`                                                                                                                                                                                                                                                                                                                                                    |
-| Layer 2 (`Normative`)     | [`src/lignax/packing.py`](../../src/lignax/packing.py)       | `pack_values`, `unpack_values`, `deserialise_filter_spec`                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Layer 2 (`Normative`)     | [`src/lignax/packing.py`](../../src/lignax/packing.py)       | `pack_values`, `unpack_values`, pure-NumPy host `pack_values_host` / `unpack_values_host` / `validate_codes_host`, `deserialise_filter_spec`                                                                                                                                                                                                                                                                                                                                                  |
 | Layer 2 (`Normative`)     | [`src/lignax/qarray.py`](../../src/lignax/qarray.py)         | `QArray`, `quantize`, `pack_tree`, `unpack_tree`, `validate_sharding`                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Layer 2 (`Normative`)     | [`src/lignax/quantizer.py`](../../src/lignax/quantizer.py)   | `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`, `Quantizer`, `FakeQuantized`                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Layer 3 (`Normative`)     | [`src/lignax/paths.py`](../../src/lignax/paths.py)           | `ATOMIC_NODE_TYPES`, `is_atomic_node`, `split_unescaped_dots`, `match_glob`, `iter_tree_leaves`, `map_tree_leaves`, `validate_partition_axes_arg`, `derive_leaf_key`, `key_path_to_str`                                                                                                                                                                                                                                                                                                       |
 | Layer 3 (`Normative`)     | [`src/lignax/plan.py`](../../src/lignax/plan.py)             | `Pattern`, `TypeQualname`, `MinNdim`, `MaxNdim`, `MinSize`, `And`, `Or`, `Not`, `LeafPredicate`, `Rule`, `QuantPlan`, `ManifestEntry`, `PlanManifest`, `PlanReport`, `explain`, `compile_plan`, `extract_manifest`, `verify_plan_compatibility`, `apply_plan`                                                                                                                                                                                                                                 |
 | Layer 3 (`Normative`)     | [`src/lignax/roles.py`](../../src/lignax/roles.py)           | `ROLE_LATENT_WEIGHT`, `ROLE_QUANT_SCALE`, `ROLE_QUANT_ZERO_POINT`, `ROLE_QUANT_FROZEN`, `leaf_roles`, `roles`, `trainable_mask`, `decay_mask` (note: top-level `lignax.roles` exports the `roles(model)` function)                                                                                                                                                                                                                                                                            |
-| Layer 3 (`Normative`)     | [`src/lignax/hygiene.py`](../../src/lignax/hygiene.py)       | `clip_latent`, `quantizer_health`, `quantization_snr`                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Layer 3 (`Normative`)     | [`src/lignax/lifecycle.py`](../../src/lignax/lifecycle.py)   | `prepare`, `resolve`, `convert`, `strip`, `converted_template`, `prepared_template`                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Top-level                 | [`src/lignax/__init__.py`](../../src/lignax/__init__.py)     | Public top-level re-exports (`__all__`) and `__version__` (PEP 561 typing marker in [`src/lignax/py.typed`](../../src/lignax/py.typed))                                                                                                                                                                                                                                                                                                                                                       |
+| Layer 3 (`Normative`)     | [`src/lignax/hygiene.py`](../../src/lignax/hygiene.py)       | `clip_latent`, `quantizer_health`, `quantization_snr`, `tree_nbytes`                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Layer 3 (`Normative`)     | [`src/lignax/lifecycle.py`](../../src/lignax/lifecycle.py)   | `prepare`, `resolve` (with `prefix=`), `convert`, `strip`, `with_compute_dtype`, `converted_template`, `prepared_template`                                                                                                                                                                                                                                                                                                                                                                    |
+| Top-level                 | [`src/lignax/__init__.py`](../../src/lignax/__init__.py)     | Public top-level re-exports (`__all__`, including `packing` submodule) and `__version__` (PEP 561 typing marker in [`src/lignax/py.typed`](../../src/lignax/py.typed))                                                                                                                                                                                                                                                                                                                        |
 
 **Conformance test suites:** [`tests/conftest.py`](../../tests/conftest.py) (shared mock PyTrees, ONNX float32
 references, raw `.npy` builders), [`tests/test_formats_conformance.py`](../../tests/test_formats_conformance.py)
@@ -720,6 +720,29 @@ class QArray:
     rejecting it with `ValueError` whenever `pad_last > 0` or `block_size is not None`, and requiring `NamedSharding` or
     explicit `mesh=` when validating `axis == -1` block shard widths) to raise `ValueError` before execution whenever a
     `packed=True` `QArray` sharded along `axis == -1` has `pad_last > 0` or a non-divisible packed shard width.
+- **Pure-NumPy host packing and untrusted-code validation (`pack_values_host`, `unpack_values_host`,
+  `validate_codes_host` in [`packing.py`](../../src/lignax/packing.py), re-exported in `lignax.__all__` alongside
+  `lignax.packing`):**
+  - `pack_values_host(values: np.ndarray, fmt: Format) -> tuple[np.ndarray, bool, int]` and
+    `unpack_values_host(packed_values: np.ndarray, fmt: Format, pad_last: int, *, align_bytes: int = 64) -> np.ndarray`
+    implement the exact same last-axis LSB-first `uint8` wire layout as device `pack_values`/`unpack_values` strictly in
+    pure NumPy + `ml_dtypes` (zero JAX device calls, zero `int32` widening; `pack_values_host` uses at most one reusable
+    lane-sized scratch buffer for `<= 1x` extra host bytes, and `unpack_values_host` writes strided lanes into a single
+    preallocated `align_bytes`-aligned output buffer) so streamed checkpoint I/O (such as `safetensors`) avoids staging
+    onto GPU 0 and produces `align_bytes`-aligned buffers (64 bytes by default, power-of-two `int`) eligible for
+    zero-copy CPU `jax.device_put(..., may_alias=True)`. Both reject non-`np.ndarray` inputs (`TypeError`) and
+    unsupported custom sub-byte `native_dtype`s (`ValueError`); `pack_values_host` validates
+    `values.dtype == np.dtype(fmt.native_dtype)` unconditionally (including `bits >= 5` and 0D no-ops), while
+    `unpack_values_host` validates `fmt.bits < 5`, `packed_values.dtype == np.uint8`, `packed_values.ndim >= 1`,
+    `0 <= pad_last < lanes`, `pad_last <= flat_last`, power-of-two `align_bytes`, and zero trailing `pad_last` high bits
+    (`ValueError`) before delegating decoded bounds checking to `validate_codes_host`.
+  - `validate_codes_host(codes: np.ndarray, fmt: Format) -> None` validates untrusted host `np.ndarray` codes across all
+    bit widths `2..16` and `CodebookFormat` tables without `int32` widening: returns in $O(1)$ on empty arrays,
+    `FloatFormat`, full-range integer formats (`int2`, `uint2`, `int4`, `uint4`, `int8`, `uint8`, `int16`, `uint16`),
+    and 256-level `uint8` `CodebookFormat`; fails closed (`ValueError`) on out-of-range narrow/odd `IntFormat` codes
+    outside `[fmt.qmin, fmt.qmax]` (rejecting dirty upper bits `u8 > container_mask` on narrow/odd sub-byte `ml_dtypes`
+    such as `0x88` in `int4_narrow`) and on `CodebookFormat` indices outside `[0, len(fmt.levels) - 1]` (regardless of
+    `bits`, also rejecting dirty upper bits on `uint4`).
 - **`dequantize(dtype: DTypeLike | None = None) -> Array`:** Enforces Whole-Node Integrity, validates and normalizes
   `out_dtype_name = self.compute_dtype if dtype is None else jnp.dtype(dtype).name`, and applies `jax.lax.stop_gradient`
   to `values`, `scale`, `zero_point`, and `global_scale` (blocking gradients into frozen weights during QLoRA while
@@ -875,7 +898,9 @@ state transitions, and semantic role strings freeze with Design 01.
   - `Rule(pattern=None, type_qualname=None, type_cls=None, min_ndim=None, max_ndim=None, min_size=None, predicate=None, where=None, spec=None, skip=False, allow_empty=False)`
     (`where: Callable[[str, Any], bool] | None = None` receiving `(canonical_path, leaf)`) plus declarative leaf
     predicates (`Pattern`, `TypeQualname`, `MinNdim`, `MaxNdim`, `MinSize`) and combinators `And`, `Or`, `Not` attached
-    via `predicate=`. Multiple fields within one `Rule` combine by logical AND. `Rule` validates eagerly that
+    via `predicate=`. Multiple fields within one `Rule` combine by logical AND. `Or` pre-indexes exact literal `Pattern`
+    children (globs containing none of `*`, `?`, `[`) into an internal `frozenset[str]` for $O(1)$ per-leaf path lookup
+    without altering `Or` equality, hashing, or `QuantPlan.to_dict()` JSON. `Rule` validates eagerly that
     `(spec is not None) != skip` (`ValueError` otherwise).
     `QuantPlan(rules: Sequence[Rule] = (), *, default: QSpec | None = None)` normalizes `rules` to an immutable
     `tuple[Rule, ...]`.
@@ -983,6 +1008,7 @@ state transitions, and semantic role strings freeze with Design 01.
 | `resolve(m, ...)`                                       | Unchanged                                                | Unchanged                 | Fake-quantize to `compute_dtype`                                 | `dequantize(compute_dtype)`                             |
 | `convert(m, ...)`                                       | Unchanged                                                | Unchanged                 | Freeze to live `QArray` (`packed=False`, copies `compute_dtype`) | Unchanged                                               |
 | `strip(m)`                                              | Unchanged                                                | Unchanged                 | Unwrap to exact float `weight`                                   | `TypeError` (use `resolve` / `.dequantize()`)           |
+| `with_compute_dtype(m, compute_dtype)`                  | Unchanged                                                | Unchanged                 | Update `compute_dtype` (keep latent `weight` dtype)              | Update `compute_dtype` (keep packed/unpacked payload)   |
 | `converted_template(abs_m, manifest, packed=...)`       | Abstract `QArray` (`ShapeDtypeStruct`)                   | Unchanged                 | `ValueError` (pass float abstract model)                         | `ValueError` (pass float abstract model)                |
 | `prepared_template(abs_m, plan, *, compute_dtype=None)` | Abstract `FakeQuantized` (`ValueError` on `range=fixed`) | Unchanged                 | `ValueError` (pass float abstract model)                         | `ValueError` (pass float abstract model)                |
 
@@ -990,10 +1016,17 @@ state transitions, and semantic role strings freeze with Design 01.
   explicit `StaticQuantizer` construction or planned `Design 02` PTQ). Calling `prepare` or `prepared_template` on a
   plan containing a matched `range=fixed` rule raises `ValueError`.
 - **Scoped `resolve` and QLoRA / `lax.scan` memory contract:**
-  `resolve(subtree, *, key=None, layer_index=None, partition_axes=None)` operates on any PyTree or sub-module (not only
-  top-level models). To avoid 4x–8x peak HBM materialization of unpacked base weights during scanned inference or QLoRA
-  `value_and_grad`, callers invoke `resolve(block, ...)` inside each `lax.scan` body or `jax.checkpoint` rematerialized
-  block scope.
+  `resolve(subtree, *, key=None, layer_index=None, partition_axes=None, prefix="")` operates on any PyTree or sub-module
+  (not only top-level models). To avoid 4x–8x peak HBM materialization of unpacked base weights during scanned inference
+  or QLoRA `value_and_grad`, callers invoke `resolve(block, ...)` inside each `lax.scan` body or `jax.checkpoint`
+  rematerialized block scope. Passing `prefix: str = ""` (validated with `TypeError` for non-`str`) prepends the
+  enclosing root canonical path (`f"{prefix}.{path}" if key_path else prefix`) for `blake2b` key derivation, callable
+  `partition_axes(path, weight)` selectors, and integrity/missing-key diagnostics so per-layer rematerialized resolution
+  stays bit-identical to top-level `resolve(model)`.
+- **`with_compute_dtype(tree, compute_dtype)`:** Validates and normalizes `compute_dtype` via
+  `normalize_float_dtype_name` (`ValueError` on non-real-float inputs), enforces Whole-Node Integrity on Layer 2 nodes,
+  and updates `compute_dtype` on `QArray` (packed or unpacked, concrete or abstract) and `FakeQuantized` leaves while
+  leaving unquantized floating arrays and standalone quantizers untouched.
 - **Deterministic 64-bit PRNG derivation:** When any targeted `FakeQuantized` leaf uses `rounding="stochastic"`:
   - `key=None` raises `ValueError` listing every offending canonical leaf path.
   - For each leaf, compute `digest = hashlib.blake2b(canonical_path.encode("utf-8"), digest_size=8).digest()`, unpack
@@ -1117,6 +1150,16 @@ state transitions, and semantic role strings freeze with Design 01.
   plain float leaves, evaluating `rounding="stochastic"` `FakeQuantized` leaves deterministically with `"nearest"`, and
   raising `ValueError` on missing, non-floating, or shape-mismatched paths in `float_model`) to compute per-leaf SQNR
   (dB) and relative L2 error.
+- **Physical tree byte accounting (`tree_nbytes(tree, *, packed: bool = False) -> int` in
+  [`hygiene.py`](../../src/lignax/hygiene.py)):** Validates exact `bool` `packed`, enforces Whole-Node Integrity on
+  Layer 2 nodes (`QArray`, `FakeQuantized`, `StaticQuantizer`, `LearnedQuantizer`), counts each `QArray`'s `values`
+  bytes for the requested `packed` state (so `packed=False` consistently reports unpacked host bytes and `packed=True`
+  reports packed wire bytes regardless of whether the `QArray` is already packed) plus the actual stored `scale`,
+  optional `zero_point`, and optional `global_scale` buffers (matching `QArray.nbytes` including
+  `vmap`/`lax.scan`-stacked layers and 0-length batch/scan axes), plus `math.prod(shape) * np.dtype(dtype).itemsize`
+  across `FakeQuantized`/quantizer children and plain `jax.Array` / `jax.ShapeDtypeStruct` / `np.ndarray` / `np.generic`
+  leaves (counting typed JAX PRNG keys by their backing key-data bytes via `leaf.nbytes` or
+  `jax.eval_shape(jax.random.key_data, leaf)` and ignoring non-array Python leaves).
 
 ______________________________________________________________________
 
@@ -1245,7 +1288,9 @@ QAT and W8A8 PTQ runs:
   - Presets: `presets.mxfp4` (`fp4_e2m1fn`, `Block(-1, 32)` with `"float8_e8m0fnu"`), `presets.mxfp8` (`fp8_e4m3fn`,
     `Block(-1, 32)` with `"float8_e8m0fnu"`), `presets.nvfp4` (`fp4_e2m1fn`,
     `(Block(-1, 16) with "float8_e4m3fn", Tensor() with "float32")`), `presets.nvfp4_2d` (same with
-    `Block2D((-2, -1), (16, 16))`).
+    `Block2D((-2, -1), (16, 16))`), and `presets.make_nf4(block_size=64, *, two_level_scale=False)` / `presets.nf4`
+    (`nf4` `CodebookFormat` with single-level `float32` block scales or two-level
+    `(Block(-1, block_size), "float8_e4m3fn")` + `(Tensor(), "float32")` scales).
 - **`CodebookFormat(name: str, levels: tuple[float, ...])`:** `levels` stored as a static `tuple[float, ...]`
   (`2 <= len(levels) <= 256`, validated so `f32_levels = np.asarray(levels, dtype=np.float32)` is all-finite, strictly
   ascending in `float32`, and spans zero `f32_levels[0] < 0.0 < f32_levels[-1]`; hashable for PyTree `aux_data`, e.g.,

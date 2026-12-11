@@ -100,10 +100,37 @@ nvfp4_2d = QSpec(
     eps=1e-7,
 )
 
+
+def make_nf4(block_size: int = 64, *, two_level_scale: bool = False) -> QSpec:
+    """Build a 4-bit NormalFloat (NF4) QSpec with single-level or two-level scaling."""
+    if type(two_level_scale) is not bool:
+        msg = f"two_level_scale must be a bool, got {two_level_scale!r}"
+        raise ValueError(msg)
+    scales: tuple[ScaleLevel, ...] = (
+        (
+            ScaleLevel(Block(-1, block_size), "float8_e4m3fn", True),
+            ScaleLevel(Tensor(), "float32", True),
+        )
+        if two_level_scale
+        else (ScaleLevel(Block(-1, block_size), "float32", True),)
+    )
+    return QSpec(
+        encoding=Encoding(format=formats.get("nf4"), scales=scales),
+        range=absmax,
+        rounding="nearest",
+        estimator=ste_clipped,
+        eps=1e-7,
+    )
+
+
+nf4: QSpec = make_nf4()
+
 __all__ = [
     "a8_per_tensor",
+    "make_nf4",
     "mxfp4",
     "mxfp8",
+    "nf4",
     "nvfp4",
     "nvfp4_2d",
     "w4_per_channel",

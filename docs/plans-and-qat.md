@@ -125,14 +125,15 @@ Lignax provides three non-nullable quantizer PyTree nodes and the `FakeQuantized
 
 ## Lifecycle Transforms and Zero-Allocation Templates
 
-| Operation                                                              | Input                                            | Output                                    | Notes                                                                                |
-| ---------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------- | ------------------------------------------------------------------------------------ |
-| `prepare(model, plan, *, compute_dtype=None)`                          | Float model + `QuantPlan`                        | Model with `FakeQuantized` leaves         | Rejects `range=fixed` (reserved for `StaticQuantizer`).                              |
-| `resolve(subtree, *, key=None, layer_index=None, partition_axes=None)` | Model or sub-module (`FakeQuantized` / `QArray`) | Floating-point weights in `compute_dtype` | Requires `key=` if any `FakeQuantized` leaf uses stochastic rounding.                |
-| `convert(model, *, key=None, layer_index=None, partition_axes=None)`   | Prepared model                                   | Model with live unpacked `QArray` leaves  | Preserves `compute_dtype`; stochastic leaves fall back to `"nearest"` if `key=None`. |
-| `strip(model)`                                                         | Prepared model                                   | Original latent float weights             | Raises `TypeError` on `QArray` (use `resolve` or `.dequantize()` instead).           |
-| `prepared_template(abstract_model, plan, *, compute_dtype=None)`       | Abstract float tree                              | Abstract `FakeQuantized` template         | Zero device bytes (memoized `jax.eval_shape`).                                       |
-| `converted_template(abstract_model, manifest, *, packed=False)`        | Abstract float tree + `PlanManifest`             | Abstract `QArray` template                | Pure-Python `Encoding.layout`; zero device bytes.                                    |
+| Operation                                                                         | Input                                            | Output                                    | Notes                                                                                                                         |
+| --------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `prepare(model, plan, *, compute_dtype=None)`                                     | Float model + `QuantPlan`                        | Model with `FakeQuantized` leaves         | Rejects `range=fixed` (reserved for `StaticQuantizer`).                                                                       |
+| `resolve(subtree, *, key=None, layer_index=None, partition_axes=None, prefix="")` | Model or sub-module (`FakeQuantized` / `QArray`) | Floating-point weights in `compute_dtype` | Requires `key=` if any `FakeQuantized` leaf uses stochastic rounding; `prefix` prepends the root path for per-layer wrappers. |
+| `convert(model, *, key=None, layer_index=None, partition_axes=None)`              | Prepared model                                   | Model with live unpacked `QArray` leaves  | Preserves `compute_dtype`; stochastic leaves fall back to `"nearest"` if `key=None`.                                          |
+| `strip(model)`                                                                    | Prepared model                                   | Original latent float weights             | Raises `TypeError` on `QArray` (use `resolve` or `.dequantize()` instead).                                                    |
+| `with_compute_dtype(tree, compute_dtype)`                                         | Prepared or converted model                      | Model with updated `compute_dtype`        | Updates `QArray` and `FakeQuantized` `compute_dtype` only; leaves unquantized arrays untouched.                               |
+| `prepared_template(abstract_model, plan, *, compute_dtype=None)`                  | Abstract float tree                              | Abstract `FakeQuantized` template         | Zero device bytes (memoized `jax.eval_shape`).                                                                                |
+| `converted_template(abstract_model, manifest, *, packed=False)`                   | Abstract float tree + `PlanManifest`             | Abstract `QArray` template                | Pure-Python `Encoding.layout`; zero device bytes.                                                                             |
 
 **Scoped resolution for memory efficiency:** Call `lignax.resolve(block)` inside each layer or `jax.checkpoint` /
 `lax.scan` body rather than once at the top of a full model forward pass. That keeps base weights compressed in memory
@@ -214,15 +215,22 @@ snr = lignax.quantization_snr(float_model, q_model)
 
 `quantizer_health` inspects both `FakeQuantized` and standalone `StaticQuantizer` / `LearnedQuantizer` nodes.
 `quantization_snr` accepts either a prepared (`FakeQuantized`) or converted (`QArray`) model and evaluates stochastic
-nodes deterministically using `"nearest"` rounding.
+nodes deterministically using `"nearest"` rounding. Use `lignax.tree_nbytes(model, packed=False | True)` to inspect
+total physical byte size across mixed float, `QArray`, `FakeQuantized`, and abstract template trees.
 
 ## Scanned Layers and Sharded Stochastic Rounding
 
 When a model uses `rounding="stochastic"`, `resolve()` and `convert()` derive an independent, cross-process
 deterministic PRNG key per leaf by folding the 64-bit `blake2b` digest of the leaf's canonical path into `key`:
 
+- **`prefix` (`str = ""`, `resolve` only):** When resolving an extracted submodule (for example inside a per-layer
+  rematerialization wrapper), pass the submodule's canonical root path prefix (e.g. `"blocks.0.qkv"`) so `blake2b` key
+  derivation, callable `partition_axes(path, weight)` selectors, and diagnostics match top-level `resolve(model)`
+  bit-for-bit.
+
 - **`layer_index` (`int | Array | None`):** Pass the scan index (inside `lax.scan`) or block index (for unstacked
   rematerialized blocks) so every layer receives an independent rounding stream even when parameter paths repeat.
+
 - **`partition_axes` (`tuple[str, ...] | Callable[[str, Any], tuple[str, ...]] | None`):** Inside `shard_map`, pass only
   the mesh axis names along which a parameter is sharded so `jax.lax.axis_index` decorrelates rounding noise across
   shards while keeping replicated devices bit-identical. Use a callable `(canonical_path, weight) -> tuple[str, ...]`

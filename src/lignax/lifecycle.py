@@ -88,26 +88,31 @@ def resolve(
     partition_axes: tuple[str, ...]
     | Callable[[str, Any], tuple[str, ...]]
     | None = None,
+    prefix: str = "",
 ) -> Any:
     """Materialize floating weights for ``FakeQuantized`` and ``QArray`` leaves in ``subtree``."""
     validate_partition_axes_arg(partition_axes)
+    if type(prefix) is not str:
+        msg = f"prefix must be a str, got {type(prefix).__name__}"
+        raise TypeError(msg)
     stochastic_paths: list[str] = []
 
     def _resolve_leaf(
-        _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
+        kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
     ) -> Any:
+        full_path = path if prefix == "" else (f"{prefix}.{path}" if kp else prefix)
         if isinstance(leaf, QArray):
-            leaf._check_integrity(path=path)
+            leaf._check_integrity(path=full_path)
             return leaf.dequantize()
         if isinstance(leaf, FakeQuantized):
-            leaf._check_integrity(path=path)
+            leaf._check_integrity(path=full_path)
             if leaf.quantizer.spec.rounding == "stochastic":
                 if key is None:
-                    stochastic_paths.append(path)
+                    stochastic_paths.append(full_path)
                     return leaf
                 leaf_key: Array | None = derive_leaf_key(
                     key,
-                    path,
+                    full_path,
                     weight=leaf.weight,
                     layer_index=layer_index,
                     partition_axes=partition_axes,
@@ -117,7 +122,7 @@ def resolve(
             out_cd = normalize_float_dtype_name(leaf.compute_dtype)
             return leaf.quantizer(leaf.weight, key=leaf_key, out_dtype=out_cd)
         if isinstance(leaf, (StaticQuantizer, LearnedQuantizer)):
-            leaf._check_integrity(path=path)
+            leaf._check_integrity(path=full_path)
         return leaf
 
     resolved = map_tree_leaves(subtree, _resolve_leaf)
@@ -218,6 +223,25 @@ def strip(model: Any) -> Any:
     return map_tree_leaves(model, _strip_leaf)
 
 
+def with_compute_dtype(tree: Any, compute_dtype: DTypeLike) -> Any:
+    """Update ``compute_dtype`` on ``QArray`` and ``FakeQuantized`` nodes without recasting unquantized leaves."""
+    target_cd = normalize_float_dtype_name(compute_dtype)
+
+    def _update_leaf(
+        _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
+    ) -> Any:
+        if isinstance(leaf, (QArray, FakeQuantized)):
+            leaf._check_integrity(path=path)
+            if type(leaf.compute_dtype) is str and leaf.compute_dtype == target_cd:
+                return leaf
+            return replace(leaf, compute_dtype=target_cd)
+        if isinstance(leaf, (StaticQuantizer, LearnedQuantizer)):
+            leaf._check_integrity(path=path)
+        return leaf
+
+    return map_tree_leaves(tree, _update_leaf)
+
+
 def _reject_quantized_template_inputs(abstract_model: Any, *, fn_name: str) -> None:
     for _kp, path, leaf, _anc in iter_tree_leaves(abstract_model):
         if isinstance(leaf, (FakeQuantized, QArray)):
@@ -315,4 +339,5 @@ __all__ = [
     "prepared_template",
     "resolve",
     "strip",
+    "with_compute_dtype",
 ]

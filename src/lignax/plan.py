@@ -230,22 +230,42 @@ class And(_BasePredicate):
         return {"kind": "and", "predicates": [p.to_dict() for p in self.predicates]}
 
 
+def _is_exact_pattern(glob: str) -> bool:
+    return "*" not in glob and "?" not in glob and "[" not in glob
+
+
 @dataclass(frozen=True)
 class Or(_BasePredicate):
     """Logical disjunction over declarative leaf predicates."""
 
     _kind: ClassVar[str] = "or"
     predicates: tuple[LeafPredicate, ...]
+    _exact_paths: frozenset[str] = field(
+        init=False, repr=False, compare=False, hash=False
+    )
+    _fallback: tuple[LeafPredicate, ...] = field(
+        init=False, repr=False, compare=False, hash=False
+    )
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "predicates", _validate_predicates_seq(self.predicates, "Or")
-        )
+        preds = _validate_predicates_seq(self.predicates, "Or")
+        object.__setattr__(self, "predicates", preds)
+        exact: list[str] = []
+        fallback: list[LeafPredicate] = []
+        for p in preds:
+            if isinstance(p, Pattern) and _is_exact_pattern(p.glob):
+                exact.append(p.glob)
+            else:
+                fallback.append(p)
+        object.__setattr__(self, "_exact_paths", frozenset(exact))
+        object.__setattr__(self, "_fallback", tuple(fallback))
 
     def matches(
         self, path: str, shape: tuple[int, ...], ancestors: tuple[Any, ...]
     ) -> bool:
-        return any(p.matches(path, shape, ancestors) for p in self.predicates)
+        if path in self._exact_paths:
+            return True
+        return any(p.matches(path, shape, ancestors) for p in self._fallback)
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "or", "predicates": [p.to_dict() for p in self.predicates]}

@@ -4,6 +4,34 @@ All notable changes to Lignax are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Lignax adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-11
+
+### Added
+
+- **Pure-NumPy host packing & code validation (`lignax.packing` & top-level `lignax`):**
+  - `pack_values_host(values, fmt)` and `unpack_values_host(packed_values, fmt, pad_last, *, align_bytes=64)` for
+    zero-JAX-dispatch, bounded-memory (`<= 1x` extra host bytes on pack via a single reusable scratch buffer; single
+    64-byte-aligned output buffer on unpack) LSB-first sub-byte checkpoint I/O (bit-identical to device
+    `pack_values`/`unpack_values`), failing closed on non-zero trailing padding bits.
+  - `validate_codes_host(codes, fmt)` for pure-NumPy untrusted-code range validation across all bit widths (`2..16`) and
+    `CodebookFormat` tables (returning in $O(1)$ on `FloatFormat`, full-range integer formats, and 256-level `uint8`
+    codebooks, and rejecting dirty upper bits on narrow/odd sub-byte `ml_dtypes` and `uint4` codebooks).
+  - Re-exported `lignax.packing` alongside `pack_values_host`, `unpack_values_host`, and `validate_codes_host` in
+    `lignax.__all__` for PEP 561 typing compatibility.
+- **NF4 presets (`lignax.presets`):**
+  - Provisional `presets.make_nf4(block_size=64, *, two_level_scale=False)` and `presets.nf4` (`nf4` `CodebookFormat`
+    with single-level `float32` block scales or two-level `float8_e4m3fn` + `float32` tensor scales).
+- **Lifecycle, byte accounting, and plan matching (`lignax`):**
+  - `tree_nbytes(tree, *, packed=False)` computing physical byte sizes across `QArray` (matching `QArray.nbytes`
+    including `vmap`/`lax.scan`-stacked layers, with `values` sized for the requested `packed` state), `FakeQuantized`,
+    quantizer nodes, plain arrays, abstract `ShapeDtypeStruct` templates, and typed JAX PRNG keys.
+  - `resolve(..., prefix="")` prepending a canonical root-path prefix for per-submodule rematerialized stochastic key
+    derivation, `partition_axes` selectors, and error diagnostics.
+  - `with_compute_dtype(tree, compute_dtype)` updating `compute_dtype` across `QArray` and `FakeQuantized` leaves
+    without recasting unquantized floating arrays.
+  - Internal $O(1)$ `frozenset` exact-path fast-path in `Or` for literal `Pattern` children (preserving `QuantPlan`
+    JSON, equality, and hashing).
+
 ## [0.1.0] - 2026-12-09
 
 Initial public release of Lignax, a pure-JAX quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero runtime

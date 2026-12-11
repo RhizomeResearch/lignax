@@ -41,13 +41,15 @@ Lignax is structured into four acyclic layers with strict import order `Layer 1 
   `dequantize`, and integer-ALU IEEE-754 bit-manipulation emulation for FP8/FP4.
 - **Layer 2 — Storage and QAT PyTree Nodes (`Normative`):** Frozen `@dataclass(frozen=True, eq=False)` PyTree nodes
   (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) registered with `GetAttrKey`,
-  live native `ml_dtypes` storage with explicit checkpoint `pack()`/`unpack()`, pure-JAX 1-byte `ml_dtypes`
+  live native `ml_dtypes` storage with explicit checkpoint `pack()`/`unpack()`, pure-NumPy host packing and code
+  validation (`pack_values_host`, `unpack_values_host`, `validate_codes_host`), pure-JAX 1-byte `ml_dtypes`
   `deserialise_filter_spec`, `compute_dtype` preservation, and Whole-Node Integrity guards.
-- **Layer 3 — Plans, Lifecycle, Roles, and Telemetry (`Normative`):** Declarative `QuantPlan` rules compiled into
-  schema-versioned `PlanManifest` JSON (`compile_plan`, `extract_manifest`), single-pass `explain`, lifecycle transforms
-  (`prepare`, scoped `resolve`, `convert`, `strip`), pure-Python `Encoding.layout` templates (`converted_template`,
-  `prepared_template`, `storage_bits`), semantic `leaf_roles`/`roles` and partition-safe `trainable_mask`/`decay_mask`,
-  ULP-safe `clip_latent`, and JIT-safe `quantizer_health`/`quantization_snr`.
+- **Layer 3 — Plans, Lifecycle, Roles, and Telemetry (`Normative`):** Declarative `QuantPlan` rules (with $O(1)$
+  exact-path `Or` indexing) compiled into schema-versioned `PlanManifest` JSON (`compile_plan`, `extract_manifest`),
+  single-pass `explain`, lifecycle transforms (`prepare`, scoped `resolve` with `prefix=`, `convert`, `strip`,
+  `with_compute_dtype`), pure-Python `Encoding.layout` templates (`converted_template`, `prepared_template`,
+  `storage_bits`), semantic `leaf_roles`/`roles` and partition-safe `trainable_mask`/`decay_mask`, ULP-safe
+  `clip_latent`, and JIT-safe `quantizer_health`/`quantization_snr` plus `tree_nbytes`.
 - **Layer 4 — Export Seam and Additive Extensions (`Provisional`):** Flat unpacked `lignax.export_ops` lowering
   boundaries (`dequantize_linear`, `quantize_dequantize_linear`, `lowering_context`) and provisional extensions for
   `Block2D`, FP8 scale dtypes (`float8_e8m0fnu`, `float8_e4m3fn`), MXFP4/MXFP8/NVFP4 scaling, `CodebookFormat` (`nf4`),

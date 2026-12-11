@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
+import jax.tree_util as jtu
+import numpy as np
 
 from lignax import numerics
+from lignax.formats import compute_pad_last, lanes_per_byte
 from lignax.paths import _is_real_float_leaf, iter_tree_leaves, map_tree_leaves
 from lignax.qarray import QArray
 from lignax.quantizer import (
@@ -468,8 +471,65 @@ def quantization_snr(float_model: Any, q_model: Any) -> dict[str, dict[str, Arra
     return results
 
 
+def _leaf_array_nbytes(leaf: Any) -> int:
+    if not isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct, np.ndarray, np.generic)):
+        return 0
+    if jax.dtypes.issubdtype(leaf.dtype, jax.dtypes.prng_key):
+        if isinstance(leaf, jax.Array):
+            return int(leaf.nbytes)
+        kd = jax.eval_shape(jax.random.key_data, leaf)
+        return math.prod(kd.shape) * np.dtype(kd.dtype).itemsize
+    shape = () if isinstance(leaf, np.generic) else tuple(leaf.shape)
+    return math.prod(shape) * np.dtype(leaf.dtype).itemsize
+
+
+def _qarray_nbytes(leaf: QArray, *, packed: bool) -> int:
+    fmt = leaf.encoding.format
+    logical_shape = leaf.logical_shape
+    effective_packed = bool(packed and len(logical_shape) > 0 and fmt.bits <= 4)
+    if effective_packed == leaf.packed:
+        values_nbytes = _leaf_array_nbytes(leaf.values)
+    elif effective_packed:
+        lanes = lanes_per_byte(fmt.bits)
+        pad_last = compute_pad_last(logical_shape[-1], fmt.bits)
+        packed_last = (logical_shape[-1] + pad_last) // lanes
+        values_nbytes = math.prod((*logical_shape[:-1], packed_last))
+    else:
+        values_nbytes = math.prod(logical_shape) * jnp.dtype(fmt.native_dtype).itemsize
+    total = values_nbytes + _leaf_array_nbytes(leaf.scale)
+    if not leaf.encoding.scales[0].symmetric:
+        total += _leaf_array_nbytes(leaf.zero_point)
+    if len(leaf.encoding.scales) == 2:
+        total += _leaf_array_nbytes(leaf.global_scale)
+    return total
+
+
+def tree_nbytes(tree: Any, *, packed: bool = False) -> int:
+    """Return total physical byte size across ``QArray``, ``FakeQuantized``, and plain array leaves."""
+    if type(packed) is not bool:
+        msg = f"packed must be a bool, got {packed!r}"
+        raise ValueError(msg)
+
+    total = 0
+    for _kp, path, leaf, _anc in iter_tree_leaves(tree):
+        if isinstance(leaf, QArray):
+            leaf._check_integrity(path=path)
+            total += _qarray_nbytes(leaf, packed=packed)
+            continue
+        if isinstance(leaf, (FakeQuantized, StaticQuantizer, LearnedQuantizer)):
+            leaf._check_integrity(path=path)
+            for child in jtu.tree_leaves(leaf):
+                total += _leaf_array_nbytes(child)
+            continue
+        if isinstance(leaf, DynamicQuantizer):
+            continue
+        total += _leaf_array_nbytes(leaf)
+    return total
+
+
 __all__ = [
     "clip_latent",
     "quantization_snr",
     "quantizer_health",
+    "tree_nbytes",
 ]

@@ -61,6 +61,10 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `presets.nvfp4` *(Provisional)* — `fp4_e2m1fn`, `Block(-1, 16)` (`float8_e4m3fn`) + `Tensor()` (`float32`), `absmax`.
 - `presets.nvfp4_2d` *(Provisional)* — `fp4_e2m1fn`, `Block2D((-2, -1), (16, 16))` (`float8_e4m3fn`) + `Tensor()`
   (`float32`), `absmax`.
+- `presets.make_nf4(block_size=64, *, two_level_scale=False) -> QSpec` *(Provisional)* — Build an `nf4` `QSpec` with
+  single-level `float32` block scales or two-level `(Block(-1, block_size), "float8_e4m3fn")` + `(Tensor(), "float32")`
+  scales (`absmax`, `nearest`, `ste_clipped`, `eps=1e-7`).
+- `presets.nf4` *(Provisional)* — Default `make_nf4()` (`Block(-1, 64)`, single-level `float32`).
 
 ## Rounding, Gradients, and Array Numerics
 
@@ -86,6 +90,13 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   - `.pack() -> QArray`, `.unpack() -> QArray` (idempotent sub-byte `uint8` packing on axis `-1`)
   - `.dequantize(dtype=None) -> Array` (auto-unpacks, applies `stop_gradient` to all leaves)
 - `pack_tree(model)` / `unpack_tree(model)` — Pack or unpack every `QArray` leaf in a PyTree.
+- `pack_values_host(values, fmt) -> tuple[np.ndarray, bool, int]` *(also `lignax.packing.pack_values_host`)* —
+  Pure-NumPy LSB-first sub-byte host packer with zero JAX calls.
+- `unpack_values_host(packed_values, fmt, pad_last, *, align_bytes=64) -> np.ndarray` *(also
+  `lignax.packing.unpack_values_host`)* — Pure-NumPy `align_bytes`-aligned sub-byte host unpacker checking zero trailing
+  padding bits and delegating code bounds checks to `validate_codes_host`.
+- `validate_codes_host(codes, fmt) -> None` *(also `lignax.packing.validate_codes_host`)* — Pure-NumPy untrusted-code
+  bounds validator across all bit widths `2..16` and `CodebookFormat` tables.
 - `validate_sharding(tree, shardings, *, mesh=None) -> None` — Host-side check rejecting unsafe axis `-1` sharding on
   packed `QArray`s.
 - `deserialise_filter_spec(f, x, *, fallback=None)` — Pure-JAX `.npy` deserializer supporting all eight 1-byte
@@ -123,11 +134,13 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 ## Lifecycle and Templates
 
 - `prepare(model, plan, *, compute_dtype=None)` — Wrap matched float leaves in `FakeQuantized` nodes.
-- `resolve(subtree, *, key=None, layer_index=None, partition_axes=None)` — Materialize floating weights for
-  `FakeQuantized` and `QArray` leaves in `subtree`.
+- `resolve(subtree, *, key=None, layer_index=None, partition_axes=None, prefix="")` — Materialize floating weights for
+  `FakeQuantized` and `QArray` leaves in `subtree` (prepending `prefix` to canonical paths when set).
 - `convert(model, *, key=None, layer_index=None, partition_axes=None)` — Freeze `FakeQuantized` nodes into live unpacked
   `QArray` leaves.
 - `strip(model)` — Unwrap `FakeQuantized` nodes to exact latent weights (raises `TypeError` on `QArray`).
+- `with_compute_dtype(tree, compute_dtype)` — Update `compute_dtype` on `QArray` and `FakeQuantized` nodes without
+  recasting unquantized floating leaves.
 - `prepared_template(abstract_model, plan, *, compute_dtype=None)` — Zero-allocation abstract `FakeQuantized` template.
 - `converted_template(abstract_model, manifest, *, packed=False)` — Zero-allocation pure-Python abstract `QArray`
   template.
@@ -147,6 +160,9 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `quantizer_health(model) -> dict[str, Any]` — Pure-JAX JIT-safe global and per-leaf quantizer health metrics.
 - `quantization_snr(float_model, q_model) -> dict[str, dict[str, Array]]` — Per-leaf float32 `sqnr_db` and
   `rel_l2_error`.
+- `tree_nbytes(tree, *, packed=False) -> int` — Total physical byte size across `QArray` (sizing `values` for the
+  requested `packed` state and counting actual stored scales, including `vmap`/`lax.scan`-stacked layers),
+  `FakeQuantized`, quantizer nodes, plain arrays, abstract `ShapeDtypeStruct` templates, and typed JAX PRNG keys.
 
 ## Export Lowering (`lignax.export_ops`) *(Provisional)*
 

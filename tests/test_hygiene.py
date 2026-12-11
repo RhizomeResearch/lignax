@@ -27,20 +27,28 @@ from lignax import (
     Tensor,
     absmax,
     clip_latent,
+    compile_plan,
     convert,
+    converted_template,
     extract_manifest,
     fixed,
     formats,
     learned,
+    minmax,
+    pack_tree,
     per_channel_linear,
     prepare,
+    prepared_template,
     presets,
     quantization_snr,
     quantize,
     quantizer_health,
     resolve,
+    storage_bits,
     strip,
     trainable_mask,
+    tree_nbytes,
+    with_compute_dtype,
 )
 
 
@@ -60,9 +68,11 @@ class TestWholeNodeIntegrityAndLifecyclePrecision:
             ("resolve", lambda: resolve(params)),
             ("convert", lambda: convert(params)),
             ("strip", lambda: strip(params)),
+            ("with_compute_dtype", lambda: with_compute_dtype(params, "float32")),
             ("clip_latent", lambda: clip_latent(params)),
             ("quantizer_health", lambda: quantizer_health(params)),
             ("quantization_snr", lambda: quantization_snr(model, params)),
+            ("tree_nbytes", lambda: tree_nbytes(params)),
             ("extract_manifest", lambda: extract_manifest(params)),
         ]:
             with pytest.raises(PartitionedNodeError) as exc_info:
@@ -78,6 +88,10 @@ class TestWholeNodeIntegrityAndLifecyclePrecision:
             extract_manifest(q_params)
         assert q_exc.value.node_type == "QArray"
         assert "values" in q_exc.value.missing_fields
+        with pytest.raises(PartitionedNodeError) as q_nbytes_exc:
+            tree_nbytes(q_params)
+        assert q_nbytes_exc.value.node_type == "QArray"
+        assert q_nbytes_exc.value.path == "weight"
 
         # Combined model succeeds cleanly (symmetric zero_point=None and single-level global_scale=None are accepted)
         combined = combine_tree_with_none(params, static)
@@ -560,5 +574,167 @@ class TestTelemetryAndSNR:
                 {"w": jnp.ones((4, 16), dtype=jnp.float32)}, {"w": q_model["w"]}
             )
 
-        # Smoke-check top-level lignax.__version__
-        assert isinstance(lignax.__version__, str) and len(lignax.__version__) > 0
+        # Smoke-check top-level lignax.__version__ and v0.1.1 public exports
+        assert lignax.__version__ == "0.1.1"
+        for sym in (
+            "packing",
+            "pack_values_host",
+            "unpack_values_host",
+            "validate_codes_host",
+            "tree_nbytes",
+            "with_compute_dtype",
+        ):
+            assert sym in lignax.__all__
+            assert hasattr(lignax, sym)
+        assert lignax.packing.pack_values_host is lignax.pack_values_host
+        assert lignax.packing.unpack_values_host is lignax.unpack_values_host
+        assert lignax.packing.validate_codes_host is lignax.validate_codes_host
+        assert "pack_values" not in lignax.__all__
+        assert "unpack_values" not in lignax.__all__
+
+    def test_tree_nbytes_qarray_fake_quantized_templates_and_prng_keys(self) -> None:
+        w_f32 = jnp.ones((8, 16), dtype=jnp.float32)
+        b_bf16 = jnp.zeros((8,), dtype=jnp.bfloat16)
+        q_i4 = quantize(w_f32, presets.make_nf4(block_size=8))
+        q_i4_packed = pack_tree(q_i4)
+
+        # QArray unpacked vs packed: packed=False/True consistently match unpacked/packed QArray.nbytes
+        unpacked_expected = storage_bits(q_i4.encoding, (8, 16), packed=False) // 8
+        packed_expected = storage_bits(q_i4.encoding, (8, 16), packed=True) // 8
+        assert packed_expected < unpacked_expected
+        assert tree_nbytes(q_i4, packed=False) == unpacked_expected == q_i4.nbytes
+        assert tree_nbytes(q_i4, packed=True) == packed_expected == q_i4_packed.nbytes
+        assert (
+            tree_nbytes(q_i4_packed, packed=False) == unpacked_expected == q_i4.nbytes
+        )
+        assert (
+            tree_nbytes(q_i4_packed, packed=True)
+            == packed_expected
+            == q_i4_packed.nbytes
+        )
+
+        # Asymmetric QArray (zero_point present) and vmap/scan-stacked QArrays (including Tensor() scales & 0-length batch)
+        asym_spec = QSpec(
+            Encoding(
+                formats.get("uint4"),
+                (ScaleLevel(per_channel_linear(), "float32", False),),
+            ),
+            minmax,
+        )
+        q_asym = quantize(w_f32, asym_spec)
+        q_asym_packed = pack_tree(q_asym)
+        assert tree_nbytes(q_asym, packed=False) == q_asym.nbytes
+        assert tree_nbytes(q_asym, packed=True) == q_asym_packed.nbytes
+        assert tree_nbytes(q_asym_packed, packed=False) == q_asym.nbytes
+
+        xs_stacked = jnp.ones((12, 16, 16), dtype=jnp.float32)
+        xs_empty_batch = jnp.ones((0, 16, 16), dtype=jnp.float32)
+        for stacked_spec in (
+            presets.make_nf4(block_size=16, two_level_scale=True),
+            presets.nvfp4,
+            presets.a8_per_tensor,
+        ):
+            q_stack = jax.vmap(lambda x, s=stacked_spec: quantize(x, s))(xs_stacked)
+            q_stack_packed = pack_tree(q_stack)
+            assert tree_nbytes(q_stack, packed=False) == q_stack.nbytes
+            assert tree_nbytes(q_stack, packed=True) == q_stack_packed.nbytes
+            assert tree_nbytes(q_stack_packed, packed=False) == q_stack.nbytes
+            assert tree_nbytes(q_stack_packed, packed=True) == q_stack_packed.nbytes
+
+            q_zero = jax.vmap(lambda x, s=stacked_spec: quantize(x, s))(xs_empty_batch)
+            q_zero_packed = pack_tree(q_zero)
+            assert tree_nbytes(q_zero, packed=False) == 0 == q_zero.nbytes
+            assert tree_nbytes(q_zero, packed=True) == 0 == q_zero_packed.nbytes
+            assert tree_nbytes(q_zero_packed, packed=False) == 0
+
+        # Odd trailing dimensions (pad_last > 0) and 0D scalar sub-byte QArray boundary cases
+        w_odd = jnp.ones((4, 5), dtype=jnp.float32)
+        for odd_fmt in ("int4_narrow", "int2"):
+            odd_spec = QSpec(
+                Encoding(
+                    formats.get(odd_fmt),
+                    (ScaleLevel(per_channel_linear(), "float32", True),),
+                ),
+                absmax,
+            )
+            q_odd = quantize(w_odd, odd_spec)
+            q_odd_packed = pack_tree(q_odd)
+            assert q_odd_packed.pad_last > 0
+            assert tree_nbytes(q_odd, packed=False) == q_odd.nbytes
+            assert tree_nbytes(q_odd, packed=True) == q_odd_packed.nbytes
+            assert tree_nbytes(q_odd_packed, packed=False) == q_odd.nbytes
+            assert tree_nbytes(q_odd_packed, packed=True) == q_odd_packed.nbytes
+
+        spec_0d = QSpec(
+            Encoding(formats.get("int4"), (ScaleLevel(Tensor(), "float32", True),)),
+            absmax,
+        )
+        q_0d = quantize(jnp.float32(1.5), spec_0d)
+        assert tree_nbytes(q_0d, packed=False) == q_0d.nbytes == 5
+        assert tree_nbytes(q_0d, packed=True) == q_0d.nbytes == 5
+
+        # Mixed tree: QArray + FakeQuantized (Learned, Dynamic, Static) + standalone quantizers + arrays + PRNG keys + scalars
+        lq = LearnedQuantizer.init(presets.w4_per_channel, w_f32)
+        sq = StaticQuantizer.from_parts(
+            jnp.ones((8, 1), dtype=jnp.float32),
+            QSpec(presets.w8_per_channel.encoding, fixed),
+            target_shape=(8, 16),
+        )
+        dq = DynamicQuantizer(presets.w8_per_channel)
+        k_concrete = jax.random.key(0)
+        k_abstract = jax.ShapeDtypeStruct((3,), k_concrete.dtype)
+        np_arr = np.zeros((4, 2), dtype=np.int16)
+        np_scalar = np.float64(1.5)
+        mixed = {
+            "q": q_i4,
+            "fq_learned": FakeQuantized(w_f32, lq, "bfloat16"),
+            "fq_dyn": FakeQuantized(w_f32, dq, "float32"),
+            "sq": sq,
+            "dq": dq,
+            "bias": b_bf16,
+            "np_arr": np_arr,
+            "np_scalar": np_scalar,
+            "key": k_concrete,
+            "abs_key": k_abstract,
+            "ignored_none": None,
+            "ignored_py": (1, 2.5, True, "meta"),
+        }
+        expected_non_q = (
+            (8 * 16 * 4 + 8 * 4 + 8 * 4)  # fq_learned: weight + base_scale + raw_scale
+            + (8 * 16 * 4)  # fq_dyn: weight
+            + (8 * 4)  # sq: scale
+            + (8 * 2)  # bias bf16
+            + (4 * 2 * 2)  # np_arr int16
+            + 8  # np_scalar float64
+            + int(k_concrete.nbytes)
+            + 3 * int(k_concrete.nbytes)
+        )
+        assert tree_nbytes(mixed, packed=False) == unpacked_expected + expected_non_q
+        assert tree_nbytes(mixed, packed=True) == packed_expected + expected_non_q
+
+        # Abstract templates (converted_template & prepared_template)
+        abs_model = {
+            "w": jax.ShapeDtypeStruct((8, 16), jnp.float32),
+            "b": jax.ShapeDtypeStruct((8,), jnp.float32),
+        }
+        plan = QuantPlan([Rule(pattern="w", spec=presets.w4_per_channel)])
+        manifest = compile_plan(abs_model, plan, compute_dtype="bfloat16")
+        c_tmpl = converted_template(abs_model, manifest, packed=False)
+        c_tmpl_packed = converted_template(abs_model, manifest, packed=True)
+        w_unpacked = (
+            storage_bits(manifest.entries["w"].encoding, (8, 16), packed=False) // 8
+        )
+        w_packed = (
+            storage_bits(manifest.entries["w"].encoding, (8, 16), packed=True) // 8
+        )
+        assert tree_nbytes(c_tmpl, packed=False) == w_unpacked + 8 * 4
+        assert tree_nbytes(c_tmpl, packed=True) == w_packed + 8 * 4
+        assert tree_nbytes(c_tmpl_packed, packed=False) == w_unpacked + 8 * 4
+        assert tree_nbytes(c_tmpl_packed, packed=True) == w_packed + 8 * 4
+
+        p_tmpl = prepared_template(abs_model, plan, compute_dtype="bfloat16")
+        assert tree_nbytes(p_tmpl) == (8 * 16 * 4 + 8 * 4 + 8 * 4) + 8 * 4
+
+        # Non-bool packed rejected
+        with pytest.raises(ValueError, match="packed must be a bool"):
+            tree_nbytes(q_i4, packed=1)  # ty: ignore[invalid-argument-type]

@@ -19,25 +19,27 @@ test in `tests/test_export_ops.py`):
 1. `spec.py` (Layer 1 + Layer 4.2 `Provisional` extensions) — negative-from-right granularities (`Tensor`, `Channel`,
    `Block`, `Block2D`), blocked-view shape math, `ScaleLevel`, `Encoding`, pure-Python `Encoding.layout`,
    `storage_bits`, range descriptors, `QSpec`, and exact-type `aux_data` validation. Executes zero JAX array operations.
-1. `presets.py` and `numerics.py` (Layer 1 + Layer 4.2 `Provisional` extensions) — built-in `QSpec` presets; pure
-   float32 `representable_range`, dynamic `absmax`/`minmax`/MX/NVFP4 scale estimation, `fake_quant`, `quantize_raw`, and
-   `dequantize`. Neither imports `export_ops` or Layer 2.
+1. `presets.py` and `numerics.py` (Layer 1 + Layer 4.2 `Provisional` extensions) — built-in `QSpec` presets (including
+   provisional `make_nf4`/`nf4`); pure float32 `representable_range`, dynamic `absmax`/`minmax`/MX/NVFP4 scale
+   estimation, `fake_quant`, `quantize_raw`, and `dequantize`. Neither imports `export_ops` or Layer 2.
 1. `export_ops.py` (Layer 4.1 `Provisional`, Import Slot 1.5) — flat unpacked `dequantize_linear`,
    `quantize_dequantize_linear`, thread-safe `ContextVar` `lowering_context`, `MIN_ONNX_OPSET`, and ONNX-canonical shape
    helpers.
-1. `packing.py` (Layer 2, `Normative`) — LSB-first last-axis `uint8` sub-byte lane codec and pure-JAX 1-byte `ml_dtypes`
-   `deserialise_filter_spec`.
+1. `packing.py` (Layer 2, `Normative`) — LSB-first last-axis `uint8` sub-byte lane codecs (device `pack_values` /
+   `unpack_values` and pure-NumPy host `pack_values_host` / `unpack_values_host` / `validate_codes_host`) and pure-JAX
+   1-byte `ml_dtypes` `deserialise_filter_spec`.
 1. `qarray.py` and `quantizer.py` (Layer 2, `Normative`) — `QArray`, `quantize`, `pack_tree`/`unpack_tree`, host-side
    `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`, `FakeQuantized`.
 1. `paths.py` (Layer 3, `Normative`) — Meristax-aligned escaped dot-path codec, segment-aware glob matching,
    single-level recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
-1. `plan.py`, `roles.py`, and `hygiene.py` (Layer 3, `Normative`) — `QuantPlan`, declarative predicates, `PlanManifest`
-   JSON and canonical sha256 fingerprints, `explain`, `compile_plan`, `extract_manifest`, `verify_plan_compatibility`,
-   `apply_plan`; `leaf_roles`/`roles`/`trainable_mask`/`decay_mask`; `clip_latent`, `quantizer_health`,
-   `quantization_snr`.
-1. `lifecycle.py` (Layer 3, `Normative`) — `prepare`, scoped `resolve`, `convert`, strict `strip`, pure-Python
-   `converted_template`, and locally memoized `prepared_template`.
-1. `__init__.py` — top-level public exports and `__version__`.
+1. `plan.py`, `roles.py`, and `hygiene.py` (Layer 3, `Normative`) — `QuantPlan`, declarative predicates (with $O(1)$
+   exact-path `Or` indexing), `PlanManifest` JSON and canonical sha256 fingerprints, `explain`, `compile_plan`,
+   `extract_manifest`, `verify_plan_compatibility`, `apply_plan`; `leaf_roles`/`roles`/`trainable_mask`/`decay_mask`;
+   `clip_latent`, `quantizer_health`, `quantization_snr`, `tree_nbytes`.
+1. `lifecycle.py` (Layer 3, `Normative`) — `prepare`, scoped `resolve` (with `prefix=`), `convert`, strict `strip`,
+   `with_compute_dtype`, pure-Python `converted_template`, and locally memoized `prepared_template`.
+1. `__init__.py` — top-level public exports (including `packing`, `pack_values_host`, `unpack_values_host`,
+   `validate_codes_host`, `tree_nbytes`, `with_compute_dtype`) and `__version__`.
 
 Stability tiers are orthogonal to import order: Layers 1–3 are `Normative` (frozen schemas and wire contracts), while
 `export_ops.py` (Layer 4.1) and the microscaling/codebook/odd-width extensions on `Encoding.scales` and `Format` (Layer

@@ -65,6 +65,30 @@ Packing details:
 - **Auto-unpack on dequantize:** `q.dequantize()` automatically unpacks if `q.packed` is `True`, though keeping live
   models unpacked avoids redundant bit-unpacking work on every forward pass.
 
+### Pure-NumPy Host Packing & Untrusted-Code Validation
+
+For streamed checkpoint I/O (such as `safetensors`) that must stay on host RAM without staging onto GPU 0 or triggering
+per-shape XLA compilation, use the pure-NumPy host codecs exported from `lignax` and `lignax.packing`:
+
+```python
+import numpy as np
+import lignax
+
+packed_u8, did_pack, pad_last = lignax.pack_values_host(values_np, fmt)
+unpacked_np = lignax.unpack_values_host(packed_u8, fmt, pad_last, align_bytes=64)
+lignax.validate_codes_host(unpacked_np, fmt)  # standalone bounds check across bit widths 2..16
+```
+
+- `pack_values_host` and `unpack_values_host` use the exact same last-axis LSB-first layout as `pack_tree`/`unpack_tree`
+  with zero JAX device calls and zero `int32` widening.
+- `unpack_values_host(..., align_bytes=64)` returns a single 64-byte-aligned C-contiguous NumPy array ready for
+  zero-copy CPU `jax.device_put(..., may_alias=True)`, fails closed (`ValueError`) on non-zero trailing `pad_last` bits,
+  and delegates decoded code-range checks to `validate_codes_host`.
+- `validate_codes_host` validates untrusted host `np.ndarray` codes across all bit widths `2..16` (failing closed on
+  narrow/odd `IntFormat` bounds, dirty upper bits on narrow/odd sub-byte `ml_dtypes`, and `CodebookFormat` indices
+  outside `[0, len(fmt.levels) - 1]`), returning in $O(1)$ on `FloatFormat`, full-range integer formats, and 256-level
+  `uint8` codebooks.
+
 ## Sharding Validation
 
 When sharding packed `QArray`s with `shard_map` or `NamedSharding`, splitting a packed tensor along axis `-1` can split

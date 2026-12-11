@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 
-from lignax import export_ops, formats, presets
+from lignax import export_ops, formats, packing, presets
 from lignax.errors import (
     LignaxError,
     PartitionedNodeError,
@@ -20,6 +20,7 @@ from lignax.hygiene import (
     clip_latent,
     quantization_snr,
     quantizer_health,
+    tree_nbytes,
 )
 from lignax.lifecycle import (
     convert,
@@ -28,13 +29,19 @@ from lignax.lifecycle import (
     prepared_template,
     resolve,
     strip,
+    with_compute_dtype,
 )
 from lignax.numerics import (
     dequantize,
     fake_quant,
     representable_range,
 )
-from lignax.packing import deserialise_filter_spec
+from lignax.packing import (
+    deserialise_filter_spec,
+    pack_values_host,
+    unpack_values_host,
+    validate_codes_host,
+)
 from lignax.plan import (
     And,
     ManifestEntry,
@@ -168,6 +175,8 @@ __all__ = [
     "learned",
     "minmax",
     "pack_tree",
+    "pack_values_host",
+    "packing",
     "per_channel_conv2d",
     "per_channel_linear",
     "per_token",
@@ -186,7 +195,11 @@ __all__ = [
     "storage_bits",
     "strip",
     "trainable_mask",
+    "tree_nbytes",
     "unpack_tree",
+    "unpack_values_host",
+    "validate_codes_host",
     "validate_sharding",
     "verify_plan_compatibility",
+    "with_compute_dtype",
 ]

@@ -121,8 +121,11 @@ raw_weights = lignax.strip(qat_model)
 | `presets.mxfp8`          | `fp8_e4m3fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Provisional |
 | `presets.nvfp4`          | `fp4_e2m1fn`  | `Block(-1, 16)` + `Tensor()`               | `float8_e4m3fn` + `float32` | `absmax`    | Provisional |
 | `presets.nvfp4_2d`       | `fp4_e2m1fn`  | `Block2D((-2, -1), (16, 16))` + `Tensor()` | `float8_e4m3fn` + `float32` | `absmax`    | Provisional |
+| `presets.nf4`            | `nf4`         | `Block(-1, 64)`                            | `float32`                   | `absmax`    | Provisional |
 
-All presets use `rounding="nearest"`, `estimator=ste_clipped`, `eps=1e-7`, and symmetric scaling.
+Use `presets.make_nf4(block_size=64, *, two_level_scale=False)` to customize the NF4 block size or enable two-level
+`float8_e4m3fn` block scales + `float32` tensor scales. All presets use `rounding="nearest"`, `estimator=ste_clipped`,
+`eps=1e-7`, and symmetric scaling.
 
 ## Next Steps
 
