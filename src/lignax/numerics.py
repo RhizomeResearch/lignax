@@ -509,6 +509,10 @@ def quantize_raw(
         eff_scale = scale_view if gs_view is None else scale_view * gs_view
         v = x_view / eff_scale
 
+    if isinstance(fmt, formats.CodebookFormat):
+        codes = fmt._encode_scaled(v, spec.rounding, key)
+        return codes.reshape(x.shape), scale, None, global_scale
+
     if zp_view is None:
         q_f32 = fmt.quantize_elements(v, spec.rounding, key)
         if not fmt.is_floating:

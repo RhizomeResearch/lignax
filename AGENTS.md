@@ -1,5 +1,10 @@
 # AGENTS.md
 
+## GPU verification
+
+- Inspect compiled temporary bytes as well as latency for codebook searches. A batched `searchsorted` can allocate
+  several full-size index buffers even when the codebook has only 16 entries.
+
 ## Specs and Contracts
 
 - Authoritative specs live under `docs/designs/` and are indexed in `docs/designs/SITEMAP.md`.

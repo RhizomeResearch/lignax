@@ -87,6 +87,40 @@ def _custom_top_level_estimator(
     return x_f32
 
 
+@pytest.mark.parametrize("rounding", ["nearest", "floor", "stochastic"])
+def test_codebook_codes_preserve_rounding_ties_and_nan(rounding):
+    fmt = formats.CodebookFormat("odd", (-3.0, -1.0, 1.0, 2.0, 4.0))
+    spec = QSpec(
+        Encoding(fmt, (ScaleLevel(Tensor(), "float32", True),)),
+        fixed,
+        rounding=rounding,
+    )
+    x = jnp.array([-jnp.inf, -3.0, -2.0, 0.0, 1.5, 3.0, 4.0, jnp.inf, jnp.nan])
+    key = jax.random.key(42) if rounding == "stochastic" else None
+
+    def encode(v):
+        return quantize_raw(v, spec, scale=jnp.array(1.0), key=key)[0].astype(jnp.int32)
+
+    if rounding == "nearest":
+        expected = [0, 0, 0, 2, 2, 4, 4, 4, 2]
+    elif rounding == "floor":
+        expected = [0, 0, 0, 1, 2, 3, 4, 4, 2]
+    else:
+        draws = np.asarray(jax.random.uniform(key, x.shape))
+        expected = [
+            0,
+            0,
+            int(draws[2] < 0.5),
+            1 + int(draws[3] < 0.5),
+            2 + int(draws[4] < 0.5),
+            3 + int(draws[5] < 0.5),
+            4,
+            4,
+            2,
+        ]
+    np.testing.assert_array_equal(jax.jit(encode)(x), expected)
+
+
 class TestOnnxParityAndLayer1Equivalence:
     @pytest.mark.parametrize(
         "fmt_name",

@@ -414,10 +414,14 @@ class CodebookFormat:
         self, x: Array, lvls: Array, rounding: str, key: Array | None
     ) -> Array:
         x_clamped = _hard_clip(x, lvls[0], lvls[-1])
-        hi_idx = jnp.clip(
-            jnp.searchsorted(lvls, x_clamped, side="right"), 1, len(self.levels) - 1
-        )
-        lo_idx = hi_idx - 1
+        # Search the small static table in registers. A batched searchsorted
+        # scan materializes full-sized index buffers between iterations.
+        last = len(self.levels) - 1
+        lo_idx = jnp.zeros((), dtype=jnp.int32)
+        for bit in reversed(range((last - 1).bit_length())):
+            candidate = jnp.minimum(lo_idx + (1 << bit), last - 1)
+            lo_idx = jnp.where(x_clamped >= lvls[candidate], candidate, lo_idx)
+        hi_idx = lo_idx + 1
         lo_val = lvls[lo_idx]
         hi_val = lvls[hi_idx]
 
@@ -451,12 +455,22 @@ class CodebookFormat:
         q = jnp.where(jnp.isnan(x), x, q)
         return _canonicalize_zero_f32(q)
 
-    def encode(self, q_float32: Array) -> Array:
-        x = q_float32.astype(jnp.float32)
-        x = jnp.where(jnp.isnan(x), jnp.float32(0.0), x)
+    def _encode_scaled(self, x: Array, rounding: str, key: Array | None) -> Array:
         lvls = jnp.asarray(self.levels, dtype=jnp.float32)
-        idx = self._quantize_to_indices(x, lvls, "nearest", None)
+        # NaNs encode to the nearest representation of zero under every policy,
+        # including codebooks without an exact zero.
+        if rounding == "nearest":
+            x = jnp.where(jnp.isnan(x), jnp.float32(0.0), x)
+        idx = self._quantize_to_indices(x, lvls, rounding, key)
+        if rounding != "nearest":
+            zero = self._quantize_to_indices(
+                jnp.asarray(0.0, jnp.float32), lvls, "nearest", None
+            )
+            idx = jnp.where(jnp.isnan(x), zero, idx)
         return idx.astype(jnp.dtype(self.native_dtype))
+
+    def encode(self, q_float32: Array) -> Array:
+        return self._encode_scaled(q_float32.astype(jnp.float32), "nearest", None)
 
     def decode(self, codes: Array) -> Array:
         lvls = jnp.asarray(self.levels, dtype=jnp.float32)
