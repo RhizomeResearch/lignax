@@ -1,8 +1,8 @@
 # Design 01: Lignax Core Spine
 
 - **Author:** clementpoiret
-- **Status:** Approved
-- **Date:** 2026-12-11
+- **Status:** Shipped (`v0.1.1`)
+- **Date:** 2026-12-12
 
 ______________________________________________________________________
 
@@ -166,10 +166,12 @@ libraries:
   configured with a separate no-decay learning rate group for `"quant.scale"`.
 - **When:** The user runs `explain(model, plan)` to audit rule coverage and bit budgets, calls
   `qat_model = prepare(model, plan, compute_dtype="bfloat16")`, partitions trainable vs. non-trainable leaves via
-  `trainable_mask(qat_model)`, computes `decay_mask(params)` on the partitioned trainable slice (or uses Meristax's
-  foreign-node hook over `leaf_roles`), calls `resolve(model, key=step_key)` inside the jitted `loss_fn`, applies
-  `clip_latent(combined_model)` in Auxinax's post-update hook, logs `quantizer_health(combined_model)` inside `jit`, and
-  finishes with `q_model = convert(combined_model)`.
+  `trainable_mask(qat_model)`, computes `decay_mask(params)` on the partitioned trainable slice (or uses Meristax's lazy
+  `leaf_roles` delegation), calls `resolve(model, key=step_key)` inside the jitted `loss_fn`, binds feasibility
+  projection through Auxinax's `OptimizerBundle.project_params_fn: Trainable -> Trainable` (via Auxinax Spec `02`'s
+  `make_trainable_clip_latent` wrapping `clip_latent` without retaining `plan.frozen`, or calls
+  `clip_latent(combined_model)` directly in standalone JAX/Equinox loops), logs `quantizer_health(combined_model)`
+  inside `jit`, and finishes with `q_model = convert(combined_model)`.
 - **Then:**
   - `explain` catches dead rules and all non-divisible block shapes in one pass before training starts.
   - Auxinax's plan fingerprinter accepts every `FakeQuantized` and `Quantizer` node with zero `TypeError`s; rank `>= 2`
@@ -184,11 +186,13 @@ libraries:
 - **Given:** A converted model containing `int4` and `float8_e4m3fn` (or `float8_e5m2`) `QArray` leaves with
   `compute_dtype="bfloat16"`, and its `PlanManifest` (`"schema_version": 1`, `"sha256:..."` fingerprint,
   `logical_shape`, and `compute_dtype`, produced by `compile_plan` or `extract_manifest`).
-- **When:** Meristax calls `pack_tree` on sub-byte `QArray`s before `eqx.tree_serialise_leaves`, writes the
-  `PlanManifest` JSON and fingerprint into `metadata.json`, and later reloads the checkpoint into a freshly constructed
-  default-float32 abstract model (`jax.eval_shape` / `ShapeDtypeStruct`) by running
-  `verify_plan_compatibility(abstract_model, expected_manifest, checkpoint_manifest=checkpoint_manifest)`, building
-  `converted_template(abstract_model, expected_manifest, packed=True)`, deserializing via
+- **When:** Meristax persists Design 02/03 `safetensors` checkpoints with `config.json["quantization"]` (recording the
+  `PlanManifest` JSON and `manifest.fingerprint()`), streaming sub-byte packing/unpacking and code validation on host
+  via pure-NumPy `lignax.packing.{pack_values_host, unpack_values_host, validate_codes_host}` into an abstract model
+  template; standalone Equinox callers using `eqx.tree_serialise_leaves` similarly call `pack_tree` on sub-byte
+  `QArray`s before saving, and reload into a default-float32 abstract model (`jax.eval_shape` / `ShapeDtypeStruct`) by
+  running `verify_plan_compatibility(abstract_model, expected_manifest, checkpoint_manifest=checkpoint_manifest)`,
+  building `converted_template(abstract_model, expected_manifest, packed=True)`, deserializing via
   `lignax.deserialise_filter_spec`, and calling `unpack_tree`.
 - **Then:**
   - Sub-byte weights persist at packed 2x–4x reduced raw byte size without `<V1` load failures; 1-byte FP8 `QArray`
@@ -261,7 +265,7 @@ import order):
 +-----------------------------------------------------------------------------+
 | External Consumers                                                          |
 |  Meristax (models, activation sites, PEFT, checkpoints, ONNX profiles)      |
-|  Auxinax (optimizers, mixed-precision steps, post-update hook, telemetry)   |
+|  Auxinax (optimizers, mixed-precision steps, project_params_fn, telemetry)  |
 |  jax2onnx (Q/DQ plugins) | Design 02 (PTQ/MPQ) | Design 03 (Low-Prec Comp.) |
 +-----------------------------------------------------------------------------+
           |                              |                           |
@@ -978,9 +982,13 @@ state transitions, and semantic role strings freeze with Design 01.
     `.from_json(payload)` (`sort_keys=True`, compact separators). `PlanManifest.fingerprint() -> str` returns
     `"sha256:<hex>"` computed over canonical UTF-8 JSON (`sort_keys=True`, compact separators) of
     `{"schema_version": ..., "entries": ...}` **excluding** `lignax_version` (so library patch upgrades do not
-    invalidate identical checkpoints), plugging directly into Meristax's `ModelLineage.quantization_fingerprint`.
-    Deserialization is fail-closed: unknown `schema_version`, unknown top-level/entry keys, or unregistered formats
-    raise `ValueError`. Meristax's `TargetSpec` can instantiate `PlanManifest` directly without using `QuantPlan`.
+    invalidate identical checkpoints), stored directly in Meristax checkpoint
+    `config.json["quantization"]["fingerprint"]` (distinct from Meristax's
+    `extract_quantization_fingerprint(base_model, include_compute_dtype=False)` used for
+    `ModelLineage.quantization_fingerprint`, which covers both `QArray` and `FakeQuantized` independently of
+    `compute_dtype`). Deserialization is fail-closed: unknown `schema_version`, unknown top-level/entry keys, or
+    unregistered formats raise `ValueError`. Meristax's `TargetSpec` can instantiate `PlanManifest` directly without
+    using `QuantPlan`.
 - **`explain(model, plan, *, check_values: bool = False) -> PlanReport`:** Zero-allocation dry run returning a
   structured report (with human-readable `__str__`) listing per-leaf matched rule, encoding, nominal bits, physical
   `storage_bits(..., packed=True)`, dead rules, shadowed rules (such as a skip rule placed after a broader matching
@@ -1307,17 +1315,28 @@ ______________________________________________________________________
 
 ### Consumer Integration Contracts (Boundaries Only)
 
-- **Meristax:** Register Lignax node types (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`,
-  `LearnedQuantizer`) in `meristax.core.parameters.module_tags` via `lignax.leaf_roles` (`"quant.frozen"` -> `"buffer"`,
-  `"quant.scale"` / `"quant.zero_point"` -> `"quant.scale"` in `DEFAULT_NO_DECAY_TAGS`); adopt
-  `lignax.deserialise_filter_spec` in checkpoint loaders; bind `PlanManifest.fingerprint()` (from `compile_plan` or
-  `extract_manifest`) into `ModelLineage.quantization_fingerprint` and include integer `QArray.values` + `Encoding` in
-  quantized model signatures; update `count_params` to read `QArray.logical_shape`; bump ONNX export opset from 18 to
-  21/23 when exporting INT4/FP8/blockwise models; wrap plugin-less static FP8 export in
-  `lignax.export_ops.lowering_context(mode="plain_onnx")`; keep PEFT merging/construction on float or stripped models.
-- **Auxinax:** Wire `RNGStreams.quantization` into training-step `loss_fn` calls when stochastic quantization is used;
-  pass the combined model into the post-update hook when invoking `lignax.clip_latent`; add `"quant.scale"` and
-  `"quant.zero_point"` to `keep_fp32_tags` defaults; declare `lignax` as an optional extra (`jax>=0.11.1`).
+- **Meristax:** Lazily delegate Lignax node instances (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`,
+  `LearnedQuantizer`) in `meristax.core.parameters:_declared_tags` via `lignax.leaf_roles` (`"latent_weight"` ->
+  `"quant.latent"`, `"quant.frozen"` -> `{"buffer", "quant.frozen"}`, and separate `"quant.scale"` /
+  `"quant.zero_point"` tags in `DEFAULT_NO_DECAY_TAGS`); persist quantized checkpoints using Design 02/03 `safetensors`
+  and `config.json["quantization"]` with pure-NumPy host
+  `lignax.packing.{pack_values_host, unpack_values_host, validate_codes_host}` (keeping `lignax.deserialise_filter_spec`
+  for standalone Equinox `.eqx` users); record `PlanManifest.fingerprint()` in
+  `config.json["quantization"]["fingerprint"]` while using
+  `extract_quantization_fingerprint(base_model, include_compute_dtype=False)` for
+  `ModelLineage.quantization_fingerprint` and including `QArray`/`FakeQuantized` payloads + encodings in quantized model
+  signatures; count logical parameters via `logical_param_count` covering `QArray`, `FakeQuantized`, and
+  `TrainableReport` conservation; bump ONNX export opset from 18 to 21/23 when exporting INT4/FP8/blockwise models; wrap
+  plugin-less static FP8 export in `lignax.export_ops.lowering_context(mode="plain_onnx")`; support PEFT construction
+  directly over quantized bases while failing fast (`ValueError`) on adapter merging, model soups, and PiSSA over
+  `QArray`.
+- **Auxinax:** Wire `RNGStreams.quantization` into training-step `loss_fn` calls (`pass_quantization_key=True`) when
+  stochastic quantization is used; enforce feasibility projection through
+  `OptimizerBundle.project_params_fn: Trainable -> Trainable` (with Spec `02`'s `make_trainable_clip_latent` wrapping
+  `lignax.clip_latent` over small pre-extracted scale tensors without retaining `plan.frozen`); enforce FP32 moments on
+  `"quant.scale"` / `"quant.zero_point"` via `group_forces_fp32_moments` while keeping
+  `StateQuantizationConfig.keep_fp32_tags` unchanged for `2.x` manifest compatibility; declare `lignax` as an optional
+  extra (`jax>=0.11.1`) in Spec `02`.
 - **`jax2onnx`:** Bind Q/DQ lowering primitives to `lignax.export_ops.dequantize_linear` and
   `lignax.export_ops.quantize_dequantize_linear` once signatures freeze; verify no unlowered eligible quantizers remain
   in exported graphs via `expect_graph`.
@@ -1430,8 +1449,9 @@ ______________________________________________________________________
   fields inside descriptors.
 - **Cons:** Under naive `eqx.is_inexact_array`, AdamW decays frozen `QArray.scale` at zero gradient, allocates 2x FP32
   moments, breaks Meristax regularization/merging, and triggers `TypePromotionError` in Auxinax when FP8 enters
-  trainable leaves; separately, Auxinax's exact-type plan fingerprinter rejects any `Enum` or non-`@dataclass` in PyTree
-  `aux_data`.
+  trainable leaves; separately, while Auxinax Spec `01` subsequently added `enum.Enum` encoding to `encode_static`,
+  earlier Auxinax fingerprinters rejected any `Enum` or non-`@dataclass` in PyTree `aux_data` and Lignax continues
+  avoiding `Enum` in PyTree `aux_data` for simplicity and cross-version stability.
 - **Reason for Rejection:** Silent model corruption and Auxinax runtime failures require structural guards
   (`stop_gradient`, `trainable_mask`/`decay_mask`, and frozen `@dataclass` nodes with plain-primitive `aux_data`).
 
