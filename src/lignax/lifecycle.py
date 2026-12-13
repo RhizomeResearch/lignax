@@ -27,6 +27,7 @@ from lignax.spec import (
     Fixed,
     Learned,
     QSpec,
+    fixed,
     normalize_float_dtype_name,
 )
 
@@ -141,15 +142,37 @@ def convert(
     | Callable[[str, Any], tuple[str, ...]]
     | None = None,
 ) -> Any:
-    """Freeze every ``FakeQuantized`` node into a live unpacked ``QArray`` preserving ``compute_dtype``."""
+    """Freeze ``FakeQuantized`` into ``QArray`` and standalone ``LearnedQuantizer`` into ``StaticQuantizer``."""
     validate_partition_axes_arg(partition_axes)
 
     def _convert_leaf(
         _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
     ) -> Any:
-        if isinstance(leaf, (QArray, StaticQuantizer, LearnedQuantizer)):
+        if isinstance(leaf, (QArray, StaticQuantizer)):
             leaf._check_integrity(path=path)
             return leaf
+        if isinstance(leaf, LearnedQuantizer):
+            leaf._check_integrity(path=path)
+            qspec = leaf.spec
+            if qspec.rounding == "stochastic":
+                msg = (
+                    f"Cannot convert standalone LearnedQuantizer at path {path!r} with "
+                    "rounding='stochastic'; use 'nearest' or 'floor' rounding instead"
+                )
+                raise ValueError(msg)
+            s = jax.lax.stop_gradient(leaf.scale(n_group=None))
+            zp_f32 = leaf.zero_point(n_group=None)
+            zp = (
+                None
+                if zp_f32 is None
+                else jax.lax.stop_gradient(qspec.encoding.format.encode(zp_f32))
+            )
+            return StaticQuantizer(
+                scale=s,
+                zero_point=zp,
+                global_scale=None,
+                spec=replace(qspec, range=fixed),
+            )
         if not isinstance(leaf, FakeQuantized):
             return leaf
         leaf._check_integrity(path=path)

@@ -17,29 +17,37 @@ test in `tests/test_export_ops.py`):
 1. `formats.py` (Layer 1 + Layer 4.2 `Provisional` extensions) — `Format` protocol, `IntFormat`, `FloatFormat`
    integer-ALU IEEE-754 oracle, `CodebookFormat` (`nf4`), lane/pad helpers, and bijective format registry.
 1. `spec.py` (Layer 1 + Layer 4.2 `Provisional` extensions) — negative-from-right granularities (`Tensor`, `Channel`,
-   `Block`, `Block2D`), blocked-view shape math, `ScaleLevel`, `Encoding`, pure-Python `Encoding.layout`,
-   `storage_bits`, range descriptors, `QSpec`, and exact-type `aux_data` validation. Executes zero JAX array operations.
+   `Block`, `Block2D`), symbolic-dim-safe blocked-view shape math (concrete positive integers required on block axes),
+   `ScaleLevel`, `Encoding`, pure-Python `Encoding.layout`, `storage_bits`, range descriptors, `QSpec`, and exact-type
+   `aux_data` validation. Executes zero JAX array operations.
 1. `presets.py` and `numerics.py` (Layer 1 + Layer 4.2 `Provisional` extensions) — built-in `QSpec` presets (including
+   full-range `int8` activation presets `a8_dynamic_per_token`, `a8_static_per_tensor`, `a8_learned_per_tensor`, and
    provisional `make_nf4`/`nf4`); pure float32 `representable_range`, dynamic `absmax`/`minmax`/MX/NVFP4 scale
    estimation, `fake_quant`, `quantize_raw`, and `dequantize`. Neither imports `export_ops` or Layer 2.
 1. `export_ops.py` (Layer 4.1 `Provisional`, Import Slot 1.5) — flat unpacked `dequantize_linear`,
-   `quantize_dequantize_linear`, thread-safe `ContextVar` `lowering_context`, `MIN_ONNX_OPSET`, and ONNX-canonical shape
-   helpers.
+   `quantize_dequantize_linear`, custom JAX primitives `dequantize_linear_p` (`"lignax.dequantize_linear"`) and
+   `quantize_dequantize_linear_p` (`"lignax.quantize_dequantize_linear"`) with MLIR lowering and `vmap` axis-shifting
+   batching rules, thread-safe `ContextVar` `lowering_context(mode="default" | "plain_onnx" | "qdq")`, `MIN_ONNX_OPSET`,
+   and ONNX-canonical shape helpers (`onnx_lowering_params(..., is_activation=..., scale_ndim=...)`).
 1. `packing.py` (Layer 2, `Normative`) — LSB-first last-axis `uint8` sub-byte lane codecs (device `pack_values` /
    `unpack_values` and pure-NumPy host `pack_values_host` / `unpack_values_host` / `validate_codes_host`) and pure-JAX
    1-byte `ml_dtypes` `deserialise_filter_spec`.
 1. `qarray.py` and `quantizer.py` (Layer 2, `Normative`) — `QArray`, `quantize`, `pack_tree`/`unpack_tree`, host-side
-   `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`, `FakeQuantized`.
+   `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer` (including `from_range`), `LearnedQuantizer` (including
+   `from_range` and `n_group` override on `__call__`), `FakeQuantized`, and fail-closed `mode="qdq"` export guards.
 1. `paths.py` (Layer 3, `Normative`) — Meristax-aligned escaped dot-path codec, segment-aware glob matching,
    single-level recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
 1. `plan.py`, `roles.py`, and `hygiene.py` (Layer 3, `Normative`) — `QuantPlan`, declarative predicates (with $O(1)$
    exact-path `Or` indexing), `PlanManifest` JSON and canonical sha256 fingerprints, `explain`, `compile_plan`,
-   `extract_manifest`, `verify_plan_compatibility`, `apply_plan`; `leaf_roles`/`roles`/`trainable_mask`/`decay_mask`;
-   `clip_latent`, `quantizer_health`, `quantization_snr`, `tree_nbytes`.
-1. `lifecycle.py` (Layer 3, `Normative`) — `prepare`, scoped `resolve` (with `prefix=`), `convert`, strict `strip`,
+   `extract_manifest`, `verify_plan_compatibility`, `apply_plan`; `leaf_roles`/`roles`/`trainable_mask`/
+   `decay_mask(..., decay_latent=True)`/`partition`/`combine`; partitioned-tree-aware `clip_latent`, `quantizer_health`
+   (with SPMD `partition_axes` collectives), `quantized_codes`, `grid_flip_fraction`, `quantization_snr`, `tree_nbytes`.
+1. `lifecycle.py` (Layer 3, `Normative`) — `prepare`, scoped `resolve` (with `prefix=`), `convert` (converting both
+   `FakeQuantized -> QArray` and standalone `LearnedQuantizer -> StaticQuantizer`), strict `strip`,
    `with_compute_dtype`, pure-Python `converted_template`, and locally memoized `prepared_template`.
 1. `__init__.py` — top-level public exports (including `packing`, `pack_values_host`, `unpack_values_host`,
-   `validate_codes_host`, `tree_nbytes`, `with_compute_dtype`) and `__version__`.
+   `validate_codes_host`, `tree_nbytes`, `with_compute_dtype`, `partition`, `combine`, `quantized_codes`,
+   `grid_flip_fraction`) and `__version__`.
 
 Stability tiers are orthogonal to import order: Layers 1–3 are `Normative` (frozen schemas and wire contracts), while
 `export_ops.py` (Layer 4.1) and the microscaling/codebook/odd-width extensions on `Encoding.scales` and `Format` (Layer
@@ -75,6 +83,12 @@ preserve all six contracts:
   `export_ops.quantize_dequantize_linear` via module-attribute lookup (`export_ops.<fn>`) rather than by-value imports.
 - Layer 1 `numerics.fake_quant` must never import or call `export_ops`, keeping the integer-ALU FP8/FP4 oracle active
   during training regardless of export hooks.
+- Under `lowering_context(mode="qdq")`, `QArray.dequantize` and `StaticQuantizer.__call__` fail closed (`ValueError`)
+  instead of falling back to Layer 1 whenever the encoding is not ONNX Q/DQ-lowerable (`scale_dtype` outside
+  `{"float32", "float8_e8m0fnu"}`, multi-level scale, non-uniform codebook, odd integer width, `Block2D`, or narrow
+  integer / `Block` on activations), and `DynamicQuantizer` and `LearnedQuantizer` always raise `ValueError`.
+  `QArray.dequantize` also requires `values` to be a `jax.core.Tracer` (preventing traced constant folding of raw codes)
+  and elides `stop_gradient` so downstream exporters bind the traced weight operand directly.
 
 ## JAX and XLA Pitfalls
 

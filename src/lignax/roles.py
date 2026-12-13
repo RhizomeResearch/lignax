@@ -7,7 +7,7 @@ from typing import Any
 
 import jax.tree_util as jtu
 
-from lignax.paths import _is_direct_leaf, _is_real_float_leaf
+from lignax.paths import _combine_pair, _is_direct_leaf, _is_real_float_leaf
 from lignax.qarray import QArray
 from lignax.quantizer import (
     DynamicQuantizer,
@@ -193,18 +193,59 @@ def trainable_mask(model: Any) -> Any:
     return _map_tree_with_roles(model, _mask_leaf)
 
 
-def decay_mask(model: Any, *, min_ndim: int = 2) -> Any:
-    """Return an Optax-compatible weight-decay mask (False for all quant leaves and < min_ndim, None preserved)."""
+def decay_mask(model: Any, *, min_ndim: int = 2, decay_latent: bool = True) -> Any:
+    """Return an Optax-compatible weight-decay mask (False for quant scale/frozen leaves and < min_ndim, None preserved)."""
     if type(min_ndim) is not int or min_ndim < 0:
         msg = f"min_ndim must be a non-negative int, got {min_ndim!r}"
+        raise ValueError(msg)
+    if type(decay_latent) is not bool:
+        msg = f"decay_latent must be a bool, got {decay_latent!r}"
         raise ValueError(msg)
 
     def _mask_leaf(leaf: Any, role: str | None) -> bool:
         if role in _NO_DECAY_ROLES:
             return False
+        if not decay_latent and role == ROLE_LATENT_WEIGHT:
+            return False
         return _is_real_float_leaf(leaf) and len(leaf.shape) >= min_ndim
 
     return _map_tree_with_roles(model, _mask_leaf)
+
+
+def partition(model: Any, mask: Any = None) -> tuple[Any, Any]:
+    """Partition ``model`` into ``(trainable, frozen)`` PyTrees using ``mask`` (defaulting to ``trainable_mask``)."""
+    if mask is None:
+        mask_tree = trainable_mask(model)
+    elif callable(mask):
+        mask_tree = jtu.tree_map(
+            lambda x: None if x is None else bool(mask(x)),
+            model,
+            is_leaf=lambda x: x is None,
+        )
+    else:
+        mask_tree = mask
+
+    trainable = jtu.tree_map(
+        lambda leaf, keep: leaf if keep else None,
+        model,
+        mask_tree,
+        is_leaf=lambda x: x is None,
+    )
+    frozen = jtu.tree_map(
+        lambda leaf, keep: None if keep else leaf,
+        model,
+        mask_tree,
+        is_leaf=lambda x: x is None,
+    )
+    return trainable, frozen
+
+
+def combine(trainable: Any, frozen: Any, *rest: Any) -> Any:
+    """Recombine complementary partitioned PyTrees (taking the first non-``None`` leaf at each slot)."""
+    acc = _combine_pair(trainable, frozen)
+    for tree in rest:
+        acc = _combine_pair(acc, tree)
+    return acc
 
 
 __all__ = [
@@ -212,8 +253,10 @@ __all__ = [
     "ROLE_QUANT_FROZEN",
     "ROLE_QUANT_SCALE",
     "ROLE_QUANT_ZERO_POINT",
+    "combine",
     "decay_mask",
     "leaf_roles",
+    "partition",
     "roles",
     "trainable_mask",
 ]

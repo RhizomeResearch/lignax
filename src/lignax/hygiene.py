@@ -12,8 +12,16 @@ import jax.tree_util as jtu
 import numpy as np
 
 from lignax import numerics
+from lignax.errors import PartitionedNodeError
 from lignax.formats import compute_pad_last, lanes_per_byte
-from lignax.paths import _is_real_float_leaf, iter_tree_leaves, map_tree_leaves
+from lignax.paths import (
+    _combine_pair,
+    _is_direct_leaf,
+    _is_real_float_leaf,
+    _validate_axis_tuple,
+    iter_tree_leaves,
+    key_path_to_str,
+)
 from lignax.qarray import QArray
 from lignax.quantizer import (
     DynamicQuantizer,
@@ -28,16 +36,103 @@ from lignax.spec import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from jax import Array
+
+_LEAF_TREEDEF = jtu.tree_structure(0)
+
+
+def _map_tree_leaves_with_frozen(
+    tree: Any,
+    frozen: Any,
+    fn: Callable[[tuple[Any, ...], str, Any, Any], Any],
+) -> Any:
+    """Single-level recursive rewrite over ``tree`` paired with optional ``frozen`` siblings."""
+
+    def _rewrite(
+        node: Any,
+        f_node: Any,
+        key_path: tuple[Any, ...],
+        path: str,
+    ) -> Any:
+        if _is_direct_leaf(node):
+            return fn(key_path, path, node, f_node)
+        children_with_path, treedef = jtu.tree_flatten_with_path(
+            node, is_leaf=lambda x: x is not node
+        )
+        if treedef == _LEAF_TREEDEF:
+            return fn(key_path, path, node, f_node)
+        if f_node is None:
+            f_children: list[Any] = [None] * len(children_with_path)
+        else:
+            f_children = list(treedef.flatten_up_to(f_node))
+        has_prefix = bool(key_path)
+        new_children = [
+            _rewrite(
+                child,
+                f_child,
+                (*key_path, *sub_kp),
+                f"{path}.{key_path_to_str(sub_kp)}"
+                if has_prefix
+                else key_path_to_str(sub_kp),
+            )
+            for (sub_kp, child), f_child in zip(
+                children_with_path, f_children, strict=True
+            )
+        ]
+        return jtu.tree_unflatten(treedef, new_children)
+
+    return _rewrite(tree, frozen, (), "")
+
+
+def _clamp_learned_quantizer_params(q: LearnedQuantizer) -> LearnedQuantizer:
+    """Clamp non-None trainable parameters of ``LearnedQuantizer`` while preserving ``None`` slots."""
+    if q.raw_scale is None and q.raw_zero_point is None:
+        return q
+    new_raw_scale = (
+        None
+        if q.raw_scale is None
+        else jnp.maximum(q.raw_scale, jnp.asarray(q.spec.eps, dtype=q.raw_scale.dtype))
+    )
+    new_raw_zp = (
+        None
+        if q.raw_zero_point is None
+        else jnp.clip(
+            q.raw_zero_point,
+            jnp.asarray(0.0, dtype=q.raw_zero_point.dtype),
+            jnp.asarray(1.0, dtype=q.raw_zero_point.dtype),
+        )
+    )
+    return LearnedQuantizer(
+        base_scale=q.base_scale,
+        raw_scale=new_raw_scale,
+        raw_zero_point=new_raw_zp,
+        spec=q.spec,
+    )
+
+
+def _is_all_none_qarray(node: QArray) -> bool:
+    return (
+        node.values is None
+        and node.scale is None
+        and node.zero_point is None
+        and node.global_scale is None
+    )
+
+
+def _is_all_none_static(node: StaticQuantizer) -> bool:
+    return node.scale is None and node.zero_point is None and node.global_scale is None
 
 
 def clip_latent(
     model: Any,
+    frozen: Any = None,
     *,
     learned_margin_steps: float = 0.5,
     return_metrics: bool = False,
 ) -> Any:
-    """Clip latent QAT weights to their representable bounds (plus ULP-floored margin for LearnedQuantizer)."""
+    """Clip latent QAT weights and clamp learned quantizer parameters (optionally splicing ``frozen``)."""
     if (
         isinstance(learned_margin_steps, bool)
         or not isinstance(learned_margin_steps, (int, float))
@@ -53,21 +148,41 @@ def clip_latent(
 
     f32_max = float(jnp.finfo(jnp.float32).max)
 
-    def _clip_leaf(
-        _kp: tuple[Any, ...], path: str, leaf: Any, _anc: tuple[Any, ...]
-    ) -> Any:
+    def _clip_leaf(_kp: tuple[Any, ...], path: str, leaf: Any, f_leaf: Any) -> Any:
         nonlocal total_elems
 
-        if isinstance(leaf, (QArray, StaticQuantizer, LearnedQuantizer)):
-            leaf._check_integrity(path=path)
+        if isinstance(leaf, QArray):
+            if frozen is None and not _is_all_none_qarray(leaf):
+                leaf._check_integrity(path=path)
             return leaf
+        if isinstance(leaf, StaticQuantizer):
+            if frozen is None and not _is_all_none_static(leaf):
+                leaf._check_integrity(path=path)
+            return leaf
+        if isinstance(leaf, LearnedQuantizer):
+            return _clamp_learned_quantizer_params(leaf)
         if not isinstance(leaf, FakeQuantized):
             return leaf
 
-        leaf._check_integrity(path=path)
-        q = leaf.quantizer
-        if isinstance(q, DynamicQuantizer):
+        if leaf.weight is None:
+            if isinstance(leaf.quantizer, LearnedQuantizer):
+                return FakeQuantized(
+                    weight=None,
+                    quantizer=_clamp_learned_quantizer_params(leaf.quantizer),
+                    compute_dtype=leaf.compute_dtype,
+                )
             return leaf
+
+        f_quantizer = f_leaf.quantizer if isinstance(f_leaf, FakeQuantized) else None
+        eff_q = _combine_pair(leaf.quantizer, f_quantizer)
+        if eff_q is None:
+            raise PartitionedNodeError(path, "FakeQuantized", ("quantizer",))
+        if isinstance(eff_q, DynamicQuantizer):
+            return leaf
+
+        q_path = f"{path}.quantizer" if path else "quantizer"
+        if isinstance(eff_q, (StaticQuantizer, LearnedQuantizer)):
+            eff_q._check_integrity(path=q_path)
 
         w = leaf.weight
         w_dtype = w.dtype
@@ -75,40 +190,27 @@ def clip_latent(
         eff_max = min(float(w_finfo.max), f32_max)
         fmax_f32 = jnp.float32(eff_max)
 
-        enc = q.spec.encoding
+        enc = eff_q.spec.encoding
         gran = enc.scales[0].granularity
         view = compute_blocked_view(gran, w.shape, path=path)
         w_view = w.reshape(view.x_view_shape)
 
-        if isinstance(q, StaticQuantizer):
+        if isinstance(eff_q, StaticQuantizer):
             lo, hi = numerics.representable_range(
-                enc, q.scale, q.zero_point, global_scale=q.global_scale
+                enc, eff_q.scale, eff_q.zero_point, global_scale=eff_q.global_scale
             )
             eff_scale: Array | None = None
-            new_q: StaticQuantizer | LearnedQuantizer = q
         else:
-            assert isinstance(q, LearnedQuantizer)
-            eff_scale = q.scale(n_group=None)
-            zp = q.zero_point(n_group=None)
+            assert isinstance(eff_q, LearnedQuantizer)
+            eff_scale = eff_q.scale(n_group=None)
+            zp = eff_q.zero_point(n_group=None)
             lo, hi = numerics.representable_range(enc, eff_scale, zp)
-            new_raw_scale = jnp.maximum(
-                q.raw_scale, jnp.asarray(q.spec.eps, dtype=q.raw_scale.dtype)
-            )
-            new_raw_zp = (
-                None
-                if q.raw_zero_point is None
-                else jnp.clip(
-                    q.raw_zero_point,
-                    jnp.asarray(0.0, dtype=q.raw_zero_point.dtype),
-                    jnp.asarray(1.0, dtype=q.raw_zero_point.dtype),
-                )
-            )
-            new_q = LearnedQuantizer(
-                base_scale=q.base_scale,
-                raw_scale=new_raw_scale,
-                raw_zero_point=new_raw_zp,
-                spec=q.spec,
-            )
+
+        out_q = (
+            _clamp_learned_quantizer_params(leaf.quantizer)
+            if isinstance(leaf.quantizer, LearnedQuantizer)
+            else leaf.quantizer
+        )
 
         lo_view = lo.reshape(scale_to_blocked_view_shape(gran, lo.shape))
         hi_view = hi.reshape(scale_to_blocked_view_shape(gran, hi.shape))
@@ -158,7 +260,7 @@ def clip_latent(
 
         w_clipped = jnp.clip(w_view, bound_lo, bound_hi).reshape(w.shape)
         new_node = FakeQuantized(
-            weight=w_clipped, quantizer=new_q, compute_dtype=leaf.compute_dtype
+            weight=w_clipped, quantizer=out_q, compute_dtype=leaf.compute_dtype
         )
 
         if return_metrics:
@@ -173,7 +275,7 @@ def clip_latent(
 
         return new_node
 
-    clipped_model = map_tree_leaves(model, _clip_leaf)
+    clipped_model = _map_tree_leaves_with_frozen(model, frozen, _clip_leaf)
     if not return_metrics:
         return clipped_model
 
@@ -220,19 +322,75 @@ def _reduce_global_extrema(
     return jnp.max(stacked) if take_max else jnp.min(stacked)
 
 
-def quantizer_health(model: Any) -> dict[str, Any]:
+def _validate_collective_axes(
+    partition_axes: tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    if partition_axes is None:
+        return ()
+    return _validate_axis_tuple(
+        partition_axes,
+        prefix="partition_axes must be",
+        str_hint="a tuple of axis names",
+    )
+
+
+def _psum_over(x: Array, axes: tuple[str, ...]) -> Array:
+    out = x
+    for ax in axes:
+        out = jax.lax.psum(out, axis_name=ax)
+    return out
+
+
+def _pextrema_over(
+    x: Array, axes: tuple[str, ...], *, has_e8m0: bool, take_max: bool
+) -> Array:
+    if not axes:
+        return x
+    if not has_e8m0:
+        out = x
+        op = jax.lax.pmax if take_max else jax.lax.pmin
+        for ax in axes:
+            out = op(out, axis_name=ax)
+        return out
+    u = jax.lax.bitcast_convert_type(x, jnp.uint32)
+    is_nan = ((u & jnp.uint32(0x7FFFFFFF)) > jnp.uint32(0x7F800000)).astype(jnp.int32)
+    mag = (u & jnp.uint32(0x7FFFFFFF)).astype(jnp.int32)
+    is_neg = (u & jnp.uint32(0x80000000)) != jnp.uint32(0)
+    ordered = jnp.where(is_neg, -mag, mag)
+    op = jax.lax.pmax if take_max else jax.lax.pmin
+    for ax in axes:
+        ordered = op(ordered, axis_name=ax)
+        is_nan = jax.lax.pmax(is_nan, axis_name=ax)
+    out_u = jnp.where(
+        ordered < jnp.int32(0),
+        jnp.uint32(0x80000000) | (-ordered).astype(jnp.uint32),
+        ordered.astype(jnp.uint32),
+    )
+    out_f32 = jax.lax.bitcast_convert_type(out_u, jnp.float32)
+    return jnp.where(is_nan > jnp.int32(0), jnp.float32(jnp.nan), out_f32)
+
+
+def quantizer_health(
+    model: Any,
+    frozen: Any = None,
+    *,
+    partition_axes: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Pure-JAX JIT-safe quantizer health telemetry across wrapped and standalone quantizers."""
+    axes = _validate_collective_axes(partition_axes)
+    target = model if frozen is None else _combine_pair(model, frozen)
+
     per_leaf: dict[str, dict[str, Array]] = {}
     leaf_mins: list[Array] = []
     leaf_maxs: list[Array] = []
     leaf_nonfinites: list[Array] = []
     has_e8m0 = False
     eps_nums: list[Array] = []
-    eps_denom = 0
+    eps_denoms: list[Array] = []
     sat_nums: list[Array] = []
-    sat_denom = 0
+    sat_denoms: list[Array] = []
 
-    for _kp, path, leaf, _anc in iter_tree_leaves(model):
+    for _kp, path, leaf, _anc in iter_tree_leaves(target):
         if isinstance(leaf, QArray):
             leaf._check_integrity(path=path)
             continue
@@ -254,6 +412,7 @@ def quantizer_health(model: Any) -> dict[str, Any]:
 
         enc = q.spec.encoding
         gran = enc.scales[0].granularity
+        leaf_e8m0 = False
 
         if isinstance(q, LearnedQuantizer):
             eff_scale = q.scale(n_group=None)
@@ -262,12 +421,14 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             gs_for_range = None
             raw_s_f32 = q.raw_scale.astype(jnp.float32)
             if raw_s_f32.size > 0:
-                at_eps_count = jnp.sum(
-                    (raw_s_f32 <= jnp.float32(q.spec.eps)).astype(jnp.float32)
+                at_eps_count = _psum_over(
+                    jnp.sum((raw_s_f32 <= jnp.float32(q.spec.eps)).astype(jnp.float32)),
+                    axes,
                 )
-                leaf_eps_frac = at_eps_count / jnp.float32(raw_s_f32.size)
+                eps_count_denom = _psum_over(jnp.float32(raw_s_f32.size), axes)
+                leaf_eps_frac = at_eps_count / eps_count_denom
                 eps_nums.append(at_eps_count)
-                eps_denom += raw_s_f32.size
+                eps_denoms.append(eps_count_denom)
             else:
                 leaf_eps_frac = jnp.zeros((), dtype=jnp.float32)
         else:
@@ -290,21 +451,38 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             ):
                 # Reduce in uint8 code order so XLA CPU DAZ/FTZ does not flush 0x00 (2^-127) to 0.0.
                 has_e8m0 = True
+                leaf_e8m0 = True
                 u = jax.lax.bitcast_convert_type(q.scale, jnp.uint8)
                 is_nan = u == jnp.uint8(255)
                 has_nan = jnp.any(is_nan)
-                nonfinite = jnp.sum(is_nan.astype(jnp.int32))
+                nonfinite = _psum_over(jnp.sum(is_nan.astype(jnp.int32)), axes)
                 min_f32 = jax.lax.bitcast_convert_type(
                     jnp.min(u), jnp.float8_e8m0fnu
                 ).astype(jnp.float32)
-                s_min = jnp.where(has_nan, jnp.float32(jnp.nan), min_f32)
-                s_max = jax.lax.bitcast_convert_type(
-                    jnp.max(u), jnp.float8_e8m0fnu
-                ).astype(jnp.float32)
+                s_min = _pextrema_over(
+                    jnp.where(has_nan, jnp.float32(jnp.nan), min_f32),
+                    axes,
+                    has_e8m0=True,
+                    take_max=False,
+                )
+                s_max = _pextrema_over(
+                    jax.lax.bitcast_convert_type(jnp.max(u), jnp.float8_e8m0fnu).astype(
+                        jnp.float32
+                    ),
+                    axes,
+                    has_e8m0=True,
+                    take_max=True,
+                )
             else:
-                s_min = jnp.min(eff_scale)
-                s_max = jnp.max(eff_scale)
-                nonfinite = jnp.sum((~jnp.isfinite(eff_scale)).astype(jnp.int32))
+                s_min = _pextrema_over(
+                    jnp.min(eff_scale), axes, has_e8m0=False, take_max=False
+                )
+                s_max = _pextrema_over(
+                    jnp.max(eff_scale), axes, has_e8m0=False, take_max=True
+                )
+                nonfinite = _psum_over(
+                    jnp.sum((~jnp.isfinite(eff_scale)).astype(jnp.int32)), axes
+                )
             leaf_mins.append(s_min)
             leaf_maxs.append(s_max)
             leaf_nonfinites.append(nonfinite)
@@ -312,6 +490,7 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             s_min = jnp.zeros((), dtype=jnp.float32)
             s_max = jnp.zeros((), dtype=jnp.float32)
             nonfinite = jnp.zeros((), dtype=jnp.int32)
+        del leaf_e8m0
 
         if weight is not None and weight.size > 0:
             view = compute_blocked_view(gran, weight.shape, path=path)
@@ -321,12 +500,16 @@ def quantizer_health(model: Any) -> dict[str, Any]:
             )
             lo_view = lo.reshape(scale_to_blocked_view_shape(gran, lo.shape))
             hi_view = hi.reshape(scale_to_blocked_view_shape(gran, hi.shape))
-            sat_count = jnp.sum(
-                ((w_view <= lo_view) | (w_view >= hi_view)).astype(jnp.float32)
+            sat_count = _psum_over(
+                jnp.sum(
+                    ((w_view <= lo_view) | (w_view >= hi_view)).astype(jnp.float32)
+                ),
+                axes,
             )
-            leaf_sat_frac = sat_count / jnp.float32(weight.size)
+            sat_count_denom = _psum_over(jnp.float32(weight.size), axes)
+            leaf_sat_frac = sat_count / sat_count_denom
             sat_nums.append(sat_count)
-            sat_denom += weight.size
+            sat_denoms.append(sat_count_denom)
         else:
             leaf_sat_frac = jnp.zeros((), dtype=jnp.float32)
 
@@ -357,8 +540,8 @@ def quantizer_health(model: Any) -> dict[str, Any]:
         ),
         "scale_at_eps_fraction": (
             jnp.zeros((), dtype=jnp.float32)
-            if eps_denom == 0
-            else jnp.sum(jnp.stack(eps_nums)) / jnp.float32(eps_denom)
+            if not eps_denoms
+            else jnp.sum(jnp.stack(eps_nums)) / jnp.sum(jnp.stack(eps_denoms))
         ),
         "nonfinite_scale_count": (
             jnp.zeros((), dtype=jnp.int32)
@@ -367,8 +550,8 @@ def quantizer_health(model: Any) -> dict[str, Any]:
         ),
         "saturation_fraction": (
             jnp.zeros((), dtype=jnp.float32)
-            if sat_denom == 0
-            else jnp.sum(jnp.stack(sat_nums)) / jnp.float32(sat_denom)
+            if not sat_denoms
+            else jnp.sum(jnp.stack(sat_nums)) / jnp.sum(jnp.stack(sat_denoms))
         ),
         "per_leaf": per_leaf,
     }
@@ -401,6 +584,109 @@ def _reconstruct_f32_deterministic(leaf: QArray | FakeQuantized) -> Array:
         zero_point=q.zero_point(n_group=None),
         out_dtype=jnp.float32,
     )
+
+
+def quantized_codes(model: Any, frozen: Any = None) -> dict[str, Array]:
+    """Extract deterministic quantized code arrays for every ``QArray`` and ``FakeQuantized`` leaf."""
+    target = model if frozen is None else _combine_pair(model, frozen)
+    out: dict[str, Array] = {}
+    for _kp, path, leaf, _anc in iter_tree_leaves(target):
+        if isinstance(leaf, QArray):
+            leaf._check_integrity(path=path)
+            unpacked = leaf.unpack() if leaf.packed else leaf
+            out[path] = unpacked.values
+        elif isinstance(leaf, FakeQuantized):
+            leaf._check_integrity(path=path)
+            q = leaf.quantizer
+            spec = q.spec
+            det_spec = (
+                replace(spec, rounding="nearest")
+                if spec.rounding == "stochastic"
+                else spec
+            )
+            if isinstance(q, DynamicQuantizer):
+                codes, _, _, _ = numerics.quantize_raw(leaf.weight, det_spec)
+            elif isinstance(q, StaticQuantizer):
+                codes, _, _, _ = numerics.quantize_raw(
+                    leaf.weight,
+                    det_spec,
+                    scale=q.scale,
+                    zero_point=q.zero_point,
+                    global_scale=q.global_scale,
+                )
+            else:
+                assert isinstance(q, LearnedQuantizer)
+                codes, _, _, _ = numerics.quantize_raw(
+                    leaf.weight,
+                    det_spec,
+                    scale=q.scale(n_group=None),
+                    zero_point=q.zero_point(n_group=None),
+                )
+            out[path] = codes
+        elif isinstance(leaf, (StaticQuantizer, LearnedQuantizer)):
+            leaf._check_integrity(path=path)
+    return out
+
+
+def _as_code_dict(obj: Any, frozen: Any) -> dict[str, Array]:
+    if (
+        isinstance(obj, dict)
+        and all(isinstance(k, str) for k in obj)
+        and all(isinstance(v, (jax.Array, np.ndarray)) for v in obj.values())
+    ):
+        return {k: jnp.asarray(v) for k, v in obj.items()}
+    return quantized_codes(obj, frozen=frozen)
+
+
+def grid_flip_fraction(
+    before: Any,
+    after: Any,
+    frozen: Any = None,
+    *,
+    partition_axes: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Compute fraction of quantized codes that changed between ``before`` and ``after``."""
+    axes = _validate_collective_axes(partition_axes)
+    before_codes = _as_code_dict(before, frozen)
+    after_codes = _as_code_dict(after, frozen)
+    if set(before_codes.keys()) != set(after_codes.keys()):
+        msg = (
+            "grid_flip_fraction: quantized leaf paths differ between before "
+            f"({sorted(before_codes)}) and after ({sorted(after_codes)})"
+        )
+        raise ValueError(msg)
+
+    per_leaf: dict[str, Array] = {}
+    flipped_nums: list[Array] = []
+    flipped_denoms: list[Array] = []
+
+    for path in sorted(before_codes):
+        c0 = before_codes[path]
+        c1 = after_codes[path]
+        if tuple(c0.shape) != tuple(c1.shape) or c0.dtype != c1.dtype:
+            msg = (
+                f"grid_flip_fraction: code mismatch at path {path!r}: "
+                f"before=({tuple(c0.shape)}, {c0.dtype}), after=({tuple(c1.shape)}, {c1.dtype})"
+            )
+            raise ValueError(msg)
+        if c0.size > 0:
+            flips = _psum_over(jnp.sum((c0 != c1).astype(jnp.float32)), axes)
+            denom = _psum_over(jnp.float32(c0.size), axes)
+            per_leaf[path] = flips / denom
+            flipped_nums.append(flips)
+            flipped_denoms.append(denom)
+        else:
+            per_leaf[path] = jnp.zeros((), dtype=jnp.float32)
+
+    global_frac = (
+        jnp.zeros((), dtype=jnp.float32)
+        if not flipped_denoms
+        else jnp.sum(jnp.stack(flipped_nums)) / jnp.sum(jnp.stack(flipped_denoms))
+    )
+    return {
+        "global_flip_fraction": global_frac,
+        "per_leaf": per_leaf,
+    }
 
 
 def quantization_snr(float_model: Any, q_model: Any) -> dict[str, dict[str, Array]]:
@@ -529,7 +815,9 @@ def tree_nbytes(tree: Any, *, packed: bool = False) -> int:
 
 __all__ = [
     "clip_latent",
+    "grid_flip_fraction",
     "quantization_snr",
+    "quantized_codes",
     "quantizer_health",
     "tree_nbytes",
 ]

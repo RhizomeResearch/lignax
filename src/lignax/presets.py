@@ -12,8 +12,10 @@ from lignax.spec import (
     ScaleLevel,
     Tensor,
     absmax,
+    fixed,
     learned,
     per_channel_linear,
+    per_token,
 )
 
 w4_per_channel = QSpec(
@@ -44,6 +46,39 @@ a8_per_tensor = QSpec(
         scales=(ScaleLevel(Tensor(), "float32", True),),
     ),
     range=absmax,
+    rounding="nearest",
+    estimator=ste_clipped,
+    eps=1e-7,
+)
+
+a8_dynamic_per_token = QSpec(
+    encoding=Encoding(
+        format=formats.get("int8"),
+        scales=(ScaleLevel(per_token(), "float32", True),),
+    ),
+    range=absmax,
+    rounding="nearest",
+    estimator=ste_clipped,
+    eps=1e-7,
+)
+
+a8_static_per_tensor = QSpec(
+    encoding=Encoding(
+        format=formats.get("int8"),
+        scales=(ScaleLevel(Tensor(), "float32", True),),
+    ),
+    range=fixed,
+    rounding="nearest",
+    estimator=ste_clipped,
+    eps=1e-7,
+)
+
+a8_learned_per_tensor = QSpec(
+    encoding=Encoding(
+        format=formats.get("int8"),
+        scales=(ScaleLevel(Tensor(), "float32", True),),
+    ),
+    range=learned(),
     rounding="nearest",
     estimator=ste_clipped,
     eps=1e-7,
@@ -126,7 +161,10 @@ def make_nf4(block_size: int = 64, *, two_level_scale: bool = False) -> QSpec:
 nf4: QSpec = make_nf4()
 
 __all__ = [
+    "a8_dynamic_per_token",
+    "a8_learned_per_tensor",
     "a8_per_tensor",
+    "a8_static_per_tensor",
     "make_nf4",
     "mxfp4",
     "mxfp8",

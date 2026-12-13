@@ -18,7 +18,9 @@ from lignax.formats import (
 )
 from lignax.hygiene import (
     clip_latent,
+    grid_flip_fraction,
     quantization_snr,
+    quantized_codes,
     quantizer_health,
     tree_nbytes,
 )
@@ -76,8 +78,10 @@ from lignax.quantizer import (
     StaticQuantizer,
 )
 from lignax.roles import (
+    combine,
     decay_mask,
     leaf_roles,
+    partition,
     roles,
     trainable_mask,
 )
@@ -159,6 +163,7 @@ __all__ = [
     "absmax",
     "apply_plan",
     "clip_latent",
+    "combine",
     "compile_plan",
     "convert",
     "converted_template",
@@ -171,12 +176,14 @@ __all__ = [
     "fake_quant",
     "fixed",
     "formats",
+    "grid_flip_fraction",
     "leaf_roles",
     "learned",
     "minmax",
     "pack_tree",
     "pack_values_host",
     "packing",
+    "partition",
     "per_channel_conv2d",
     "per_channel_linear",
     "per_token",
@@ -185,6 +192,7 @@ __all__ = [
     "presets",
     "quantization_snr",
     "quantize",
+    "quantized_codes",
     "quantizer_health",
     "representable_range",
     "resolve",

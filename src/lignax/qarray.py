@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
+import jax.core
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
@@ -214,6 +215,49 @@ class QArray(_NoDirectOpsMixin):
             self.compute_dtype if dtype is None else dtype
         )
         unpacked = self.unpack() if self.packed else self
+        if (
+            all(type(d) is int for d in unpacked.values.shape)
+            and math.prod(unpacked.values.shape) == 0
+        ):
+            return jnp.empty(unpacked.values.shape, dtype=jnp.dtype(out_dtype_name))
+
+        mode = export_ops._get_lowering_state().mode
+        if mode == "qdq":
+            if not isinstance(unpacked.values, jax.core.Tracer):
+                msg = (
+                    "QArray.dequantize() under lowering_context(mode='qdq') requires "
+                    "QArray.values to be a JAX Tracer (lift QArray.values as a traced "
+                    "input, e.g. via jax2onnx.StateInput(..., overridable=False)) so "
+                    "weights are not constant-folded"
+                )
+                raise ValueError(msg)
+            v = unpacked.values
+            s = unpacked.scale
+            zp = unpacked.zero_point
+            prepared = export_ops._prepare_onnx_lowering(
+                unpacked.encoding,
+                tuple(v.shape),
+                s,
+                zp,
+                rounding="nearest",
+                is_activation=False,
+            )
+            if prepared is None:
+                msg = (
+                    f"QArray with encoding={unpacked.encoding} and shape={tuple(v.shape)} "
+                    "is not eligible for ONNX Q/DQ lowering under mode='qdq'"
+                )
+                raise ValueError(msg)
+            s_onnx, zp_onnx, axis, block_size = prepared
+            return export_ops.dequantize_linear(
+                v,
+                s_onnx,
+                zp_onnx,
+                axis=axis,
+                block_size=block_size,
+                out_dtype=out_dtype_name,
+            )
+
         v = jax.lax.stop_gradient(unpacked.values)
         s = jax.lax.stop_gradient(unpacked.scale)
         zp = (
@@ -228,7 +272,12 @@ class QArray(_NoDirectOpsMixin):
         )
 
         prepared = export_ops._prepare_onnx_lowering(
-            unpacked.encoding, tuple(v.shape), s, zp, rounding="nearest"
+            unpacked.encoding,
+            tuple(v.shape),
+            s,
+            zp,
+            rounding="nearest",
+            is_activation=False,
         )
         if prepared is not None:
             s_onnx, zp_onnx, axis, block_size = prepared

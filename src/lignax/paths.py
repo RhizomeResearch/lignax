@@ -256,6 +256,78 @@ def derive_leaf_key(
     return k
 
 
+def _combine_pair(left: Any, right: Any) -> Any:
+    """Recombine two complementary partitioned PyTrees taking the first non-None leaf at each slot."""
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if _is_direct_leaf(left):
+        if isinstance(left, QArray) and isinstance(right, QArray):
+            return QArray(
+                values=left.values if left.values is not None else right.values,
+                scale=left.scale if left.scale is not None else right.scale,
+                zero_point=(
+                    left.zero_point if left.zero_point is not None else right.zero_point
+                ),
+                global_scale=(
+                    left.global_scale
+                    if left.global_scale is not None
+                    else right.global_scale
+                ),
+                encoding=left.encoding,
+                compute_dtype=left.compute_dtype,
+                packed=left.packed,
+                pad_last=left.pad_last,
+            )
+        if isinstance(left, StaticQuantizer) and isinstance(right, StaticQuantizer):
+            return StaticQuantizer(
+                scale=left.scale if left.scale is not None else right.scale,
+                zero_point=(
+                    left.zero_point if left.zero_point is not None else right.zero_point
+                ),
+                global_scale=(
+                    left.global_scale
+                    if left.global_scale is not None
+                    else right.global_scale
+                ),
+                spec=left.spec,
+            )
+        if isinstance(left, LearnedQuantizer) and isinstance(right, LearnedQuantizer):
+            return LearnedQuantizer(
+                base_scale=(
+                    left.base_scale if left.base_scale is not None else right.base_scale
+                ),
+                raw_scale=(
+                    left.raw_scale if left.raw_scale is not None else right.raw_scale
+                ),
+                raw_zero_point=(
+                    left.raw_zero_point
+                    if left.raw_zero_point is not None
+                    else right.raw_zero_point
+                ),
+                spec=left.spec,
+            )
+        if isinstance(left, FakeQuantized) and isinstance(right, FakeQuantized):
+            return FakeQuantized(
+                weight=left.weight if left.weight is not None else right.weight,
+                quantizer=_combine_pair(left.quantizer, right.quantizer),
+                compute_dtype=left.compute_dtype,
+            )
+        return left
+    left_children, left_td = jtu.tree_flatten(left, is_leaf=lambda x: x is not left)
+    if left_td == _LEAF_TREEDEF:
+        return left
+    right_children = left_td.flatten_up_to(right)
+    return jtu.tree_unflatten(
+        left_td,
+        [
+            _combine_pair(lc, rc)
+            for lc, rc in zip(left_children, right_children, strict=True)
+        ],
+    )
+
+
 __all__ = [
     "ATOMIC_NODE_TYPES",
     "derive_leaf_key",

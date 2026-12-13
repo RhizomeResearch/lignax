@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
+import jax.export
 import jax.numpy as jnp
 import numpy as np
 
@@ -308,25 +309,27 @@ def granularity_from_dict(d: dict[str, Any]) -> Granularity:
 class BlockedViewSpec:
     """Pure-Python zero-copy blocked-view shape plan for a granularity and tensor shape."""
 
-    scale_shape: tuple[int, ...]
-    x_view_shape: tuple[int, ...]
-    scale_view_shape: tuple[int, ...]
+    scale_shape: tuple[Any, ...]
+    x_view_shape: tuple[Any, ...]
+    scale_view_shape: tuple[Any, ...]
     view_reduce_axes: tuple[int, ...]
     norm_reduce_axes: tuple[int, ...]
 
 
+def _is_valid_shape_dim(d: Any) -> bool:
+    return (type(d) is int and d >= 0) or bool(jax.export.is_symbolic_dim(d))
+
+
 def compute_blocked_view(
     granularity: Granularity,
-    shape: tuple[int, ...],
+    shape: tuple[Any, ...],
     *,
     path: str = "",
 ) -> BlockedViewSpec:
     """Validate ``shape`` against ``granularity`` and compute zero-copy blocked view shapes."""
     loc = f" for leaf {path!r}" if path else ""
-    if not isinstance(shape, tuple) or not all(
-        type(d) is int and d >= 0 for d in shape
-    ):
-        msg = f"Invalid tensor shape {shape!r}{loc}; expected a tuple of non-negative ints"
+    if not isinstance(shape, tuple) or not all(_is_valid_shape_dim(d) for d in shape):
+        msg = f"Invalid tensor shape {shape!r}{loc}; expected a tuple of non-negative ints or symbolic dims"
         raise ValueError(msg)
     ndim = len(shape)
 
@@ -341,7 +344,7 @@ def compute_blocked_view(
 
     def _check_nonzero_reduced(axes: tuple[int, ...]) -> None:
         for pos in axes:
-            if shape[pos] == 0:
+            if type(shape[pos]) is int and shape[pos] == 0:
                 msg = f"Reduced axis {pos - ndim} has length 0{loc} for tensor shape {shape}"
                 raise ValueError(msg)
 
@@ -366,6 +369,12 @@ def compute_blocked_view(
         b_pos = _resolve_neg(granularity.axis)
         norm_r = tuple(sorted(_resolve_neg(ax) for ax in granularity.reduce_axes))
         dim = shape[b_pos]
+        if type(dim) is not int:
+            msg = (
+                f"Block shape mismatch{loc}: shape={shape}, axis={granularity.axis} "
+                f"requires a concrete int dimension, got {dim!r}"
+            )
+            raise ValueError(msg)
         if dim == 0 or dim % granularity.size != 0:
             rem = dim % granularity.size
             msg = (
@@ -410,6 +419,12 @@ def compute_blocked_view(
     (pos_a, orig_a, size_a), (pos_b, orig_b, size_b) = pairs
     for pos, orig, sz in ((pos_a, orig_a, size_a), (pos_b, orig_b, size_b)):
         dim = shape[pos]
+        if type(dim) is not int:
+            msg = (
+                f"Block2D shape mismatch{loc}: shape={shape}, axis={orig} "
+                f"requires a concrete int dimension, got {dim!r}"
+            )
+            raise ValueError(msg)
         if dim == 0 or dim % sz != 0:
             rem = dim % sz
             msg = f"Block2D shape mismatch{loc}: shape={shape}, axis={orig}, size={sz}, remainder={rem}"

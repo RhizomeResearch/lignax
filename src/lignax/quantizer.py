@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
@@ -14,6 +14,7 @@ from lignax import export_ops, numerics
 from lignax.errors import PartitionedNodeError, _NoDirectOpsMixin, _safe_getattr
 from lignax.formats import IntFormat
 from lignax.rounding import (
+    _canonicalize_zero_f32,
     _check_real_floating,
     _grad_scale,
     _ste_box_bound,
@@ -24,10 +25,12 @@ from lignax.spec import (
     Block,
     Channel,
     Encoding,
+    Fixed,
     Learned,
     QSpec,
     Tensor,
     compute_blocked_view,
+    fixed,
     normalize_float_dtype_name,
     scale_to_blocked_view_shape,
 )
@@ -79,6 +82,12 @@ class DynamicQuantizer:
         key: Array | None = None,
         out_dtype: DTypeLike | None = None,
     ) -> Array:
+        if export_ops._get_lowering_state().mode == "qdq":
+            msg = (
+                "DynamicQuantizer cannot be lowered under lowering_context(mode='qdq'); "
+                "use lowering_context(mode='plain_onnx') or calibrate to a StaticQuantizer"
+            )
+            raise ValueError(msg)
         return numerics.fake_quant(x, self.spec, key=key, out_dtype=out_dtype)
 
     def __repr__(self) -> str:
@@ -219,6 +228,84 @@ class StaticQuantizer:
             scale=scale, zero_point=zero_point, global_scale=global_scale, spec=spec
         )
 
+    @classmethod
+    def from_range(cls, r_min: Array, r_max: Array, spec: QSpec) -> StaticQuantizer:
+        """Build a calibrated ``StaticQuantizer`` from observed ``(r_min, r_max)`` bounds."""
+        if not isinstance(spec, QSpec):
+            msg = f"spec must be a QSpec, got {type(spec).__name__}"
+            raise ValueError(msg)
+        enc = spec.encoding
+        if len(enc.scales) != 1:
+            msg = "StaticQuantizer.from_range supports single-level encodings only"
+            raise ValueError(msg)
+        _check_real_floating(r_min, name="r_min")
+        _check_real_floating(r_max, name="r_max")
+        if tuple(r_min.shape) != tuple(r_max.shape):
+            msg = f"r_min shape {tuple(r_min.shape)} must match r_max shape {tuple(r_max.shape)}"
+            raise ValueError(msg)
+
+        r_min_f32 = jnp.asarray(r_min, dtype=jnp.float32)
+        r_max_f32 = jnp.asarray(r_max, dtype=jnp.float32)
+        lvl = enc.scales[0]
+        gran = lvl.granularity
+        if isinstance(gran, Tensor) and gran.reduce_axes is None:
+            if r_min_f32.size != 1:
+                msg = f"Tensor() StaticQuantizer.from_range requires size-1 range arrays, got shape {tuple(r_min_f32.shape)}"
+                raise ValueError(msg)
+            r_min_f32 = jnp.reshape(r_min_f32, ())
+            r_max_f32 = jnp.reshape(r_max_f32, ())
+
+        fmt = enc.format
+        if lvl.symmetric:
+            amax = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
+            if lvl.scale_dtype == "float8_e8m0fnu":
+                scale = numerics._quantize_e8m0_scale(amax, fmt.qmax)
+            elif lvl.scale_dtype == "float8_e4m3fn":
+                scale = numerics._quantize_e4m3_scale(amax / jnp.float32(fmt.qmax))
+            else:
+                raw_s = amax / jnp.float32(fmt.qmax)
+                fallback = max(
+                    spec.range.zero_init_scale / fmt.qmax
+                    if isinstance(spec.range, Learned)
+                    else 1.0,
+                    spec.eps,
+                )
+                scale = jnp.where(
+                    raw_s == jnp.float32(0.0),
+                    jnp.float32(fallback),
+                    jnp.maximum(raw_s, jnp.float32(spec.eps)),
+                )
+            zp: Array | None = None
+        else:
+            r_min_z = jnp.minimum(r_min_f32, jnp.float32(0.0))
+            r_max_z = jnp.maximum(r_max_f32, jnp.float32(0.0))
+            qmin = jnp.float32(fmt.qmin)
+            qmax = jnp.float32(fmt.qmax)
+            span = jnp.float32(fmt.qmax - fmt.qmin)
+            raw_s = r_max_z / span - r_min_z / span
+            fallback = max(
+                spec.range.zero_init_scale / (fmt.qmax - fmt.qmin)
+                if isinstance(spec.range, Learned)
+                else 1.0,
+                spec.eps,
+            )
+            scale = jnp.where(
+                raw_s == jnp.float32(0.0),
+                jnp.float32(fallback),
+                jnp.maximum(raw_s, jnp.float32(spec.eps)),
+            )
+            zp_f32 = _canonicalize_zero_f32(
+                jnp.clip(jnp.rint(qmin - r_min_z / scale), qmin, qmax)
+            )
+            zp = jax.lax.stop_gradient(fmt.encode(zp_f32))
+
+        eff_spec = spec if isinstance(spec.range, Fixed) else replace(spec, range=fixed)
+        return cls.from_parts(
+            jax.lax.stop_gradient(scale),
+            eff_spec,
+            zero_point=zp,
+        )
+
     def __call__(
         self,
         x: Array,
@@ -233,13 +320,22 @@ class StaticQuantizer:
         )
 
         compute_blocked_view(self.spec.encoding.scales[0].granularity, x.shape)
+        mode = export_ops._get_lowering_state().mode
         prepared = export_ops._prepare_onnx_lowering(
             self.spec.encoding,
             tuple(x.shape),
             self.scale,
             self.zero_point,
             rounding=self.spec.rounding,
+            is_activation=True,
         )
+        if mode == "qdq" and prepared is None:
+            msg = (
+                f"StaticQuantizer with encoding={self.spec.encoding}, rounding={self.spec.rounding!r}, "
+                f"scale.shape={tuple(self.scale.shape)}, input.shape={tuple(x.shape)} "
+                "is not eligible for ONNX Q/DQ lowering under mode='qdq'"
+            )
+            raise ValueError(msg)
         if prepared is not None:
             s_onnx, zp_onnx, axis, block_size = prepared
             return export_ops.quantize_dequantize_linear(
@@ -400,6 +496,79 @@ class LearnedQuantizer:
             spec=spec,
         )
 
+    @classmethod
+    def from_range(cls, r_min: Array, r_max: Array, spec: QSpec) -> LearnedQuantizer:
+        """Warm-start a ``LearnedQuantizer`` from observed ``(r_min, r_max)`` bounds."""
+        if not isinstance(spec, QSpec) or not isinstance(spec.range, Learned):
+            msg = "LearnedQuantizer.from_range requires a QSpec with range=Learned(...)"
+            raise ValueError(msg)
+        _check_real_floating(r_min, name="r_min")
+        _check_real_floating(r_max, name="r_max")
+        if tuple(r_min.shape) != tuple(r_max.shape):
+            msg = f"r_min shape {tuple(r_min.shape)} must match r_max shape {tuple(r_max.shape)}"
+            raise ValueError(msg)
+
+        r_min_f32 = jnp.asarray(r_min, dtype=jnp.float32)
+        r_max_f32 = jnp.asarray(r_max, dtype=jnp.float32)
+        enc = spec.encoding
+        fmt = enc.format
+        lvl = enc.scales[0]
+        gran = lvl.granularity
+        if isinstance(gran, Tensor) and gran.reduce_axes is None:
+            if r_min_f32.size != 1:
+                msg = f"Tensor() LearnedQuantizer.from_range requires size-1 range arrays, got shape {tuple(r_min_f32.shape)}"
+                raise ValueError(msg)
+            r_min_f32 = jnp.reshape(r_min_f32, ())
+            r_max_f32 = jnp.reshape(r_max_f32, ())
+
+        _validate_static_scale_structure(enc, tuple(r_min_f32.shape), None, None)
+
+        if lvl.symmetric:
+            amax = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
+            raw_s = amax / jnp.float32(fmt.qmax)
+            zero_s0 = jnp.float32(max(spec.range.zero_init_scale / fmt.qmax, spec.eps))
+            s_0 = jnp.where(
+                raw_s == jnp.float32(0.0),
+                zero_s0,
+                jnp.maximum(raw_s, jnp.float32(spec.eps)),
+            )
+            base_scale = jax.lax.stop_gradient(s_0)
+            return cls(
+                base_scale=base_scale,
+                raw_scale=jnp.ones_like(base_scale),
+                raw_zero_point=None,
+                spec=spec,
+            )
+
+        r_min_z = jnp.minimum(r_min_f32, jnp.float32(0.0))
+        r_max_z = jnp.maximum(r_max_f32, jnp.float32(0.0))
+        qmin = jnp.float32(fmt.qmin)
+        qmax = jnp.float32(fmt.qmax)
+        span = jnp.float32(fmt.qmax - fmt.qmin)
+        raw_s = r_max_z / span - r_min_z / span
+        is_zero = raw_s == jnp.float32(0.0)
+        zero_s0 = jnp.float32(
+            max(spec.range.zero_init_scale / (fmt.qmax - fmt.qmin), spec.eps)
+        )
+        s_0 = jnp.where(is_zero, zero_s0, jnp.maximum(raw_s, jnp.float32(spec.eps)))
+
+        is_signed = isinstance(fmt, IntFormat) and fmt.signed
+        centered_zp = 0.0 if is_signed else float(round((fmt.qmin + fmt.qmax) / 2.0))
+        zp_normal = jnp.clip(jnp.rint(qmin - r_min_z / s_0), qmin, qmax)
+        zp_init = jnp.where(is_zero, jnp.float32(centered_zp), zp_normal)
+        raw_zp = jnp.clip(
+            (zp_init.astype(jnp.float32) - qmin) / span,
+            jnp.float32(0.0),
+            jnp.float32(1.0),
+        )
+        base_scale = jax.lax.stop_gradient(s_0)
+        return cls(
+            base_scale=base_scale,
+            raw_scale=jnp.ones_like(base_scale),
+            raw_zero_point=jax.lax.stop_gradient(raw_zp),
+            spec=spec,
+        )
+
     def _grad_scale_factor(self, n_group: int | None) -> float | None:
         if not isinstance(self.spec.range, Learned):
             msg = "LearnedQuantizer requires QSpec.range to be Learned(...)"
@@ -444,9 +613,19 @@ class LearnedQuantizer:
         *,
         key: Array | None = None,
         out_dtype: DTypeLike | None = None,
+        n_group: int | None = None,
     ) -> Array:
+        if export_ops._get_lowering_state().mode == "qdq":
+            msg = (
+                "LearnedQuantizer cannot be lowered under lowering_context(mode='qdq'); "
+                "call lignax.convert(model) first to freeze it into a StaticQuantizer"
+            )
+            raise ValueError(msg)
         self._check_integrity()
         _check_real_floating(x, name="x")
+        if n_group is not None and (type(n_group) is not int or n_group <= 0):
+            msg = f"n_group must be a positive int or None, got {n_group!r}"
+            raise ValueError(msg)
         gran = self.spec.encoding.scales[0].granularity
         view = compute_blocked_view(gran, x.shape)
         # Validate broadcast compatibility into x_view_shape before computing n_group
@@ -465,9 +644,24 @@ class LearnedQuantizer:
                 msg = f"LearnedQuantizer.{name} shape {tuple(param.shape)} is not broadcast-compatible into {x.shape}"
                 raise ValueError(msg)
 
-        n_group = (x.size // self.raw_scale.size) if x.size > 0 else None
-        s = self.scale(n_group=n_group)
-        zp = self.zero_point(n_group=n_group)
+        if n_group is not None:
+            eff_n_group: int | None = n_group
+        elif all(type(d) is int for d in x.shape):
+            x_size = math.prod(x.shape)
+            eff_n_group = (x_size // self.raw_scale.size) if x_size > 0 else None
+        else:
+            if (
+                isinstance(self.spec.range, Learned)
+                and self.spec.range.grad_scale == "lsq"
+            ):
+                msg = (
+                    "LearnedQuantizer with grad_scale='lsq' requires an explicit positive "
+                    f"integer n_group when input shape contains symbolic dimensions, got {x.shape}"
+                )
+                raise ValueError(msg)
+            eff_n_group = None
+        s = self.scale(n_group=eff_n_group)
+        zp = self.zero_point(n_group=eff_n_group)
         return numerics.fake_quant(
             x, self.spec, scale=s, zero_point=zp, key=key, out_dtype=out_dtype
         )

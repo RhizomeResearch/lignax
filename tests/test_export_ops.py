@@ -16,7 +16,10 @@ from tests.conftest import ref_onnx_dequantize_linear, ref_onnx_quantize_linear
 from lignax import export_ops, formats, numerics, presets, spec
 from lignax.export_ops import (
     MIN_ONNX_OPSET,
+    dequantize_linear_p,
     lowering_context,
+    onnx_lowering_params,
+    quantize_dequantize_linear_p,
 )
 from lignax.export_ops import (
     dequantize_linear as imported_dq,
@@ -25,7 +28,7 @@ from lignax.export_ops import (
     quantize_dequantize_linear as imported_qdq,
 )
 from lignax.qarray import QArray, quantize
-from lignax.quantizer import StaticQuantizer
+from lignax.quantizer import DynamicQuantizer, LearnedQuantizer, StaticQuantizer
 
 # 12-tier runtime import DAG (siblings within a tier must not import each other)
 _IMPORT_TIERS: dict[str, int] = {
@@ -100,46 +103,268 @@ class TestExportOpsSeam:
         assert MIN_ONNX_OPSET["float4_e2m1fn"] == 23
         assert MIN_ONNX_OPSET["int2"] == 25
 
-    def test_lowering_context_intercepts_direct_and_partial_aliases(self) -> None:
-        calls: list[str] = []
-
-        def _fake_dq(
-            codes: jax.Array, scale: jax.Array, zero_point: Any, **kwargs: Any
-        ) -> jax.Array:
-            calls.append(f"dq:{kwargs['out_dtype']}")
-            return jnp.zeros(codes.shape, dtype=jnp.dtype(kwargs["out_dtype"]))
-
-        def _fake_qdq(
-            x: jax.Array, scale: jax.Array, zero_point: Any, **kwargs: Any
-        ) -> jax.Array:
-            calls.append(
-                f"qdq:{kwargs['code_dtype']}:{kwargs['qmin']}:{kwargs['qmax']}"
-            )
-            return jnp.ones_like(x)
-
+    def test_qdq_lowering_context_emits_primitives_and_vmap_batching(self) -> None:
         partial_qdq = functools.partial(
             imported_qdq,
-            qmin=-7.0,
-            qmax=7.0,
-            code_dtype="int4",
+            qmin=-128.0,
+            qmax=127.0,
+            code_dtype="int8",
             axis=0,
             block_size=None,
         )
-        codes = jnp.ones((4, 8), dtype=jnp.int4)
-        x = jnp.ones((4, 8), dtype=jnp.float32)
-        s = jnp.ones((4,), dtype=jnp.float32)
+        codes = jnp.ones((4, 8), dtype=jnp.int8)
+        x = jnp.ones((4, 8), dtype=jnp.float32) * 0.5
+        s = jnp.ones((4,), dtype=jnp.float32) * 0.25
+        zp = jnp.zeros((4,), dtype=jnp.int8)
 
-        with lowering_context(dequantize=_fake_dq, qdq=_fake_qdq):
-            out_dq = imported_dq(
-                codes, s, None, axis=0, block_size=None, out_dtype="bfloat16"
-            )
-            out_qdq = partial_qdq(x, s, None)
+        def _dq_fn(c: jax.Array, sc: jax.Array, z: jax.Array) -> jax.Array:
+            return imported_dq(c, sc, z, axis=0, block_size=None, out_dtype="bfloat16")
 
-        assert out_dq.dtype == jnp.bfloat16
-        np.testing.assert_array_equal(
-            np.asarray(out_qdq), np.ones((4, 8), dtype=jnp.float32)
+        def _qdq_fn(v: jax.Array, sc: jax.Array, z: jax.Array) -> jax.Array:
+            return partial_qdq(v, sc, z)
+
+        with lowering_context(mode="qdq"):
+            dq_jaxpr = jax.make_jaxpr(_dq_fn)(codes, s, zp)
+            qdq_jaxpr = jax.make_jaxpr(_qdq_fn)(x, s, zp)
+            assert [e.primitive for e in dq_jaxpr.jaxpr.eqns] == [dequantize_linear_p]
+            assert [e.primitive for e in qdq_jaxpr.jaxpr.eqns] == [
+                quantize_dequantize_linear_p
+            ]
+            out_dq = jax.jit(_dq_fn)(codes, s, zp)
+            out_qdq = jax.jit(_qdq_fn)(x, s, zp)
+
+        np.testing.assert_allclose(
+            np.asarray(out_dq, dtype=np.float32),
+            np.asarray(_dq_fn(codes, s, zp), dtype=np.float32),
         )
-        assert calls == ["dq:bfloat16", "qdq:int4:-7.0:7.0"]
+        np.testing.assert_allclose(np.asarray(out_qdq), np.asarray(_qdq_fn(x, s, zp)))
+
+        # vmap shifts axis when bdim <= axis, preserves when bdim > axis or axis is None
+        batched_x = jnp.ones((2, 4, 8), dtype=jnp.float32) * 0.5
+        with lowering_context(mode="qdq"):
+            vm_shift = jax.make_jaxpr(
+                jax.vmap(
+                    lambda v: imported_qdq(
+                        v,
+                        s,
+                        zp,
+                        qmin=-128.0,
+                        qmax=127.0,
+                        code_dtype="int8",
+                        axis=0,
+                        block_size=None,
+                    )
+                )
+            )(batched_x)
+            assert vm_shift.jaxpr.eqns[0].primitive is quantize_dequantize_linear_p
+            assert vm_shift.jaxpr.eqns[0].params["axis"] == 1
+
+            # bdim == 2 > axis == 0 preserves axis=0
+            vm_keep = jax.make_jaxpr(
+                jax.vmap(
+                    lambda v: imported_qdq(
+                        v,
+                        s,
+                        None,
+                        qmin=-128.0,
+                        qmax=127.0,
+                        code_dtype="int8",
+                        axis=0,
+                        block_size=None,
+                    ),
+                    in_axes=2,
+                    out_axes=2,
+                )
+            )(jnp.ones((4, 8, 2), dtype=jnp.float32))
+            assert vm_keep.jaxpr.eqns[0].params["axis"] == 0
+
+            # axis=None stays None under vmap
+            vm_tensor = jax.make_jaxpr(
+                jax.vmap(
+                    lambda c: imported_dq(
+                        c,
+                        jnp.float32(0.5),
+                        None,
+                        axis=None,
+                        block_size=None,
+                        out_dtype="float32",
+                    )
+                )
+            )(jnp.ones((2, 4, 8), dtype=jnp.int8))
+            assert vm_tensor.jaxpr.eqns[0].params["axis"] is None
+
+            # Unmapped operand under vmap
+            vm_unmapped = jax.make_jaxpr(
+                jax.vmap(
+                    lambda dummy: (
+                        imported_dq(
+                            codes,
+                            s,
+                            None,
+                            axis=0,
+                            block_size=None,
+                            out_dtype="float32",
+                        )
+                        + dummy
+                    )
+                )
+            )(jnp.zeros((2, 4, 8), dtype=jnp.float32))
+            assert any(
+                e.primitive is dequantize_linear_p for e in vm_unmapped.jaxpr.eqns
+            )
+
+            # Batched scale or zero_point raises ValueError
+            with pytest.raises(ValueError, match="batched scale or zero_point"):
+                jax.vmap(
+                    lambda c, sc: imported_dq(
+                        c, sc, None, axis=0, block_size=None, out_dtype="float32"
+                    )
+                )(
+                    jnp.ones((2, 4, 8), dtype=jnp.int8),
+                    jnp.ones((2, 4), dtype=jnp.float32),
+                )
+            with pytest.raises(ValueError, match="batched scale or zero_point"):
+                jax.vmap(
+                    lambda v, sc: imported_qdq(
+                        v,
+                        sc,
+                        None,
+                        qmin=-128.0,
+                        qmax=127.0,
+                        code_dtype="int8",
+                        axis=0,
+                        block_size=None,
+                    )
+                )(batched_x, jnp.ones((2, 4), dtype=jnp.float32))
+
+        # QArray.dequantize under mode="qdq": requires traced values, elides stop_gradient, handles empty
+        qa_w = quantize(x, presets.w8_per_channel)
+        with lowering_context(mode="qdq"):
+            with pytest.raises(ValueError, match="JAX Tracer"):
+                qa_w.dequantize()
+            qa_jaxpr = jax.make_jaxpr(lambda q: q.dequantize())(qa_w)
+            prims = [e.primitive.name for e in qa_jaxpr.jaxpr.eqns]
+            assert prims == ["squeeze", "lignax.dequantize_linear"]
+            assert "stop_gradient" not in prims
+
+            # Lifting only QArray.values (like jax2onnx.StateInput) constant-folds scale squeeze
+            qa_lifted_jaxpr = jax.make_jaxpr(
+                lambda vals: QArray(
+                    values=vals,
+                    scale=qa_w.scale,
+                    zero_point=qa_w.zero_point,
+                    global_scale=qa_w.global_scale,
+                    encoding=qa_w.encoding,
+                    compute_dtype=qa_w.compute_dtype,
+                ).dequantize()
+            )(qa_w.values)
+            assert [e.primitive.name for e in qa_lifted_jaxpr.jaxpr.eqns] == [
+                "lignax.dequantize_linear"
+            ]
+
+            # Empty QArray fast-returns without calling dequantize_linear_p
+            qa_empty = quantize(
+                jnp.zeros((0, 8), dtype=jnp.float32), presets.w8_per_channel
+            )
+            empty_jaxpr = jax.make_jaxpr(lambda q: q.dequantize())(qa_empty)
+            assert "lignax.dequantize_linear" not in {
+                e.primitive.name for e in empty_jaxpr.jaxpr.eqns
+            }
+
+            # Ineligible QArray fails closed under mode="qdq"
+            qa_nf4 = quantize(x, presets.make_nf4(block_size=4))
+            with pytest.raises(ValueError, match="not eligible for ONNX Q/DQ"):
+                jax.make_jaxpr(lambda q: q.dequantize())(qa_nf4)
+
+        # Quantizers under mode="qdq": eligible StaticQuantizer emits primitive; narrow/Block/Dynamic/Learned fail closed
+        sq_act = StaticQuantizer.from_range(
+            jnp.float32(-2.0), jnp.float32(2.0), presets.a8_static_per_tensor
+        )
+        sq_ch = StaticQuantizer(
+            scale=jnp.ones((1, 8), dtype=jnp.float32) * 0.25,
+            zero_point=None,
+            global_scale=None,
+            spec=spec.QSpec(
+                spec.Encoding(
+                    formats.get("int8"),
+                    (spec.ScaleLevel(spec.Channel((-2,)), "float32", True),),
+                ),
+                spec.fixed,
+            ),
+        )
+        sq_narrow = StaticQuantizer.from_parts(
+            qa_w.scale,
+            spec.QSpec(presets.w8_per_channel.encoding, spec.fixed),
+            target_shape=(4, 8),
+        )
+        dq_act = DynamicQuantizer(presets.a8_dynamic_per_token)
+        lq_act = LearnedQuantizer.from_range(
+            jnp.float32(-2.0), jnp.float32(2.0), presets.a8_learned_per_tensor
+        )
+
+        with lowering_context(mode="qdq"):
+            sq_jaxpr = jax.make_jaxpr(lambda v: sq_act(v))(x)
+            assert [e.primitive for e in sq_jaxpr.jaxpr.eqns] == [
+                quantize_dequantize_linear_p
+            ]
+            # Trailing keepdims (1, 8) on 3D (2, 4, 8) lowers with axis=2
+            sq_ch_jaxpr = jax.make_jaxpr(lambda v: sq_ch(v))(batched_x)
+            assert [e.primitive for e in sq_ch_jaxpr.jaxpr.eqns] == [
+                quantize_dequantize_linear_p
+            ]
+            assert sq_ch_jaxpr.jaxpr.eqns[0].params["axis"] == 2
+
+            with pytest.raises(ValueError, match="not eligible for ONNX Q/DQ"):
+                jax.make_jaxpr(lambda v: sq_narrow(v))(x)
+            with pytest.raises(ValueError, match="DynamicQuantizer"):
+                jax.make_jaxpr(lambda v: dq_act(v))(x)
+            with pytest.raises(ValueError, match="LearnedQuantizer"):
+                jax.make_jaxpr(lambda v: lq_act(v))(x)
+
+        # onnx_lowering_params checks: single-level FP8 scale rejected, is_activation rejects Block/narrow,
+        # symbolic dims supported on unreduced/non-block axes and rejected on block axis.
+        enc_fp8_scale = spec.Encoding(
+            formats.get("fp4_e2m1fn"),
+            (spec.ScaleLevel(spec.Block(-1, 4), "float8_e4m3fn", True),),
+        )
+        assert onnx_lowering_params(enc_fp8_scale, 2)[0] is False
+        enc_blk = spec.Encoding(
+            formats.get("int8"),
+            (spec.ScaleLevel(spec.Block(-1, 4), "float32", True),),
+        )
+        assert onnx_lowering_params(enc_blk, 2, is_activation=False) == (
+            True,
+            1,
+            4,
+            (),
+        )
+        assert onnx_lowering_params(enc_blk, 2, is_activation=True)[0] is False
+        assert onnx_lowering_params(
+            presets.w8_per_channel.encoding, 2, is_activation=False
+        ) == (True, 0, None, (1,))
+        assert (
+            onnx_lowering_params(
+                presets.w8_per_channel.encoding, 2, is_activation=True
+            )[0]
+            is False
+        )
+
+        sym_shape = jax.export.symbolic_shape("B, 4, 8")
+        sym_sds = jax.ShapeDtypeStruct(sym_shape, jnp.float32)
+        with lowering_context(mode="qdq"):
+            sym_jaxpr = jax.make_jaxpr(lambda v: sq_act(v))(sym_sds)
+            assert [e.primitive for e in sym_jaxpr.jaxpr.eqns] == [
+                quantize_dequantize_linear_p
+            ]
+            sym_ch_jaxpr = jax.make_jaxpr(lambda v: sq_ch(v))(sym_sds)
+            assert sym_ch_jaxpr.jaxpr.eqns[0].params["axis"] == 2
+
+        view_sym = spec.compute_blocked_view(spec.Block(-1, 4), sym_shape)
+        assert view_sym.scale_shape[1:] == (4, 2)
+        with pytest.raises(ValueError, match="concrete int dimension"):
+            spec.compute_blocked_view(
+                spec.Block(-1, 4), jax.export.symbolic_shape("4, B")
+            )
 
     def test_narrow_int_format_bounds_preserved_in_default_qdq(self) -> None:
         # int4_narrow clips at -7, whereas full int4 would allow -8
@@ -246,21 +471,10 @@ class TestExportOpsSeam:
             lowering_context(mode="invalid"),
         ):
             pass
-        with (
-            pytest.raises(ValueError, match="cannot be combined"),
-            lowering_context(mode="plain_onnx", qdq=lambda *a, **kw: a[0]),
-        ):
-            pass
-        with (
-            pytest.raises(TypeError, match="callable"),
-            lowering_context(dequantize="not_fn"),  # ty: ignore[invalid-argument-type]
-        ):
-            pass
-        with (
-            pytest.raises(TypeError, match="callable"),
-            lowering_context(qdq="not_fn"),  # ty: ignore[invalid-argument-type]
-        ):
-            pass
+        with pytest.raises(TypeError):
+            lowering_context(dequantize=lambda *a, **kw: a[0])  # ty: ignore[unknown-argument]
+        with pytest.raises(TypeError):
+            lowering_context(qdq=lambda *a, **kw: a[0])  # ty: ignore[unknown-argument]
 
     def test_layer1_fake_quant_never_calls_export_ops(
         self, monkeypatch: pytest.MonkeyPatch
@@ -353,9 +567,13 @@ class TestLayer2ExportRouting:
             "out_dtype": "bfloat16",
         }
 
+        enc_i8_full_ch = spec.Encoding(
+            formats.get("int8"),
+            (spec.ScaleLevel(spec.per_channel_linear(), "float32", True),),
+        )
         sq_1ch = StaticQuantizer.from_parts(
             qa_1ch.scale,
-            spec.QSpec(presets.w8_per_channel.encoding, spec.fixed),
+            spec.QSpec(enc_i8_full_ch, spec.fixed),
             target_shape=(1, 8),
         )
         out_qdq = sq_1ch(x_1ch, out_dtype=jnp.float16)
@@ -364,6 +582,16 @@ class TestLayer2ExportRouting:
         assert qdq_calls[-1]["axis"] == 0
         assert qdq_calls[-1]["block_size"] is None
         assert qdq_calls[-1]["out_dtype"] == "float16"
+
+        # Narrow int8 on StaticQuantizer intentionally bypasses export_ops (is_activation=True)
+        prev_qdq_count = len(qdq_calls)
+        sq_narrow = StaticQuantizer.from_parts(
+            qa_1ch.scale,
+            spec.QSpec(presets.w8_per_channel.encoding, spec.fixed),
+            target_shape=(1, 8),
+        )
+        assert sq_narrow(x_1ch).shape == (1, 8)
+        assert len(qdq_calls) == prev_qdq_count
 
         # Per-tensor reshapes scale to scalar () and axis=None
         qa_tensor = quantize(jnp.ones((4, 8), dtype=jnp.float32), presets.a8_per_tensor)

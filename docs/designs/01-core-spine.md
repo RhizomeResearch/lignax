@@ -1,8 +1,8 @@
 # Design 01: Lignax Core Spine
 
 - **Author:** clementpoiret
-- **Status:** Shipped (`v0.1.1`)
-- **Date:** 2026-12-12
+- **Status:** Implemented (`v0.1.2`)
+- **Date:** 2026-12-14
 
 ______________________________________________________________________
 
@@ -275,7 +275,8 @@ import order):
 |  Canonical path codec, QuantPlan -> compile_plan -> PlanManifest JSON       |
 |  extract_manifest, explain, apply_plan, prepare, scoped resolve, convert    |
 |  strict strip, converted_template & prepared_template, compatibility        |
-|  leaf_roles, roles, trainable_mask, decay_mask, clip_latent, health         |
+|  leaf_roles, roles, trainable_mask, decay_mask, partition, combine,          |
+|  clip_latent, quantizer_health, quantized_codes, grid_flip_fraction        |
 +-----------------------------------------------------------------------------+
                                     |
                                     v
@@ -293,7 +294,8 @@ import order):
 +-----------------------------------------------------------------------------+
 | Layer 4.1 (Provisional, Import Slot 1.5): Export Lowering Seam              |
 |  lignax.export_ops (dequantize_linear, quantize_dequantize_linear,          |
-|  ContextVar lowering_context with mode="default" | "plain_onnx")            |
+|  dequantize_linear_p, quantize_dequantize_linear_p,                        |
+|  ContextVar lowering_context with mode="default" | "plain_onnx" | "qdq")   |
 +-----------------------------------------------------------------------------+
                                     |
                                     v
@@ -319,18 +321,18 @@ import order):
 | Layer 1 (`Normative`)     | [`src/lignax/rounding.py`](../../src/lignax/rounding.py)     | `VALID_ROUNDING_MODES`, `round_to`, `GradientEstimator`, `ste_clipped`, `ste_identity`, and internal decoupled STE / `_grad_scale` primitives                                                                                                                                                                                                                                                                                                                                                 |
 | Layer 1 + 4.2             | [`src/lignax/formats.py`](../../src/lignax/formats.py)       | `Format`, `IntFormat`, `FloatFormat`, `CodebookFormat`, `ALLOWED_INT_BITS`, `NF4_LEVELS`, `lanes_per_byte`, `compute_pad_last`, `register`, `get`, `from_descriptor`, `from_native_dtype`, `list_formats`                                                                                                                                                                                                                                                                                     |
 | Layer 1 + 4.2             | [`src/lignax/spec.py`](../../src/lignax/spec.py)             | `Tensor`, `Channel`, `Block`, `Block2D`, `Granularity`, `per_channel_linear`, `per_channel_conv2d`, `per_token`, `granularity_from_dict`, `BlockedViewSpec`, `compute_blocked_view`, `scale_to_blocked_view_shape`, `VALID_SCALE_DTYPES`, `ScaleLevel`, `Encoding`, `EncodingLayout`, `storage_bits`, `AbsMax`/`absmax`, `MinMax`/`minmax`, `Fixed`/`fixed`, `Learned`/`learned`, `CustomRangeEstimator`, `RangeEstimator`, `QSpec`, `normalize_float_dtype_name`, `validate_aux_data_object` |
-| Layer 1 + 4.2             | [`src/lignax/presets.py`](../../src/lignax/presets.py)       | Built-in `QSpec` presets: `w4_per_channel`, `w8_per_channel`, `a8_per_tensor`, `mxfp4`, `mxfp8`, `nvfp4`, `nvfp4_2d`, `make_nf4`, `nf4`                                                                                                                                                                                                                                                                                                                                                       |
+| Layer 1 + 4.2             | [`src/lignax/presets.py`](../../src/lignax/presets.py)       | Built-in `QSpec` presets: `w4_per_channel`, `w8_per_channel`, `a8_per_tensor`, `a8_dynamic_per_token`, `a8_static_per_tensor`, `a8_learned_per_tensor`, `mxfp4`, `mxfp8`, `nvfp4`, `nvfp4_2d`, `make_nf4`, `nf4`                                                                                                                                                                                                                                                                              |
 | Layer 1 + 4.2             | [`src/lignax/numerics.py`](../../src/lignax/numerics.py)     | `estimate_absmax`, `estimate_minmax`, `representable_range`, `fake_quant`, `quantize_raw`, `dequantize`                                                                                                                                                                                                                                                                                                                                                                                       |
-| Layer 4.1 (`Provisional`) | [`src/lignax/export_ops.py`](../../src/lignax/export_ops.py) | `MIN_ONNX_OPSET`, `lowering_context`, `onnx_lowering_params`, `to_onnx_canonical_param`, `dequantize_linear`, `quantize_dequantize_linear`                                                                                                                                                                                                                                                                                                                                                    |
+| Layer 4.1 (`Provisional`) | [`src/lignax/export_ops.py`](../../src/lignax/export_ops.py) | `MIN_ONNX_OPSET`, `lowering_context`, `onnx_lowering_params`, `to_onnx_canonical_param`, `dequantize_linear`, `dequantize_linear_p`, `quantize_dequantize_linear`, `quantize_dequantize_linear_p`                                                                                                                                                                                                                                                                                             |
 | Layer 2 (`Normative`)     | [`src/lignax/packing.py`](../../src/lignax/packing.py)       | `pack_values`, `unpack_values`, pure-NumPy host `pack_values_host` / `unpack_values_host` / `validate_codes_host`, `deserialise_filter_spec`                                                                                                                                                                                                                                                                                                                                                  |
 | Layer 2 (`Normative`)     | [`src/lignax/qarray.py`](../../src/lignax/qarray.py)         | `QArray`, `quantize`, `pack_tree`, `unpack_tree`, `validate_sharding`                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Layer 2 (`Normative`)     | [`src/lignax/quantizer.py`](../../src/lignax/quantizer.py)   | `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`, `Quantizer`, `FakeQuantized`                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Layer 3 (`Normative`)     | [`src/lignax/paths.py`](../../src/lignax/paths.py)           | `ATOMIC_NODE_TYPES`, `is_atomic_node`, `split_unescaped_dots`, `match_glob`, `iter_tree_leaves`, `map_tree_leaves`, `validate_partition_axes_arg`, `derive_leaf_key`, `key_path_to_str`                                                                                                                                                                                                                                                                                                       |
+| Layer 2 (`Normative`)     | [`src/lignax/quantizer.py`](../../src/lignax/quantizer.py)   | `DynamicQuantizer`, `StaticQuantizer` (incl. `from_range`), `LearnedQuantizer` (incl. `from_range`, `n_group`), `Quantizer`, `FakeQuantized`                                                                                                                                                                                                                                                                                                                                                  |
+| Layer 3 (`Normative`)     | [`src/lignax/paths.py`](../../src/lignax/paths.py)           | `ATOMIC_NODE_TYPES`, `is_atomic_node`, `split_unescaped_dots`, `match_glob`, `iter_tree_leaves`, `map_tree_leaves`, `validate_partition_axes_arg`, `derive_leaf_key`, `key_path_to_str`, internal `_combine_pair` splicer                                                                                                                                                                                                                                                                     |
 | Layer 3 (`Normative`)     | [`src/lignax/plan.py`](../../src/lignax/plan.py)             | `Pattern`, `TypeQualname`, `MinNdim`, `MaxNdim`, `MinSize`, `And`, `Or`, `Not`, `LeafPredicate`, `Rule`, `QuantPlan`, `ManifestEntry`, `PlanManifest`, `PlanReport`, `explain`, `compile_plan`, `extract_manifest`, `verify_plan_compatibility`, `apply_plan`                                                                                                                                                                                                                                 |
-| Layer 3 (`Normative`)     | [`src/lignax/roles.py`](../../src/lignax/roles.py)           | `ROLE_LATENT_WEIGHT`, `ROLE_QUANT_SCALE`, `ROLE_QUANT_ZERO_POINT`, `ROLE_QUANT_FROZEN`, `leaf_roles`, `roles`, `trainable_mask`, `decay_mask` (note: top-level `lignax.roles` exports the `roles(model)` function)                                                                                                                                                                                                                                                                            |
-| Layer 3 (`Normative`)     | [`src/lignax/hygiene.py`](../../src/lignax/hygiene.py)       | `clip_latent`, `quantizer_health`, `quantization_snr`, `tree_nbytes`                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Layer 3 (`Normative`)     | [`src/lignax/lifecycle.py`](../../src/lignax/lifecycle.py)   | `prepare`, `resolve` (with `prefix=`), `convert`, `strip`, `with_compute_dtype`, `converted_template`, `prepared_template`                                                                                                                                                                                                                                                                                                                                                                    |
-| Top-level                 | [`src/lignax/__init__.py`](../../src/lignax/__init__.py)     | Public top-level re-exports (`__all__`, including `packing` submodule) and `__version__` (PEP 561 typing marker in [`src/lignax/py.typed`](../../src/lignax/py.typed))                                                                                                                                                                                                                                                                                                                        |
+| Layer 3 (`Normative`)     | [`src/lignax/roles.py`](../../src/lignax/roles.py)           | `ROLE_LATENT_WEIGHT`, `ROLE_QUANT_SCALE`, `ROLE_QUANT_ZERO_POINT`, `ROLE_QUANT_FROZEN`, `leaf_roles`, `roles`, `trainable_mask`, `decay_mask(..., decay_latent=True)`, `partition`, `combine` (note: top-level `lignax.roles` exports the `roles(model)` function)                                                                                                                                                                                                                            |
+| Layer 3 (`Normative`)     | [`src/lignax/hygiene.py`](../../src/lignax/hygiene.py)       | `clip_latent(model, frozen=None, ...)`, `quantizer_health(model, frozen=None, *, partition_axes=None)`, `quantized_codes`, `grid_flip_fraction`, `quantization_snr`, `tree_nbytes`                                                                                                                                                                                                                                                                                                            |
+| Layer 3 (`Normative`)     | [`src/lignax/lifecycle.py`](../../src/lignax/lifecycle.py)   | `prepare`, `resolve` (with `prefix=`), `convert` (converting `FakeQuantized -> QArray` and standalone `LearnedQuantizer -> StaticQuantizer`), `strip`, `with_compute_dtype`, `converted_template`, `prepared_template`                                                                                                                                                                                                                                                                        |
+| Top-level                 | [`src/lignax/__init__.py`](../../src/lignax/__init__.py)     | Public top-level re-exports (`__all__`, including `packing`, `partition`, `combine`, `quantized_codes`, `grid_flip_fraction`) and `__version__` (PEP 561 typing marker in [`src/lignax/py.typed`](../../src/lignax/py.typed))                                                                                                                                                                                                                                                                 |
 
 **Conformance test suites:** [`tests/conftest.py`](../../tests/conftest.py) (shared mock PyTrees, ONNX float32
 references, raw `.npy` builders), [`tests/test_formats_conformance.py`](../../tests/test_formats_conformance.py)
@@ -416,8 +418,9 @@ class Format(Protocol):
   fixed `[qmin, qmax]` interval regardless of `ScaleLevel.symmetric`. Presets in
   [`presets.py`](../../src/lignax/presets.py) pick narrow formats for symmetric weights (`presets.w4_per_channel` uses
   `"int4_narrow"` with `learned()`; `presets.w8_per_channel` uses `"int8_narrow"` with `absmax`) and full formats for
-  fusion-safe ONNX activations (`presets.a8_per_tensor` uses `"int8"` with `Tensor()` and `absmax`). `FloatFormat`
-  validates `(name, e, m, bias, has_inf, has_nan)` against the three built-in `ml_dtypes`-backed mini-float formats
+  fusion-safe ONNX activations (`presets.a8_per_tensor`, `presets.a8_dynamic_per_token`, `presets.a8_static_per_tensor`,
+  and `presets.a8_learned_per_tensor` all use full-range `"int8"`). `FloatFormat` validates
+  `(name, e, m, bias, has_inf, has_nan)` against the three built-in `ml_dtypes`-backed mini-float formats
   (`"fp8_e4m3fn"`, `"fp8_e5m2"`, `"fp4_e2m1fn"`) and serializes via `{"kind": "float", "name": self.name}`; custom
   floating grids implement the `Format` protocol directly and register via `formats.register(...)`.
 - **Single format registry ([`formats.py`](../../src/lignax/formats.py)):** Lignax maintains one registry mapping
@@ -748,15 +751,17 @@ class QArray:
     such as `0x88` in `int4_narrow`) and on `CodebookFormat` indices outside `[0, len(fmt.levels) - 1]` (regardless of
     `bits`, also rejecting dirty upper bits on `uint4`).
 - **`dequantize(dtype: DTypeLike | None = None) -> Array`:** Enforces Whole-Node Integrity, validates and normalizes
-  `out_dtype_name = self.compute_dtype if dtype is None else jnp.dtype(dtype).name`, and applies `jax.lax.stop_gradient`
-  to `values`, `scale`, `zero_point`, and `global_scale` (blocking gradients into frozen weights during QLoRA while
-  preserving activation gradients `dL/dx`). Unpacks first if `self.packed` is `True`. For ONNX-exportable single-level
-  encodings (Section 4.1), converts `scale` (and `zero_point`) to ONNX-canonical shapes via explicit-axis operations
-  (`jnp.reshape(s, ())` for `Tensor(None)`, `jnp.squeeze(s, axis=normalized_reduce_axes)` for `Channel`—preserving
-  `(1,)` on 1-channel `(1, K)` weights—and unchanged shape for `Block(..., reduce_axes=())`), normalizes `axis` to
-  `0 <= axis < values.ndim` (or `None` for per-tensor), and calls
-  `lignax.export_ops.dequantize_linear(..., out_dtype=out_dtype_name)` via module-attribute lookup; non-exportable or
-  two-level encodings dispatch to Layer 1 float32 decode.
+  `out_dtype_name = self.compute_dtype if dtype is None else jnp.dtype(dtype).name`, returns early on empty
+  `self.values.size == 0` arrays, and unpacks first if `self.packed` is `True`. Under `lowering_context(mode="qdq")`,
+  fails closed with `ValueError` if `not isinstance(self.values, jax.core.Tracer)` (preventing silent `EvalTrace`
+  constant folding when raw codes were not lifted via `jax2onnx.StateInput(..., overridable=False)`) or if
+  `_prepare_onnx_lowering(..., is_activation=False)` returns `None`, and elides `jax.lax.stop_gradient` so downstream
+  exporters bind the traced weight operand directly without a spurious `Identity` node. Under `mode="default"` and
+  `mode="plain_onnx"`, applies `jax.lax.stop_gradient` to `values`, `scale`, `zero_point`, and `global_scale` (blocking
+  gradients into frozen weights during QLoRA while preserving activation gradients `dL/dx`), and for ONNX-exportable
+  single-level encodings (Section 4.1) routes ONNX-canonical operands through
+  `lignax.export_ops.dequantize_linear(..., out_dtype=out_dtype_name)` via module-attribute lookup (while non-exportable
+  or two-level encodings dispatch to Layer 1 float32 decode).
 - **1-byte `ml_dtypes` deserialization helper (`lignax.deserialise_filter_spec(f, x, *, fallback=None)`):** A pure-JAX
   replacement for `eqx.default_deserialise_filter_spec` (with zero Equinox import):
   - When `x` is a `jax.Array`, `jax.ShapeDtypeStruct`, `np.ndarray`, or `np.generic` whose dtype belongs to the eight
@@ -826,22 +831,26 @@ class FakeQuantized:
     compute_dtype: str               # canonical output dtype name for resolve() and convert() (default: jnp.dtype(weight.dtype).name, or "float32" on None/typeless placeholders)
 ```
 
-- **`__call__(self, x, *, key=None, out_dtype=None) -> Array` and `StaticQuantizer.from_parts`:** Evaluates fake
-  quantization in float32 and casts the output to `out_dtype` (defaulting to `x.dtype`) in one step without intermediate
-  double-rounding, enforcing Whole-Node Integrity on `StaticQuantizer` and `LearnedQuantizer` (so standalone Meristax
-  activation quantizers raise `PartitionedNodeError` on partitioned slices).
+- **`__call__(self, x, *, key=None, out_dtype=None) -> Array`, `StaticQuantizer.from_parts`, and `from_range`:**
+  Evaluates fake quantization in float32 and casts the output to `out_dtype` (defaulting to `x.dtype`) in one step
+  without intermediate double-rounding, enforcing Whole-Node Integrity on `StaticQuantizer` and `LearnedQuantizer` (so
+  standalone Meristax activation quantizers raise `PartitionedNodeError` on partitioned slices). Standalone
+  `Tensor(reduce_axes=None)` `StaticQuantizer` and `LearnedQuantizer` nodes emit canonical **0D `()` scalar** scales and
+  zero-points (preventing rank inflation when called on varying input ranks).
   `StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None)` validates child
   presence, dtypes, and either exact `target_shape` layout when `target_shape` is supplied or structural
   scale/zero-point/global-scale compatibility when `target_shape=None` (`zero_point.shape == scale.shape`, all-singleton
-  `global_scale` and `Tensor()` `scale`, and singleton dimensions at every `reduce_axes` position). For ONNX-exportable
-  single-level specs (`rounding == "nearest"`, Section 4.1), `StaticQuantizer.__call__` converts `scale`/`zero_point` to
-  ONNX-canonical shapes via explicit-axis operations, normalizes `axis` to `0 <= axis < x.ndim` (or `None`) and
-  `out_dtype` via `jnp.dtype(...).name`, and routes through
+  `global_scale` and `Tensor()` `scale`, and singleton dimensions at every `reduce_axes` position).
+  `StaticQuantizer.from_range(r_min, r_max, spec)` and `LearnedQuantizer.from_range(r_min, r_max, spec)` construct
+  zero-inclusive calibrated quantizers from observed `(r_min, r_max)` extrema (clamping `r_min <= 0 <= r_max` on
+  asymmetric specs, using `zero_init_scale / qmax` or `1.0` floored by `spec.eps` on degenerate all-zero ranges). Under
+  `lowering_context(mode="qdq")`, `DynamicQuantizer.__call__`, `LearnedQuantizer.__call__`, and ineligible
+  `StaticQuantizer.__call__` fail closed with `ValueError`; eligible `StaticQuantizer.__call__` routes through
   `lignax.export_ops.quantize_dequantize_linear(..., out_dtype=..., estimator=self.spec.estimator)` via module-attribute
-  lookup. `LearnedQuantizer.__call__` validates non-empty reduced axes and broadcast compatibility against `x.shape`,
-  computes `n_group = (x.size // self.raw_scale.size) if x.size > 0 else None` (avoiding `0 / 0` when an unreduced batch
-  axis has length `0`), and delegates to Layer 1 `numerics.fake_quant` with `scale=self.scale(n_group=n_group)` and
-  `zero_point=self.zero_point(n_group=n_group)`.
+  lookup (with `_prepare_onnx_lowering(..., is_activation=True)`). `LearnedQuantizer.__call__(..., n_group=None)`
+  accepts symbolic dimensions on unreduced axes (guarding `x.size` via concrete-`int` checks and raising `ValueError` on
+  symbolic `grad_scale="lsq"` unless an explicit positive integer `n_group` override is passed) and delegates to Layer 1
+  `numerics.fake_quant`.
 - **`LearnedQuantizer.init(spec, example)`:** Computes initial `(s_0, zp_init)` from `example` using `spec.range.init`
   (default `absmax` for symmetric, `minmax` for asymmetric). When an initial slice or tensor has `raw_scale == 0.0`
   (e.g., zero-initialized residual or `AdaLN-Zero` modulation layers), sets
@@ -1055,12 +1064,14 @@ state transitions, and semantic role strings freeze with Design 01.
     axes, or a `(canonical_path, weight) -> tuple[str, ...]` selector when FSDP-sharded and TP-replicated leaves coexist
     in one subtree—so replicated axes stay bit-identical.
 - **`convert(model, *, key=None, layer_index=None, partition_axes=None)`:** Converts every `FakeQuantized` node to a
-  live (`packed=False`) `QArray`, copying `FakeQuantized.compute_dtype` onto `QArray.compute_dtype`. On
-  `LearnedQuantizer`, folds `s_0 * jnp.maximum(u, eps)` into `QArray.scale` and
-  `jnp.rint(qmin + jnp.clip(raw_zero_point, 0.0, 1.0) * (qmax - qmin)).astype(native_dtype)` into `QArray.zero_point`.
-  If a node has `rounding="stochastic"` and `key is None`, `convert` uses deterministic `"nearest"` rounding (preventing
-  accidental non-deterministic inference checkpoints unless `key` is explicitly supplied, in which case `layer_index`
-  and `partition_axes` apply identically to `resolve`).
+  live (`packed=False`) `QArray` (copying `FakeQuantized.compute_dtype` onto `QArray.compute_dtype`) **and** converts
+  every standalone `LearnedQuantizer` node to a frozen `StaticQuantizer` (`range=fixed`, preserving `"nearest"` or
+  `"floor"` rounding, and raising `ValueError` on `rounding="stochastic"`). On `LearnedQuantizer`, folds
+  `s_0 * jnp.maximum(u, eps)` into `scale` and
+  `jnp.rint(qmin + jnp.clip(raw_zero_point, 0.0, 1.0) * (qmax - qmin)).astype(native_dtype)` into `zero_point`. If a
+  `FakeQuantized` node has `rounding="stochastic"` and `key is None`, `convert` uses deterministic `"nearest"` rounding
+  (preventing accidental non-deterministic inference checkpoints unless `key` is explicitly supplied, in which case
+  `layer_index` and `partition_axes` apply identically to `resolve`).
 - **`encoding.layout` templates, `storage_bits`, and `verify_plan_compatibility`:**
   - `Encoding.layout(shape, compute_dtype, *, packed: bool = False, path: str = "") -> EncodingLayout` (built on
     `compute_blocked_view(granularity, shape, *, path: str = "")`) is a pure-Python shape/dtype calculator in Layer 1
@@ -1103,23 +1114,31 @@ state transitions, and semantic role strings freeze with Design 01.
   - `"quant.frozen"`: all `QArray` children (`values`, `scale`, `zero_point`, `global_scale`), all `StaticQuantizer`
     children (`scale`, `zero_point`, `global_scale`), and `LearnedQuantizer.base_scale`
   - `None`: all non-Lignax leaves (and preserved `None` children)
-- **`trainable_mask(model)` and `decay_mask(model, *, min_ndim: int = 2)`:** Exempt from Whole-Node Integrity
-  (preserving `None` children as `None` so both `decay_mask(params)` and the 1-arg callable `mask=lignax.decay_mask`
-  match partitioned `params` treedefs for `optax.adamw`):
+- **`trainable_mask(model)`, `decay_mask(model, *, min_ndim: int = 2, decay_latent: bool = True)`,
+  `partition(model, mask=None)`, and `combine(trainable, frozen, *rest)`:** Exempt from Whole-Node Integrity (preserving
+  `None` children as `None` so both `decay_mask(params)` and the 1-arg callable `mask=lignax.decay_mask` match
+  partitioned `params` treedefs for `optax.adamw`):
   - `trainable_mask`: `True` for real floating arrays whose role is not `"quant.frozen"`, `False` for all other
     non-`None` leaves. Safe drop-in filter for standalone `eqx.filter` / `eqx.partition` / Optax.
   - `decay_mask`: `False` unconditionally for `"quant.frozen"`, `"quant.scale"`, `"quant.zero_point"`, and non-floating
     non-`None` leaves regardless of tensor rank (eliminating the rank `>= 2` `keepdims=True` scale weight-decay trap
-    without inverting Optax's `mask=True -> apply decay` polarity), and `leaf.ndim >= min_ndim` (default `min_ndim=2`)
-    for `"latent_weight"` and non-Lignax real floating leaves (`role is None`), decaying 2D+ weights/LoRA adapters while
+    without inverting Optax's `mask=True -> apply decay` polarity); `False` for `"latent_weight"` when
+    `decay_latent=False` (ParetoQ), and `leaf.ndim >= min_ndim` (default `min_ndim=2`) for `"latent_weight"` (when
+    `decay_latent=True`) and non-Lignax real floating leaves (`role is None`), decaying 2D+ weights/LoRA adapters while
     skipping 0D/1D biases and norm gains by default.
+  - `partition(model, mask=None)` and `combine(trainable, frozen, *rest)`: pure-JAX PyTree partition/recombine helpers
+    (reusing `paths._combine_pair`) defaulting to `trainable_mask(model)` so standalone JAX/Optax QAT loops need no
+    Equinox dependency to separate trainable and frozen leaves.
 - **`representable_range(encoding, scale, zero_point=None, *, global_scale=None)` and
-  `clip_latent(model, *, learned_margin_steps=0.5, return_metrics=False)`:**
+  `clip_latent(model, frozen=None, *, learned_margin_steps=0.5, return_metrics=False)`:**
   - `representable_range` returns `(lo, hi)` in float32 where `eff_scale = scale.astype(jnp.float32)` (or
     `scale.astype(jnp.float32) * global_scale.astype(jnp.float32)` for two-level encodings; `global_scale` raises
     `ValueError` unless `len(encoding.scales) == 2`), `lo = (qmin - zp) * eff_scale`, and `hi = (qmax - zp) * eff_scale`
     (omitting `zp` when `symmetric=True`).
-  - `clip_latent` requires the combined model (enforces Whole-Node Integrity), reshapes `weight` and `(lo, hi)` /
+  - `clip_latent` operates on either a combined model (`frozen=None`) or a partitioned `(trainable, frozen)` pair
+    (splicing frozen quantizer fields such as `LearnedQuantizer.base_scale` or `StaticQuantizer` scales without mutating
+    or returning frozen leaves), projects standalone `LearnedQuantizer` `raw_scale`/`raw_zero_point` leaves alongside
+    `FakeQuantized` weights, enforces Whole-Node Integrity on the combined view, reshapes `weight` and `(lo, hi)` /
     `eff_scale` into Section 1.3's zero-copy blocked view `(..., n_blocks, block_size, ...)` for `Block` and `Block2D`
     granularities (reshaping clipped `weight` back to `weight.shape`), and clips in `weight.dtype` master precision:
     - `DynamicQuantizer`: no-op (scale derives from the weight itself).
@@ -1140,20 +1159,25 @@ state transitions, and semantic role strings freeze with Design 01.
     - When `return_metrics=True`, returns `(clipped_model, metrics)` scoped to `StaticQuantizer` and `LearnedQuantizer`
       `FakeQuantized` leaves (`global_clipped_fraction` returning `jnp.zeros((), jnp.float32)` at trace time when total
       eligible element count is `0`, while retaining `0.0` `per_leaf` entries for any 0-size eligible leaves).
-- **`quantizer_health(model)` and `quantization_snr(float_model, q_model)`
+- **`quantizer_health(model, frozen=None, *, partition_axes=None)`, `quantized_codes(model, frozen=None)`,
+  `grid_flip_fraction(before, after, frozen=None, *, partition_axes=None)`, and `quantization_snr(float_model, q_model)`
   ([`hygiene.py`](../../src/lignax/hygiene.py)):** Pure-JAX, JIT-compatible diagnostics with zero host synchronization
-  (both enforcing Whole-Node Integrity). `quantizer_health` inspects both `FakeQuantized.quantizer` and standalone
-  `StaticQuantizer` / `LearnedQuantizer` nodes (ignoring `DynamicQuantizer` and `QArray`; returning zero-initialized
-  summary fields and an empty per-leaf dict if none are present), applying Section 1.3's zero-copy blocked-view reshape
-  on `Block`/`Block2D` for `saturation_fraction`, evaluating `scale_min`, `scale_max`, and `nonfinite_scale_count` on
-  effective float32 scale (`base_scale * jnp.maximum(raw_scale, eps)` for `LearnedQuantizer`; `scale.astype(f32)` or
-  `scale.astype(f32) * global_scale.astype(f32)` for `StaticQuantizer`, reducing single-level `float8_e8m0fnu` scales in
-  `uint8` code order per leaf and reducing multi-leaf global `scale_min`/`scale_max` in IEEE-754 integer order whenever
-  any `float8_e8m0fnu` leaf is present so XLA CPU DAZ/FTZ does not flush code `0x00` ($2^{-127}$) to `0.0`), evaluating
-  global `scale_at_eps_fraction` strictly over `LearnedQuantizer.raw_scale` elements (`0.0` on `StaticQuantizer` with
-  `0` global denominator elements), and returning `jnp.zeros((), jnp.float32)` at trace time whenever any global
-  fraction's static denominator is `0` (including standalone quantizers, which contribute `0.0` per-leaf and `0` global
-  denominator elements to `saturation_fraction`). `quantization_snr` reconstructs `QArray` and `FakeQuantized` leaves at
+  (accepting optional `frozen` splices on `quantizer_health`, `quantized_codes`, and `grid_flip_fraction`, and optional
+  SPMD `partition_axes` collectives on `quantizer_health` and `grid_flip_fraction`). `quantizer_health` inspects both
+  `FakeQuantized.quantizer` and standalone `StaticQuantizer` / `LearnedQuantizer` nodes (ignoring `DynamicQuantizer` and
+  `QArray`; returning zero-initialized summary fields and an empty per-leaf dict if none are present), applying Section
+  1.3's zero-copy blocked-view reshape on `Block`/`Block2D` for `saturation_fraction`, evaluating `scale_min`,
+  `scale_max`, and `nonfinite_scale_count` on effective float32 scale (`base_scale * jnp.maximum(raw_scale, eps)` for
+  `LearnedQuantizer`; `scale.astype(f32)` or `scale.astype(f32) * global_scale.astype(f32)` for `StaticQuantizer`,
+  reducing single-level `float8_e8m0fnu` scales in `uint8` code order per leaf and reducing multi-leaf global
+  `scale_min`/`scale_max` in IEEE-754 integer order whenever any `float8_e8m0fnu` leaf is present so XLA CPU DAZ/FTZ
+  does not flush code `0x00` ($2^{-127}$) to `0.0`), evaluating global `scale_at_eps_fraction` strictly over
+  `LearnedQuantizer.raw_scale` elements (`0.0` on `StaticQuantizer` with `0` global denominator elements), and returning
+  `jnp.zeros((), jnp.float32)` at trace time whenever any global fraction's static denominator is `0` (including
+  standalone quantizers, which contribute `0.0` per-leaf and `0` global denominator elements to `saturation_fraction`).
+  `quantized_codes` extracts deterministic integer/FP/codebook code arrays for every `QArray` and `FakeQuantized` leaf,
+  and `grid_flip_fraction` measures the per-leaf and global fraction of quantized codes that changed between two
+  snapshots (for QAT oscillation telemetry). `quantization_snr` reconstructs `QArray` and `FakeQuantized` leaves at
   `out_dtype=jnp.float32` (isolating quantization grid error from `compute_dtype` matmul casting, skipping unchanged
   plain float leaves, evaluating `rounding="stochastic"` `FakeQuantized` leaves deterministically with `"nearest"`, and
   raising `ValueError` on missing, non-floating, or shape-mismatched paths in `float_model`) to compute per-leaf SQNR
@@ -1205,12 +1229,10 @@ def quantize_dequantize_linear(
 ) -> Array: ...
 ```
 
-- **Dual interception contract:** Supports both `jax2onnx`'s `MonkeyPatchSpec(target="lignax.export_ops", attr=...)`
-  (see [`src/lignax/EGM.md`](../../src/lignax/EGM.md#export-lowering-invariants) for the module-attribute lookup,
-  no-import-time-`@jax.jit`, and Layer 1 isolation invariants) and a thread-safe `contextvars.ContextVar` hook
-  configured by `export_ops.lowering_context(*, dequantize=None, qdq=None, mode: str = "default")` at trace time (zero
-  runtime overhead under `jit`), making lowering immune to `from lignax.export_ops import ...` or `functools.partial`
-  aliases:
+- **Trace-time lowering modes and JAX primitives (`lowering_context`, `dequantize_linear_p`,
+  `quantize_dequantize_linear_p`):** Configures lowering via a thread-safe `contextvars.ContextVar`
+  `export_ops.lowering_context(mode: Literal["default", "plain_onnx", "qdq"] = "default")` (with zero runtime overhead
+  under `jit`, and still supporting module-attribute lookup `export_ops.<fn>`):
   - `mode="default"`: delegates unhooked calls to Layer 1 arithmetic (`uint32` FP8/FP4 oracle and DAZ/FTZ-safe
     `float8_e8m0fnu` exponent-split decode active during JAX training/inference).
   - `mode="plain_onnx"`: emits ONNX `Cast`-only arithmetic without opset-26 `BitCast` for both `dequantize_linear`
@@ -1221,18 +1243,29 @@ def quantize_dequantize_linear(
     `NaN`, clamps non-`NaN` values including `±Inf` of `x_f32 / scale_f32` to `[qmin, qmax]` when `not has_inf` while
     preserving `±Inf` on `float8_e5m2`, and uses native `ml_dtypes` casts `.astype(code_dtype).astype(jnp.float32)` for
     floating element formats).
-  - Unknown `mode` values or combining `mode="plain_onnx"` with a custom `qdq` hook raise `ValueError`.
+  - `mode="qdq"`: binds custom JAX primitives `dequantize_linear_p` (`"lignax.dequantize_linear"`, operands
+    `(codes, scale[, zero_point])`, static params `has_zero_point`, `axis`, `block_size`, `out_dtype`) and
+    `quantize_dequantize_linear_p` (`"lignax.quantize_dequantize_linear"`, operands `(x, scale[, zero_point])`, static
+    params `has_zero_point`, `qmin`, `qmax`, `code_dtype`, `axis`, `block_size`, `out_dtype`) with `def_impl`,
+    `def_abstract_eval`, MLIR lowering, and `batching.primitive_batchers` (shifting `axis` on unbatched
+    `scale`/`zero_point` as `axis + 1 if x_bdim <= axis else axis` and raising `ValueError` on mapped
+    `scale`/`zero_point`). Fails closed (`ValueError`) on ineligible encodings, non-`Tracer` `QArray.values`,
+    `DynamicQuantizer`, and `LearnedQuantizer`.
+  - Unknown `mode` values raise `ValueError`.
 - **ONNX-exportable subset and lowering rules (`onnx_lowering_params`, `to_onnx_canonical_param`, `MIN_ONNX_OPSET`):**
-  - **Eligibility:** Single-level encodings with power-of-two integer or floating element format,
-    `rounding == "nearest"`, and granularity in
-    `{Tensor(reduce_axes=None), Channel with len(reduce_axes) == ndim - 1, Block(axis, size, reduce_axes=())}`.
-    `QArray.dequantize` and `StaticQuantizer.__call__` additionally verify that `scale` (and `zero_point`) matches the
-    exact per-tensor scalar or `view.scale_shape` before routing (bypassing `export_ops` to Layer 1 `numerics` on
-    broadcast-mismatched shapes such as a 2D `Block` `StaticQuantizer` applied to a batched 3D activation), convert
-    `scale` and `zero_point` to ONNX-canonical shapes via explicit-axis operations (`jnp.reshape(s, ())` for
-    `Tensor(None)`, `jnp.squeeze(s, axis=normalized_reduce_axes)` for `Channel`, unchanged for
-    `Block(..., reduce_axes=())`), and normalize `axis` to `0 <= axis < ndim` (or `None` for per-tensor) and `out_dtype`
-    via `jnp.dtype(...).name` before calling `export_ops`. Direct `export_ops.dequantize_linear` and
+  - **Eligibility
+    (`onnx_lowering_params(encoding, ndim, *, rounding="nearest", is_activation=False, scale_ndim=None)`):**
+    Single-level encodings with `scale_dtype in {"float32", "float8_e8m0fnu"}`, power-of-two integer or floating element
+    format, `rounding == "nearest"`, and granularity in
+    `{Tensor(reduce_axes=None), Channel with len(reduce_axes) == s_ndim - 1 (s_ndim <= ndim, resolving axis = ndim + neg_kept), Block(axis, size, reduce_axes=())}`.
+    When `is_activation=True`, narrow integer formats (`int8_narrow`, `int4_narrow`, etc.) and `Block` granularities are
+    rejected (`eligible = False`, failing closed in `mode="qdq"` because ONNX `QuantizeLinear` cannot express narrow
+    bounds without fusion-breaking `Clip` ops or static activation blocks). `QArray.dequantize` and
+    `StaticQuantizer.__call__` additionally verify `_onnx_shapes_match` (accepting symbolic dimensions on unreduced axes
+    and requiring concrete `int` on kept channel and block axes), convert `scale` and `zero_point` to ONNX-canonical
+    shapes via `to_onnx_canonical_param` (folding concrete non-tracer parameters under
+    `jax.ensure_compile_time_eval()`), and normalize `axis` to `0 <= axis < ndim` (or `None` for per-tensor) and
+    `out_dtype` via `jnp.dtype(...).name` before calling `export_ops`. Direct `export_ops.dequantize_linear` and
     `export_ops.quantize_dequantize_linear` callers also support 1D per-channel tensors (`axis=0, block_size=None`,
     where `Channel` cannot be constructed because `reduce_axes` would be empty).
   - **Float dtype casts:** ONNX `QuantizeLinear` requires matching float types between `x` and `scale`, and
@@ -1318,28 +1351,25 @@ ______________________________________________________________________
 - **Meristax:** Lazily delegate Lignax node instances (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`,
   `LearnedQuantizer`) in `meristax.core.parameters:_declared_tags` via `lignax.leaf_roles` (`"latent_weight"` ->
   `"quant.latent"`, `"quant.frozen"` -> `{"buffer", "quant.frozen"}`, and separate `"quant.scale"` /
-  `"quant.zero_point"` tags in `DEFAULT_NO_DECAY_TAGS`); persist quantized checkpoints using Design 02/03 `safetensors`
-  and `config.json["quantization"]` with pure-NumPy host
+  `"quant.zero_point"` tags in `DEFAULT_NO_DECAY_TAGS`); wrap projection inputs and consolidated attention sites in
+  `ActQuantized` / `AttentionActQuant` with `"quant.activation*"` tags and disjoint `quant_act_scale` /
+  `quant_act_zero_point` optimizer labels; calibrate static/learned activations via `StaticQuantizer.from_range` /
+  `LearnedQuantizer.from_range`; persist quantized checkpoints using Design 02/03/04 `safetensors` and symmetric
+  optional `"weights"` / `"activations"` sections in `config.json["quantization"]` with pure-NumPy host
   `lignax.packing.{pack_values_host, unpack_values_host, validate_codes_host}` (keeping `lignax.deserialise_filter_spec`
-  for standalone Equinox `.eqx` users); record `PlanManifest.fingerprint()` in
-  `config.json["quantization"]["fingerprint"]` while using
-  `extract_quantization_fingerprint(base_model, include_compute_dtype=False)` for
-  `ModelLineage.quantization_fingerprint` and including `QArray`/`FakeQuantized` payloads + encodings in quantized model
-  signatures; count logical parameters via `logical_param_count` covering `QArray`, `FakeQuantized`, and
-  `TrainableReport` conservation; bump ONNX export opset from 18 to 21/23 when exporting INT4/FP8/blockwise models; wrap
-  plugin-less static FP8 export in `lignax.export_ops.lowering_context(mode="plain_onnx")`; support PEFT construction
-  directly over quantized bases while failing fast (`ValueError`) on adapter merging, model soups, and PiSSA over
-  `QArray`.
+  for standalone Equinox `.eqx` users); export ONNX via `meristax.onnx` (`lowering_context("plain_onnx")` or
+  `StateInput`-lifted `lowering_context("qdq")`); and support PEFT construction over quantized bases while failing fast
+  (`ValueError`) on adapter merging, model soups, and PiSSA over `QArray`.
 - **Auxinax:** Wire `RNGStreams.quantization` into training-step `loss_fn` calls (`pass_quantization_key=True`) when
-  stochastic quantization is used; enforce feasibility projection through
-  `OptimizerBundle.project_params_fn: Trainable -> Trainable` (with Spec `02`'s `make_trainable_clip_latent` wrapping
-  `lignax.clip_latent` over small pre-extracted scale tensors without retaining `plan.frozen`); enforce FP32 moments on
-  `"quant.scale"` / `"quant.zero_point"` via `group_forces_fp32_moments` while keeping
-  `StateQuantizationConfig.keep_fp32_tags` unchanged for `2.x` manifest compatibility; declare `lignax` as an optional
-  extra (`jax>=0.11.1`) in Spec `02`.
-- **`jax2onnx`:** Bind Q/DQ lowering primitives to `lignax.export_ops.dequantize_linear` and
-  `lignax.export_ops.quantize_dequantize_linear` once signatures freeze; verify no unlowered eligible quantizers remain
-  in exported graphs via `expect_graph`.
+  stochastic quantization is used; enforce feasibility projection through `OptimizerBundle.project_params_fn` calling
+  partitioned `lignax.clip_latent(trainable, frozen=...)` (with dynamic `project_params_takes_frozen=True` planned in
+  Auxinax Spec `02`, keeping zero `lignax` import in Auxinax); enforce FP32 moments on `"quant.scale"` /
+  `"quant.zero_point"` via `group_forces_fp32_moments` while keeping `StateQuantizationConfig.keep_fp32_tags` unchanged
+  for `2.x` manifest compatibility.
+- **`jax2onnx`:** Register standard `PrimitiveLeafPlugin` lowerings in `PLUGIN_REGISTRY` for
+  `"lignax.dequantize_linear"` (`dequantize_linear_p`) and `"lignax.quantize_dequantize_linear"`
+  (`quantize_dequantize_linear_p`) with dynamic ONNX IR version selection (`max(10, min_ir_for_opset(opset))`); verify
+  exported graphs via `meristax.onnx.verify_onnx` and `expect_graph`.
 
 ## Alternatives Considered
 

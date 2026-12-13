@@ -490,3 +490,96 @@ class TestQuantizerNodes:
         )
         with pytest.raises(ValueError, match="broadcast"):
             lq_empty_ch(jnp.ones((2, 4), dtype=jnp.float32))
+
+    def test_v012_activation_presets_from_range_and_n_group(self) -> None:
+        # 1. Activation presets use full-range int8
+        for p in (
+            presets.a8_dynamic_per_token,
+            presets.a8_static_per_tensor,
+            presets.a8_learned_per_tensor,
+        ):
+            assert p.encoding.format == formats.get("int8")
+
+        # 2. StaticQuantizer.from_range: 0D scalar for Tensor(), zero-inclusive, degenerate zero floor
+        sq_sym = StaticQuantizer.from_range(
+            jnp.float32(1.0), jnp.float32(2.0), presets.a8_static_per_tensor
+        )
+        assert sq_sym.scale.shape == ()
+        assert sq_sym.zero_point is None
+        assert float(sq_sym.scale) == pytest.approx(2.0 / 127.0)
+
+        sq_zero = StaticQuantizer.from_range(
+            jnp.float32(0.0), jnp.float32(0.0), presets.a8_static_per_tensor
+        )
+        assert sq_zero.scale.shape == ()
+        assert float(sq_zero.scale) == pytest.approx(1.0)
+
+        sq_tiny = StaticQuantizer.from_range(
+            jnp.float32(-1e-9), jnp.float32(1e-9), presets.a8_static_per_tensor
+        )
+        assert sq_tiny.scale.shape == ()
+        assert float(sq_tiny.scale) == pytest.approx(presets.a8_static_per_tensor.eps)
+
+        spec_u8_static = QSpec(
+            Encoding(formats.get("uint8"), (ScaleLevel(Tensor(), "float32", False),)),
+            fixed,
+        )
+        # Positive-only range [2.0, 4.0] must be clamped to include 0 -> [0.0, 4.0], zp = 0
+        sq_asym = StaticQuantizer.from_range(
+            jnp.float32(2.0), jnp.float32(4.0), spec_u8_static
+        )
+        assert sq_asym.scale.shape == ()
+        assert sq_asym.zero_point is not None and sq_asym.zero_point.shape == ()
+        assert float(sq_asym.scale) == pytest.approx(4.0 / 255.0)
+        assert int(sq_asym.zero_point) == 0
+
+        # 3. LearnedQuantizer.from_range: 0D scalar for Tensor(), centered zp on degenerate zero
+        spec_u8_learned = QSpec(
+            Encoding(formats.get("uint8"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(zero_init_scale=0.255),
+        )
+        lq_zero = LearnedQuantizer.from_range(
+            jnp.float32(0.0), jnp.float32(0.0), spec_u8_learned
+        )
+        assert lq_zero.base_scale.shape == ()
+        assert lq_zero.raw_scale.shape == ()
+        assert lq_zero.raw_zero_point is not None and lq_zero.raw_zero_point.shape == ()
+        assert float(lq_zero.base_scale) == pytest.approx(0.255 / 255.0)
+        assert float(lq_zero.zero_point()) == pytest.approx(128.0)
+
+        lq_act = LearnedQuantizer.from_range(
+            jnp.float32(-2.0), jnp.float32(2.0), presets.a8_learned_per_tensor
+        )
+        assert lq_act.base_scale.shape == ()
+        assert lq_act.raw_scale.shape == ()
+
+        # 4. LearnedQuantizer.__call__(..., n_group=...) matches analytical LSQ grad scale & supports symbolic shapes
+        spec_lsq = QSpec(
+            presets.a8_learned_per_tensor.encoding, learned(grad_scale="lsq")
+        )
+        lq_lsq = LearnedQuantizer.from_range(
+            jnp.float32(-2.0), jnp.float32(2.0), spec_lsq
+        )
+        x = jnp.array([[1.5, -1.5, 0.5, -0.5]], dtype=jnp.float32)
+        g_auto = jax.grad(lambda q: jnp.sum((q(x) - x) ** 2))(lq_lsq).raw_scale
+        g_ng4 = jax.grad(lambda q: jnp.sum((q(x, n_group=4) - x) ** 2))(
+            lq_lsq
+        ).raw_scale
+        g_ng16 = jax.grad(lambda q: jnp.sum((q(x, n_group=16) - x) ** 2))(
+            lq_lsq
+        ).raw_scale
+        np.testing.assert_allclose(np.asarray(g_auto), np.asarray(g_ng4), rtol=1e-6)
+        # n_group=16 vs 4 halves 1/sqrt(n_group * qmax)
+        np.testing.assert_allclose(
+            np.asarray(g_ng16), np.asarray(g_ng4) * 0.5, rtol=1e-6
+        )
+
+        sym_sds = jax.ShapeDtypeStruct(jax.export.symbolic_shape("B, 4"), jnp.float32)
+        sym_jaxpr = jax.make_jaxpr(lambda q, v: q(v, n_group=16))(lq_lsq, sym_sds)
+        assert sym_jaxpr is not None
+        with pytest.raises(ValueError, match="n_group"):
+            jax.make_jaxpr(lambda q, v: q(v))(lq_lsq, sym_sds)
+        with pytest.raises(ValueError, match="positive int"):
+            lq_lsq(x, n_group=0)
+        with pytest.raises(ValueError, match="positive int"):
+            lq_lsq(x, n_group=True)  # ty: ignore[invalid-argument-type]

@@ -27,21 +27,26 @@ from lignax import (
     Tensor,
     absmax,
     clip_latent,
+    combine,
     compile_plan,
     convert,
     converted_template,
+    decay_mask,
     extract_manifest,
     fixed,
     formats,
+    grid_flip_fraction,
     learned,
     minmax,
     pack_tree,
+    partition,
     per_channel_linear,
     prepare,
     prepared_template,
     presets,
     quantization_snr,
     quantize,
+    quantized_codes,
     quantizer_health,
     resolve,
     storage_bits,
@@ -574,8 +579,8 @@ class TestTelemetryAndSNR:
                 {"w": jnp.ones((4, 16), dtype=jnp.float32)}, {"w": q_model["w"]}
             )
 
-        # Smoke-check top-level lignax.__version__ and v0.1.1 public exports
-        assert lignax.__version__ == "0.1.1"
+        # Smoke-check top-level lignax.__version__ and v0.1.2 public exports
+        assert lignax.__version__ == "0.1.2"
         for sym in (
             "packing",
             "pack_values_host",
@@ -583,6 +588,10 @@ class TestTelemetryAndSNR:
             "validate_codes_host",
             "tree_nbytes",
             "with_compute_dtype",
+            "partition",
+            "combine",
+            "quantized_codes",
+            "grid_flip_fraction",
         ):
             assert sym in lignax.__all__
             assert hasattr(lignax, sym)
@@ -738,3 +747,173 @@ class TestTelemetryAndSNR:
         # Non-bool packed rejected
         with pytest.raises(ValueError, match="packed must be a bool"):
             tree_nbytes(q_i4, packed=1)  # ty: ignore[invalid-argument-type]
+
+    def test_v012_partitioned_hygiene_standalone_convert_and_grid_flips(self) -> None:
+        key = jax.random.key(42)
+        w = jax.random.normal(key, (8, 16), dtype=jnp.float32) * 3.0
+        spec_asym = QSpec(
+            Encoding(formats.get("uint8"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(),
+            eps=1e-3,
+        )
+        lq_act = LearnedQuantizer.from_range(
+            jnp.float32(-1.0), jnp.float32(3.0), spec_asym
+        )
+        lq_act_oob = LearnedQuantizer(
+            base_scale=lq_act.base_scale,
+            raw_scale=jnp.asarray(-0.5, dtype=jnp.float32),
+            raw_zero_point=jnp.asarray(1.5, dtype=jnp.float32),
+            spec=spec_asym,
+        )
+        qa = quantize(w, presets.w8_per_channel)
+        model = {
+            "fq": FakeQuantized(
+                weight=w * 5.0,
+                quantizer=LearnedQuantizer.init(presets.w4_per_channel, w),
+                compute_dtype="float32",
+            ),
+            "act": lq_act_oob,
+            "q": qa,
+            "plain": w,
+        }
+
+        # decay_mask(..., decay_latent=False) zeroes FakeQuantized.weight only
+        dm_true = decay_mask(model, decay_latent=True)
+        dm_false = decay_mask(model, decay_latent=False)
+        assert dm_true["fq"].weight is True
+        assert dm_false["fq"].weight is False
+        assert dm_false["plain"] is True
+        assert dm_false["act"].raw_scale is False
+
+        # partition / combine round-trip
+        trainable, frozen = partition(model)
+        assert trainable["fq"].quantizer.base_scale is None
+        assert frozen["fq"].quantizer.base_scale is not None
+        assert trainable["q"].values is None
+        assert frozen["q"].values is not None
+        recombined = combine(trainable, frozen)
+        np.testing.assert_array_equal(
+            np.asarray(recombined["fq"].weight), np.asarray(model["fq"].weight)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(recombined["q"].values), np.asarray(model["q"].values)
+        )
+
+        # Partitioned clip_latent projects FakeQuantized + standalone LearnedQuantizer and skips QArray skeleton
+        c_full, m_full = clip_latent(model, return_metrics=True)
+        c_part, m_part = clip_latent(trainable, frozen, return_metrics=True)
+        assert c_part["fq"].quantizer.base_scale is None
+        assert c_part["q"].values is None
+        np.testing.assert_allclose(
+            np.asarray(c_part["fq"].weight), np.asarray(c_full["fq"].weight)
+        )
+        assert float(c_part["act"].raw_scale) == pytest.approx(1e-3)
+        assert float(c_part["act"].raw_zero_point) == pytest.approx(1.0)
+        assert float(m_part["global_clipped_fraction"]) == pytest.approx(
+            float(m_full["global_clipped_fraction"])
+        )
+
+        # Scale-only trainable partition (FakeQuantized.weight is None in trainable) projects scales cleanly
+        scale_only_mask = jax.tree_util.tree_map(
+            lambda r: r in {"quant.scale", "quant.zero_point"},
+            lignax.roles(model),
+            is_leaf=lambda x: x is None or isinstance(x, str),
+        )
+        s_tr, s_fr = partition(model, scale_only_mask)
+        assert s_tr["fq"].weight is None
+        c_scale_only = clip_latent(s_tr, s_fr)
+        assert c_scale_only["fq"].weight is None
+        assert float(c_scale_only["act"].raw_scale) == pytest.approx(1e-3)
+
+        # Partitioned quantizer_health matches unpartitioned and supports collective partition_axes
+        h_full = quantizer_health(model)
+        h_part = quantizer_health(trainable, frozen)
+        assert float(h_part["scale_min"]) == pytest.approx(float(h_full["scale_min"]))
+        assert float(h_part["scale_max"]) == pytest.approx(float(h_full["scale_max"]))
+        assert float(h_part["scale_at_eps_fraction"]) == pytest.approx(
+            float(h_full["scale_at_eps_fraction"])
+        )
+        assert int(h_part["nonfinite_scale_count"]) == int(
+            h_full["nonfinite_scale_count"]
+        )
+
+        def _vmap_health(tr_slice):
+            return quantizer_health(tr_slice, frozen, partition_axes=("data",))
+
+        stacked_tr = jax.tree_util.tree_map(
+            lambda x: None if x is None else jnp.stack([x, x]),
+            trainable,
+            is_leaf=lambda x: x is None,
+        )
+        h_vmap = jax.vmap(_vmap_health, axis_name="data")(stacked_tr)
+        assert float(h_vmap["scale_min"][0]) == pytest.approx(
+            float(h_full["scale_min"])
+        )
+
+        # quantized_codes and grid_flip_fraction (trees and pre-extracted code dicts, unpartitioned & partitioned)
+        codes_before = quantized_codes(trainable, frozen)
+        assert set(codes_before.keys()) == {"fq", "q"}
+        assert float(grid_flip_fraction(model, model)["global_flip_fraction"]) == 0.0
+        assert (
+            float(
+                grid_flip_fraction(codes_before, codes_before)["global_flip_fraction"]
+            )
+            == 0.0
+        )
+
+        perturbed_tr = {
+            **trainable,
+            "fq": FakeQuantized(
+                weight=trainable["fq"].weight + 5.0,
+                quantizer=trainable["fq"].quantizer,
+                compute_dtype="float32",
+            ),
+        }
+        flip_tree = float(
+            grid_flip_fraction(trainable, perturbed_tr, frozen)["global_flip_fraction"]
+        )
+        codes_after = quantized_codes(perturbed_tr, frozen)
+        flip_codes = float(
+            grid_flip_fraction(codes_before, codes_after)["global_flip_fraction"]
+        )
+        assert 0.0 < flip_tree <= 1.0
+        assert flip_tree == pytest.approx(flip_codes)
+
+        # Collective grid_flip_fraction via vmap axis_name
+        flip_vmap = jax.vmap(
+            lambda b, a: grid_flip_fraction(b, a, frozen, partition_axes=("data",))[
+                "global_flip_fraction"
+            ],
+            axis_name="data",
+        )(
+            stacked_tr,
+            jax.tree_util.tree_map(
+                lambda x: None if x is None else jnp.stack([x, x]),
+                perturbed_tr,
+                is_leaf=lambda x: x is None,
+            ),
+        )
+        assert float(flip_vmap[0]) == pytest.approx(flip_tree)
+
+        # Mismatched code dicts raise ValueError
+        with pytest.raises(ValueError, match="paths differ"):
+            grid_flip_fraction({"a": jnp.zeros((2,), dtype=jnp.int8)}, {})
+
+        # convert() freezes standalone LearnedQuantizer -> StaticQuantizer, rejects stochastic
+        converted = convert(model)
+        assert isinstance(converted["fq"], QArray)
+        assert isinstance(converted["act"], StaticQuantizer)
+        assert converted["act"].scale.shape == ()
+        assert converted["act"].zero_point is not None
+        assert converted["act"].zero_point.shape == ()
+        assert converted["act"].spec.rounding == "nearest"
+
+        stoch_lq = LearnedQuantizer.from_range(
+            jnp.float32(-1.0),
+            jnp.float32(1.0),
+            QSpec(
+                presets.a8_learned_per_tensor.encoding, learned(), rounding="stochastic"
+            ),
+        )
+        with pytest.raises(ValueError, match="stochastic"):
+            convert({"act": stoch_lq})
