@@ -1,7 +1,7 @@
 # Design 02: Calibration, PTQ Solvers, and Mixed-Precision Allocation
 
 - **Author:** clementpoiret
-- **Status:** Implemented (`v0.2.0`)
+- **Status:** Implemented (`v0.2.0`; Meristax Wave 3 `magr` and public-hook extensions pending)
 - **Date:** 2026-12-14
 
 ______________________________________________________________________
@@ -32,10 +32,11 @@ two audiences through one layered API:
 1. **Researchers (low-level composable primitives + `Provisional` extensions):** Direct access to dual-layout
    associative `Histogram` containers (`"log_linear"` and `"linear"`), `Encoding`-level dynamic scale estimation
    (`estimate_scales`), reusable `damped_cholesky` / `HessianFactor` objects, stateless `grid_brackets` and
-   rectified-sigmoid `soft_round` / `soft_round_init` primitives, a `Provisional` closed-form completing-the-square
-   asymmetric pre-shift (`asymmetric_weight_target`), optional frozen-scale column permutations (`perm`), additive local
-   sensitivity scorers, and normalized multi-budget `scipy.optimize.milp` solving—without duplicating format arithmetic,
-   sub-byte bit layout, or XLA CPU `float8_e8m0fnu` DAZ/FTZ safeguards.
+   rectified-sigmoid `soft_round` / `soft_round_init` primitives, closed-form completing-the-square asymmetric
+   pre-shifts (`asymmetric_weight_target`, `Normative`), `Provisional` single-leaf proximal weight-magnitude
+   preprocessing (`magr`), optional frozen-scale column permutations (`perm`), additive local sensitivity scorers, and
+   normalized multi-budget `scipy.optimize.milp` solving—without duplicating format arithmetic, sub-byte bit layout, or
+   XLA CPU `float8_e8m0fnu` DAZ/FTZ safeguards.
 
 ### Cross-Library Ownership and Glossary
 
@@ -43,24 +44,25 @@ Two sibling JAX libraries consume `lignax`: `meristax` (Equinox model definition
 streaming calibration, quantized checkpoints, and ONNX export across its Designs `03`–`05`) and `auxinax` (Optax-based
 optimizers, quantization-aware parameter routing, and training step builders across its Designs `01`–`03`). Ownership
 across `lignax`, `meristax`, and `auxinax` follows one boundary: **`lignax` never mutates or couples two distinct
-parameter leaves**. `auxinax` requires zero runtime, API, or spec changes for Design 02 (only widening its
-`[dependency-groups].dev` pin from `<0.2.0` to `<0.3.0`); `meristax` Design `05` owns all Equinox model traversal,
-forward-pass streaming collectors, and multi-parameter layer transforms, while `lignax` consolidates all single-tensor
-quantization, range, Cholesky, glob-escaping, and table allocation math.
+parameter leaves and never ships iterative optimizer loops**. `auxinax` requires zero runtime, API, or spec changes for
+Design 02 (only widening its `[dependency-groups].dev` pin from `<0.2.0` to `<0.3.0`); `meristax` Design `05` owns all
+Equinox model traversal, forward-pass streaming collectors, and multi-parameter layer transforms, while `lignax`
+consolidates all single-tensor quantization, range, Cholesky, glob-escaping, and table allocation math.
 
-| Term / Symbol                                                                                                            | Owner                                                | Stability     | Definition and Role                                                                                                                                                                                                                                                          |
-| :----------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------- | :------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Histogram`                                                                                                              | `lignax.calibrate`                                   | `Normative`   | Immutable PyTree container holding overflow-safe bin counts, layout metadata (`"log_linear"` static IEEE-754 bit buckets or `"linear"` fixed-edge bins), sample/non-finite/tail counts, and exact associative merging.                                                       |
-| `CalibratedParams` / `RangeDiagnostics`                                                                                  | `lignax.calibrate`                                   | `Normative`   | Intermediary range/scale results emitted by offline `minmax`, `percentile`, `mse`, and `estimate_scales`, carrying saturation/clamping diagnostics and bridging `0D` `StaticQuantizer`/`LearnedQuantizer` vs. `keepdims` `QArray`.                                           |
-| `scales_from_range` / `estimate_scales`                                                                                  | `lignax.numerics` / `calibrate`                      | `Normative`   | Shared Layer-1 range-to-scale derivation and `Encoding`-level dynamic trial scale estimator (resolving `presets.w4_per_channel`'s `range=Learned` without errors and replacing duplicated clamp math in `meristax`).                                                         |
-| `InputStats`                                                                                                             | `lignax.ptq`                                         | `Normative`   | Associative running-sum monoid accumulating per-input-site second-order Gram sums ($X^\top X$), sums ($X^\top \mathbf{1}$), activation L1 sums, sample counts, and non-finite row counts with optional `valid_mask`.                                                         |
-| `HessianFactor` / `damped_cholesky`                                                                                      | `lignax.ptq`                                         | `Normative`   | Reusable single reversed-Cholesky inverse factor ($U^\top U = H_{\text{damped}}^{-1}$) with dead-channel decoupling and bounded on-device adaptive damping; shared across sibling projections and `meristax` `CLoQ` (Calibrated LoRA Initialization for Quantized Models).   |
-| `gptq` / `gptq_conv` / `PTQReport`                                                                                       | `lignax.ptq`                                         | `Normative`   | 2D-core left-looking static-`lax.scan` block-Cholesky PTQ solver (`actorder: bool`, optional frozen-scale `perm`, explicit `OIHW` Conv adapter, transient TP resharding) plus lazy-provider `QuantPlan` PTQ applier.                                                         |
-| `grid_brackets` / `soft_round` / `soft_round_init`                                                                       | `lignax.ptq`                                         | `Normative`   | Stateless lower/upper grid neighbor extractor `(x_lo, x_hi)` / `(q_lo, q_hi)` across `IntFormat`, `FloatFormat`, asymmetric `NF4`, and `e8m0` scales plus rectified-sigmoid soft interpolation and initialization for caller-owned AdaRound loops.                           |
-| `asymmetric_weight_target`                                                                                               | `lignax.ptq`                                         | `Provisional` | Closed-form completing-the-square weight pre-shift $W_{\text{eff}} = W + \alpha (W G^\top)\tilde{H}_{\text{damped}}^{-1}$ over paired float/quantized-upstream activations ($X, \tilde{X}$) enabling ICML 2025 `GPTAQ` error-propagation composition over unmodified `gptq`. |
-| `SensitivityTable` / `AllocationResult` / `AllocationReport`                                                             | `lignax.allocate`                                    | `Normative`   | Versioned JSON (`schema_version=1`) key-agnostic sensitivity table with string `group_id` + `members`, additive local proxy scorers (`sse`, `hessian_trace`, `fisher_diagonal`), LP-hull / MILP solvers, and reports.                                                        |
-| `escape_glob_path` / `quantizer_health(..., include_qarray=...)`                                                         | `lignax.paths` / `hygiene`                           | `Normative`   | Shared per-segment `glob.escape` path escaper (used by `AllocationResult.to_quant_plan` and `meristax`) and opt-in `QArray` scale/saturation inspection closing the post-PTQ observability blind spot (complementing `hygiene.quantized_codes`).                             |
-| `Conv-BN`, `SmoothQuant`, `RepQ-ViT`, `AWQ`, `bias_correction`, post-activation `AdaRound`, `CLoQ`, streaming collectors | `meristax` Design `05` (`05-calibration-and-ptq.md`) | Consumer      | Equinox layer-topology transforms, multi-leaf weight/bias/norm folding, block-streamed gradient `AdaRound` (via `optax`/`auxinax`), and JAX `DebugEffect` streaming forward-pass calibration collectors built atop `lignax` Design 02.                                       |
+| Term / Symbol                                                                                                                                                                                                              | Owner                                                 | Stability     | Definition and Role                                                                                                                                                                                                                                                                                                            |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------- | :------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Histogram`                                                                                                                                                                                                                | `lignax.calibrate`                                    | `Normative`   | Immutable PyTree container holding overflow-safe bin counts, layout metadata (`"log_linear"` static IEEE-754 bit buckets or `"linear"` fixed-edge bins), sample/non-finite/tail counts, and exact associative merging.                                                                                                         |
+| `CalibratedParams` / `RangeDiagnostics`                                                                                                                                                                                    | `lignax.calibrate`                                    | `Normative`   | Intermediary range/scale results emitted by offline `minmax`, `percentile`, `mse`, and `estimate_scales`, carrying saturation/clamping diagnostics and bridging `0D` `StaticQuantizer`/`LearnedQuantizer` vs. `keepdims` `QArray`.                                                                                             |
+| `scales_from_range` / `estimate_scales`                                                                                                                                                                                    | `lignax.numerics` / `calibrate`                       | `Normative`   | Shared Layer-1 range-to-scale derivation and `Encoding`-level dynamic trial scale estimator (resolving `presets.w4_per_channel`'s `range=Learned` without errors and replacing duplicated clamp math in `meristax`).                                                                                                           |
+| `InputStats`                                                                                                                                                                                                               | `lignax.ptq`                                          | `Normative`   | Associative running-sum monoid accumulating per-input-site second-order Gram sums ($X^\top X$), sums ($X^\top \mathbf{1}$), activation L1 sums, sample counts, and non-finite row counts with optional `valid_mask`.                                                                                                           |
+| `HessianFactor` / `damped_cholesky`                                                                                                                                                                                        | `lignax.ptq`                                          | `Normative`   | Reusable single reversed-Cholesky inverse factor ($U^\top U = H_{\text{damped}}^{-1}$) with dead-channel decoupling and bounded on-device adaptive damping; shared across sibling projections and `meristax` `CLoQ` (Calibrated LoRA Initialization for Quantized Models).                                                     |
+| `gptq` / `gptq_conv` / `PTQReport`                                                                                                                                                                                         | `lignax.ptq`                                          | `Normative`   | 2D-core left-looking static-`lax.scan` block-Cholesky PTQ solver (`actorder: bool`, optional frozen-scale `perm`, explicit `OIHW` Conv adapter, transient TP resharding) plus lazy-provider `QuantPlan` PTQ applier.                                                                                                           |
+| `grid_brackets` / `soft_round` / `soft_round_init`                                                                                                                                                                         | `lignax.ptq`                                          | `Normative`   | Stateless lower/upper grid neighbor extractor `(x_lo, x_hi)` / `(q_lo, q_hi)` across `IntFormat`, `FloatFormat`, asymmetric `NF4`, and `e8m0` scales plus rectified-sigmoid soft interpolation and initialization for caller-owned AdaRound loops.                                                                             |
+| `asymmetric_weight_target`                                                                                                                                                                                                 | `lignax.ptq`                                          | `Normative`   | Closed-form completing-the-square weight pre-shift $W_{\text{eff}} = W + \alpha (W G^\top)\tilde{H}_{\text{damped}}^{-1}$ over paired float/quantized-upstream activations ($X, \tilde{X}$) enabling `QEP` ($\alpha \in (0, 1)$) and ICML 2025 `GPTAQ` ($\alpha = 1.0$) error-propagation composition over unmodified `gptq`.  |
+| `magr`                                                                                                                                                                                                                     | `lignax.ptq`                                          | `Provisional` | Single-leaf fixed-count `jax.lax.fori_loop` $\ell_\infty$ weight-magnitude preprocessor (`Precision.HIGHEST`, 15-step power-iteration $\lambda_{\max}(H_{\text{reg}})$ step bound, row-wise Moreau $\ell_1$-ball projection, zero optimizer state; NeurIPS 2024 `MagR`).                                                       |
+| `SensitivityTable` / `AllocationResult` / `AllocationReport`                                                                                                                                                               | `lignax.allocate`                                     | `Normative`   | Versioned JSON (`schema_version=1`) key-agnostic sensitivity table with string `group_id` + `members`, additive local proxy scorers (`sse`, `hessian_trace`, `fisher_diagonal`), LP-hull / MILP solvers, and reports.                                                                                                          |
+| `escape_glob_path` / `split_unescaped_dots` / `key_path_to_str` / `spec.normalize_float_dtype_name` / `validate_node_integrity` / `StaticQuantizer.validate_scale_structure` / `quantizer_health(..., include_qarray=...)` | `lignax` / `paths` / `spec` / `quantizer` / `hygiene` | `Normative`   | Public path, float-dtype, node-integrity, and static-scale validators eliminating internal `lignax` imports in `meristax`, plus opt-in `QArray` scale/saturation inspection closing the post-PTQ observability blind spot (complementing `hygiene.quantized_codes`).                                                           |
+| `SmoothQuant`, `RepQ-ViT`, `AWQ`, `bias_correction`, post-activation `AdaRound`/`FIMA-Q`, `CLoQ`, streaming collectors                                                                                                     | `meristax` Design `05` (`05-calibration-and-ptq.md`)  | Consumer      | Equinox layer-topology transforms, multi-leaf weight/bias/norm folding, block-streamed `AdaRound`/`FIMA-Q` (via Meristax's private `optax`/`auxinax`-free `_adaround_math.py` scanned FP32 Adam + annealed-$\beta$ kernel), and JAX `DebugEffect` streaming forward-pass calibration collectors built atop `lignax` Design 02. |
 
 ## The Problem
 
@@ -132,7 +134,8 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
   and `ml-dtypes>=0.5.0` (zero eager `scipy`, Equinox, Flax, Optax, or ONNX imports), expose Design 02 behind three lazy
   submodules (`lignax.calibrate`, `lignax.ptq`, `lignax.allocate`) placed strictly above Tier 10 (`lifecycle.py`) in the
   AST-verified import DAG, and leave Design 01's `Format` required protocol, `Encoding`, `QSpec`, `QArray` (no
-  per-column group-index permutation buffer `g_idx`), and `PlanManifest` v1 schemas untouched.
+  per-column group-index permutation buffer `g_idx`), and `PlanManifest` v1 schemas untouched with byte-identical
+  `v0.1.x` `QSpec`, `Encoding`, and `PlanManifest` `to_dict()` JSON output.
 - **Single-pass outlier-resistant calibration and unified range-to-scale math:** Provide dual-layout (`"log_linear"`
   default for streaming activations with bounded relative bin width `1.56%–3.125%` across $[2^{-20}, 2^{16})$ for
   `percentile` and `mse`, `"linear"` for narrow/fixed-edge distributions) immutable `Histogram` containers with optional
@@ -145,8 +148,10 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
   adaptive damping) and left-looking static-`lax.scan` 2D `gptq` (`actorder: bool`, optional frozen-scale `perm`,
   explicit `OIHW` Conv adapter, transient GSPMD TP column-to-row resharding, and `QArray.compute_dtype` preserving input
   `W.dtype`) with $O(d_{\text{in}}^2)$ active workspace, stateless `grid_brackets` + `soft_round` / `soft_round_init`,
-  `Provisional` closed-form `asymmetric_weight_target`, a lazy-provider `QuantPlan` PTQ applier returning JSON
-  `PTQReport`, and opt-in `QArray` inspection in `lignax.hygiene.quantizer_health`.
+  `Normative` closed-form `asymmetric_weight_target`, `Provisional` single-leaf `magr`, publicized path/dtype/integrity
+  hooks (`paths.format_key_path`, `normalize_float_dtype_name`, `validate_node_integrity`,
+  `StaticQuantizer.validate_scale_structure`), a lazy-provider `QuantPlan` PTQ applier returning JSON `PTQReport`, and
+  opt-in `QArray` inspection in `lignax.hygiene.quantizer_health`.
 - **Zero-SciPy LP-hull single-budget and normalized `lignax[milp]` multi-budget allocation:** Ship versioned JSON
   `SensitivityTable` (`schema_version=1`, string `group_id` + `members`, `"keep_float"` baseline, multi-cost dict,
   separate group-union vs. sample-average merges), strictly additive scorers (`sse`, `hessian_trace`,
@@ -156,9 +161,9 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
   integer budgets at 70B scale, external $O(\log(1/\epsilon))$ `bisect_budget`, and compact
   `AllocationResult.to_quant_plan()` built on shared `lignax.paths.escape_glob_path`.
 - **Reference-grounded CI verification (`>= 90%` combined branch coverage):** Verify numerical parity in CI (across both
-  base and `--extra milp` environments combined via `coverage combine`) against `IST-DASLab/gptq`, ICML 2025 `GPTAQ`
-  closed-form equations, Nagel et al. (ICML 2020) / `quic/aimet` soft-rounding equations, and `HAWQ-V3` /
-  `scipy.optimize.milp`.
+  base and `--extra milp` environments combined via `coverage combine`) against `IST-DASLab/gptq`, ICML 2025 `GPTAQ` /
+  Arai et al. (2025) `QEP` closed-form equations, Zhang et al. (NeurIPS 2024) `MagR`, Nagel et al. (ICML 2020) /
+  `quic/aimet` soft-rounding equations, and `HAWQ-V3` / `scipy.optimize.milp`.
 
 ## Non-Goals
 
@@ -167,11 +172,12 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
 - Adding runtime dependencies on Equinox, Flax, Optax, ONNX, ONNX Runtime, TensorRT, or eager `scipy`, or requiring any
   runtime, API, or spec changes in `auxinax` Designs `01`–`03` (only widening `auxinax`'s `[dependency-groups].dev` pin
   from `<0.2.0` to `<0.3.0`).
-- Implementing iterative gradient-based `AdaRound` loops inside `lignax` (owned by `meristax` Design `05` using
-  `optax`/`auxinax` over block-streamed post-activation reconstructions).
-- Implementing multi-parameter / layer-topology PTQ transforms inside `lignax`: `Conv-BN` folding, `SmoothQuant`,
-  `RepQ-ViT`, `AWQ` block search and upstream folding, `bias_correction`, `CLoQ`, JAX `DebugEffect` forward-pass
-  streaming calibration collectors, and output-noise forward evaluation sweeps (all owned by `meristax` Design `05`,
+- Implementing iterative gradient-based optimizer loops (`AdaRound` / `FIMA-Q`) inside `lignax` (owned by `meristax`
+  Design `05` in its private `optax`/`auxinax`-free `_adaround_math.py` scanned FP32 Adam + annealed-$\beta$ block
+  reconstructor).
+- Implementing multi-parameter / layer-topology PTQ transforms inside `lignax`: `SmoothQuant`, `RepQ-ViT` (`repq_ln`),
+  `AWQ` scale search and upstream folding, `bias_correction`, `CLoQ`, JAX `DebugEffect` forward-pass streaming
+  calibration collectors, and output-noise forward evaluation sweeps (all owned by `meristax` Design `05`,
   `docs/designs/05-calibration-and-ptq.md`).
 - Shipping legacy uniform-int-only TensorRT `kl` calibration, unreferenced `actorder="group"` GPTQ heuristics,
   multi-gigabyte raw activation caching `X`, sibling `.bias` path guessing in PyTree appliers, or runtime grid-search
@@ -234,15 +240,16 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
 
 ### CUJ 4: Researcher Composition of Soft-Rounding Grid Brackets and Asymmetric Weight Pre-Shifts
 
-- **Given:** A researcher implementing post-activation block `AdaRound` (e.g., in `meristax` Design `05` with `optax`)
-  or sequential block-by-block ICML 2025 `GPTAQ` error propagation over `int4`, `fp4_e2m1fn`, `mxfp4`, or asymmetric
-  `nf4` encodings, capturing paired float upstream activations $X$ and quantized-upstream activations $\tilde{X}$ to
-  form $\tilde{H} = \frac{1}{N} \tilde{X}^\top \tilde{X}$ and cross-covariance
+- **Given:** A researcher implementing post-activation block `AdaRound`/`FIMA-Q` (e.g., in `meristax` Design `05`) or
+  sequential block-by-block `QEP` / ICML 2025 `GPTAQ` error propagation over `int4`, `fp4_e2m1fn`, `mxfp4`, or
+  asymmetric `nf4` encodings, capturing paired float upstream activations $X$ and quantized-upstream activations
+  $\tilde{X}$ to form $\tilde{H} = \frac{1}{N} \tilde{X}^\top \tilde{X}$ and cross-covariance
   $G = \frac{1}{N} \tilde{X}^\top (X - \tilde{X})$.
 - **When:** The researcher calls `lignax.ptq.grid_brackets` + `lignax.ptq.soft_round` / `soft_round_init` inside a
-  custom gradient loop, or computes `h_tilde_factor = lignax.ptq.factor_hessian(H_tilde)` and
-  `w_eff = lignax.ptq.asymmetric_weight_target(w, g_cross, h_tilde_factor, alpha=...)` before calling
-  `lignax.ptq.gptq(w_eff, h_tilde_factor, spec)`.
+  custom gradient loop, or computes `h_tilde_factor = lignax.ptq.factor_hessian(H_tilde)`,
+  `w_eff = lignax.ptq.asymmetric_weight_target(w, g_cross, h_tilde_factor, alpha=...)`, and optional
+  `w_eff = lignax.ptq.magr(w_eff, H_tilde, alpha=1e-4)` before calling
+  `lignax.ptq.gptq(w_eff, h_tilde_factor, spec, compute_dtype=w.dtype)`.
 - **Then:** Asymmetric `NF4`, `IntFormat`, `FloatFormat`, and `float8_e8m0fnu` brackets are exact with zero `0/0` `NaN`s
   on saturated weights and zero private `lignax` imports; `asymmetric_weight_target` reduces asymmetric output error
   $\|W X^\top - \hat{W}\tilde{X}^\top\|_F^2$ below symmetric `gptq` without adding branching to the core `gptq` scan
@@ -260,15 +267,15 @@ Design 02 layers three lazy, framework-free modules (`calibrate.py`, `ptq.py`, `
 flowchart TD
     L1["Tiers 0-4: errors, rounding, formats, spec, presets, numerics (scales_from_range)"]
     L15["Tier 5: export_ops"]
-    L2["Tiers 6-7: packing, qarray, quantizer"]
-    L3A["Tier 8: paths (escape_glob_path)"]
+    L2["Tiers 6-7: packing, qarray, quantizer (StaticQuantizer.validate_scale_structure)"]
+    L3A["Tier 8: paths (escape_glob_path, split_unescaped_dots, format_key_path, validate_node_integrity)"]
     L3B["Tier 9: plan (stat-node skip), roles (_map_tree_with_roles, leaf_roles), hygiene (opt-in QArray quantizer_health)"]
     L3C["Tier 10: lifecycle"]
     CAL["Tier 11: calibrate (Histogram, minmax, percentile, mse, estimate_scales, CalibratedParams)"]
-    PTQ["Tier 12: ptq (InputStats, damped_cholesky, factor_hessian, gptq, grid_brackets, soft_round, quantize_plan)"]
+    PTQ["Tier 12: ptq (InputStats, damped_cholesky, factor_hessian, gptq, grid_brackets, soft_round, asymmetric_weight_target, magr, quantize_plan)"]
     ALLOC["Tier 13: allocate (SensitivityTable, scorers, allocate_lp_hull, allocate_milp, bisect_budget)"]
-    INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate)"]
-    MER["Meristax Design 05: streaming collectors, Conv-BN, SmoothQuant, RepQ-ViT, AWQ, bias_correction, AdaRound, CLoQ"]
+    INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate + normalize_float_dtype_name + validate_node_integrity)"]
+    MER["Meristax Design 05: streaming collectors, SmoothQuant, RepQ-ViT, AWQ, bias_correction, AdaRound/FIMA-Q, CLoQ"]
     AUX["Auxinax Designs 01-03: zero runtime/API changes (dev cap <0.3.0)"]
 
     L1 --> L15 --> L2 --> L3A --> L3B --> L3C
@@ -331,7 +338,7 @@ flowchart TD
     (`nonfinite_count`, `bounds_mismatch`, `CholeskyStatus.nonfinite_input`, `GPTQDiagnostics.nonfinite_output_count`),
     and raise data-value `ValueError`s only when inputs are concrete (non-`jax.core.Tracer`).
 
-### 2. Shared Core Consolidations (`numerics`, `paths`, `hygiene`)
+### 2. Shared Core Consolidations (`numerics`, `spec`, `quantizer`, `paths`, `hygiene`)
 
 - **Shared Layer-1 `numerics.scales_from_range` ([src/lignax/numerics.py](../../src/lignax/numerics.py)):**
 
@@ -369,17 +376,42 @@ flowchart TD
     non-finite bounds and `r_min > r_max` (preserving `0D` `()` scale output for standalone `Tensor()` activations so
     `meristax` Design `04` checkpoints and `export_ops` stay backward-compatible).
 
-- **Shared `paths.escape_glob_path` ([src/lignax/paths.py](../../src/lignax/paths.py)):**
+- **Shared path utilities (`paths.escape_glob_path`, `paths.split_unescaped_dots`, and existing `paths.key_path_to_str`
+  in [src/lignax/paths.py](../../src/lignax/paths.py)):**
 
   ```python
   def escape_glob_path(path: str) -> str: ...
+  def split_unescaped_dots(text: str) -> tuple[str, ...]: ...
+  def key_path_to_str(key_path: Sequence[Any]) -> str: ...
   ```
 
-  - Splits `path` via `split_unescaped_dots` and applies Python's standard-library `glob.escape(segment)` (escaping
-    literal `*`, `?`, `[`) within each segment before rejoining with `.`. Metacharacter-free canonical leaf paths remain
-    unchanged and register in `Or._exact_paths` for $O(1)$ lookup ([src/lignax/plan.py](../../src/lignax/plan.py)),
-    while escaped metacharacter paths match exact characters via `Or._fallback`. Shared between `lignax.allocate` and
-    `meristax`'s weight-plan builder.
+  - `escape_glob_path` splits `path` via `split_unescaped_dots` and applies Python's standard-library
+    `glob.escape(segment)` (escaping literal `*`, `?`, `[`) within each segment before rejoining with `.`.
+    Metacharacter-free canonical leaf paths remain unchanged and register in `Or._exact_paths` for $O(1)$ lookup
+    ([src/lignax/plan.py](../../src/lignax/plan.py)), while escaped metacharacter paths match exact characters via
+    `Or._fallback`. Shared between `lignax.allocate` and `meristax`'s weight-plan builder.
+  - `meristax` reuses already-public `lignax.paths.key_path_to_str` directly (replacing internal
+    `lignax.errors.format_key_path` with zero alias churn).
+
+- **Public node-integrity, static-scale, float-dtype, and `v0.1.x` wire-stability contracts:**
+
+  ```python
+  def validate_node_integrity(node: Any, *, path: str = "") -> None: ...
+  ```
+
+  - `paths.validate_node_integrity` lives at Tier 8 ([src/lignax/paths.py](../../src/lignax/paths.py), which already
+    imports all five `ATOMIC_NODE_TYPES`, preserving `_IMPORT_TIERS`'s prohibition against imports between Tier-7
+    siblings `qarray.py` and `quantizer.py`) and is re-exported at top-level `lignax.validate_node_integrity`
+    ([src/lignax/\_\_init\_\_.py](../../src/lignax/__init__.py)). It dispatches node integrity
+    (`_check_integrity(path=path)`) across `QArray`, `StaticQuantizer`, `DynamicQuantizer`, `LearnedQuantizer`, and
+    `FakeQuantized`—raising `TypeError` for any non-atomic object—so `meristax` never calls private
+    `node._check_integrity()`.
+  - `StaticQuantizer.validate_scale_structure(cls, encoding: Encoding, scale_shape: tuple[int, ...], zero_point: Array | None = None, global_scale: Array | None = None) -> None`
+    in [src/lignax/quantizer.py](../../src/lignax/quantizer.py) exposes `_validate_static_scale_structure` as a public
+    classmethod for `meristax.serialization`.
+  - `meristax` reuses already-public `lignax.spec.normalize_float_dtype_name` directly (no top-level alias needed).
+  - `v0.2.0` pins byte-identical `v0.1.x` `QSpec`, `Encoding`, `RangeEstimator`, and `PlanManifest` `to_dict()` JSON
+    output (verified by a frozen `v0.1.x` regression fixture in CI so quantized checkpoint fingerprints never drift).
 
 - **Opt-in `QArray` inspection in `hygiene.quantizer_health` ([src/lignax/hygiene.py](../../src/lignax/hygiene.py)):**
 
@@ -566,7 +598,7 @@ flowchart TD
 ```mermaid
 flowchart LR
     STATS["InputStats monoid (xxt, x_sum, act_abs_sum, 64-bit counts)"] --> FH["factor_hessian (single reversed-Cholesky, dead-col decouple, adaptive damp)"]
-    FH --> |"HessianFactor (reused by q/k/v, gate/up, CLoQ)"| PRE["Optional Provisional asymmetric_weight_target"]
+    FH --> |"HessianFactor (reused by q/k/v, gate/up, CLoQ)"| PRE["Optional Normative asymmetric_weight_target + Provisional magr"]
     PRE --> RESHARD["Transient GSPMD TP reshard: P(None, tp) -> P(tp, None)"]
     RESHARD --> GPTQ["Left-looking static-lax.scan gptq (Precision.HIGHEST, Layer 1 numerics)"]
     GPTQ --> GUARD["In-scan pre-encode finiteness count + QArray(packed=False, compute_dtype=W.dtype)"]
@@ -710,8 +742,8 @@ flowchart LR
     [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)); inside an outer `jax.jit`,
     callers pass row-sharded weights directly or invoke `quantize_plan` outside `jit`.
 
-- **Stateless Soft-Rounding Primitives (`grid_brackets`, `soft_round`, `soft_round_init`) and `Provisional`
-  `asymmetric_weight_target`:**
+- **Stateless Soft-Rounding Primitives (`grid_brackets`, `soft_round`, `soft_round_init`), `Normative`
+  `asymmetric_weight_target`, and `Provisional` `magr`:**
 
   - `GridBrackets` (`_lignax_frozen_stat_node = True`) holds `(x_lo, x_hi, q_lo, q_hi, scale, zero_point, global_scale)`
     as array children and `encoding` in static `aux_data`.
@@ -729,15 +761,33 @@ flowchart LR
     inverts $h(V_0) \approx (x - x_{\text{lo}}) / (x_{\text{hi}} - x_{\text{lo}})$ with zero `0/0` `NaN`s in forward
     values or VJP gradients at `x_hi == x_lo`.
   - `asymmetric_weight_target(weight: Array, cross_cov: Array, h_tilde_factor: HessianFactor, *, alpha: float = 1.0) -> Array`
-    (`Provisional`): takes unpermuted `weight` `(d_out, d_in)`, cross-covariance `cross_cov`
-    $G = \frac{1}{N} \tilde{X}^\top (X - \tilde{X})$ `(d_in, d_in)` computed externally from paired float upstream
-    activations $X$ and quantized-upstream activations $\tilde{X}$, and `h_tilde_factor = factor_hessian(H_tilde)`
-    ($\tilde{H} = \frac{1}{N} \tilde{X}^\top \tilde{X}$). Validates `0.0 <= alpha <= 1.0` and matching shapes, permutes
-    `delta = (weight @ cross_cov.T)[:, perm]` into `h_tilde_factor`'s permuted basis, solves
-    `delta_scaled = delta @ U.T @ U` (`Precision.HIGHEST`), unpermutes `shift = delta_scaled[:, inv_perm]`, zeroes
-    original-order dead columns (`shift = jnp.where(h_tilde_factor.dead_mask, 0.0, shift)`), and returns
-    `jnp.where(h_tilde_factor.status.converged, weight + alpha * shift, weight)` (no-op fallback when Cholesky did not
-    converge, avoiding wrong-units `U = I` weight explosion).
+    (`Normative`, promoted once reference `GPTAQ`/`QEP` parity tests pass): takes unpermuted `weight` `(d_out, d_in)`,
+    cross-covariance `cross_cov` $G = \frac{1}{N} \tilde{X}^\top (X - \tilde{X})$ `(d_in, d_in)` computed externally
+    from paired float upstream activations $X$ and quantized-upstream activations $\tilde{X}$, and
+    `h_tilde_factor = factor_hessian(H_tilde)` ($\tilde{H} = \frac{1}{N} \tilde{X}^\top \tilde{X}$), covering both `QEP`
+    ($\alpha \in (0, 1)$, Arai et al. 2025) and `GPTAQ` ($\alpha = 1.0$, Li et al. ICML 2025). Validates
+    `0.0 <= alpha <= 1.0` and matching shapes, permutes `delta = (weight @ cross_cov.T)[:, perm]` into
+    `h_tilde_factor`'s permuted basis, solves `delta_scaled = delta @ U.T @ U` (`Precision.HIGHEST`), unpermutes
+    `shift = delta_scaled[:, inv_perm]`, zeroes original-order dead columns
+    (`shift = jnp.where(h_tilde_factor.dead_mask, 0.0, shift)`), and returns
+    `jnp.where(h_tilde_factor.status.converged, w_f32 + alpha * shift, w_f32)` in `float32` (no-op fallback when
+    Cholesky did not converge, avoiding wrong-units `U = I` weight explosion, and preserving sub-`bfloat16` pre-shift
+    precision prior to `magr` or `gptq`; callers quantizing a `bfloat16` weight pass `compute_dtype=orig_weight.dtype`
+    to `gptq`).
+  - `magr(weight: Array, hessian: Array | InputStats, *, alpha: float = 1e-4, num_iters: int = 200, ridge: float = 1e-4) -> Array`
+    (`Provisional`, Zhang et al. NeurIPS 2024): operates strictly on one 2D `(d_out, d_in)` weight and `(d_in, d_in)`
+    Hessian (or `InputStats.hessian()`) inside a fixed-count `jax.lax.fori_loop` in `float32` `Precision.HIGHEST` (zero
+    Equinox dependency, zero cross-batch optimizer state; `lignax.ptq` remains free of iterative gradient optimizer
+    loops). Validates `alpha >= 0.0`, `isinstance(num_iters, int)` with `num_iters >= 1`, and `ridge >= 0.0`;
+    symmetrizes $H_{\text{reg}} = \frac{1}{2}(H + H^\top) + \text{ridge} \cdot I$; estimates
+    $\lambda_{\max}(H_{\text{reg}})$ via 15-step `float32` `Precision.HIGHEST` power iteration to bound step size
+    $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$; minimizes
+    $\frac{1}{2}\operatorname{tr}((W - W_0) H_{\text{reg}} (W - W_0)^\top) + \alpha \|W\|_\infty$ via proximal gradient
+    descent with row-wise Moreau $\ell_1$-ball projection (sorted-threshold simplex projection, zero `searchsorted`);
+    and returns unmutated `weight` (in `weight.dtype`) if `alpha == 0.0` or any input/intermediate is non-finite,
+    otherwise returning the preprocessed weight in `weight.dtype` (preserving `float32` when composed after
+    `asymmetric_weight_target` and preserving `weight.dtype` standalone). Composes directly after
+    `asymmetric_weight_target` and before `gptq` / `quantize`.
 
 - **Lazy-Provider `QuantPlan` PTQ Applier (`quantize_plan`) and `PTQReport`:**
 
@@ -920,7 +970,8 @@ flowchart LR
 - **Reason for Rejection:** Keeping iterative optimization inside `lignax` adds optimizer maintenance debt and
   duplicates `gptq`'s objective while missing the post-activation reconstruction gain of Nagel et al. (ICML 2020).
   Replaced by stateless `grid_brackets` + rectified-sigmoid `soft_round` / `soft_round_init` in `lignax.ptq` feeding
-  post-activation block AdaRound in `meristax` Design `05` (using `optax`/`auxinax` over one streamed block at a time).
+  post-activation block `AdaRound`/`FIMA-Q` in `meristax` Design `05` (using a private `optax`/`auxinax`-free ~25-line
+  scanned FP32 Adam + annealed-$\beta$ helper over one streamed block at a time).
 
 ### Alternative 2: Keeping Partial `AWQ` Scale Search and `bias_correction` Inside `lignax`
 
@@ -1014,7 +1065,7 @@ flowchart LR
   layers (causally impossible to pre-collect before quantizing layer 0) and must pair with quantized-input $\tilde{H}$,
   not float $H$.
 - **Reason for Rejection:** Rejected in favor of a lazy `Callable[[str], ...]` provider (with a `Mapping` adapter for
-  small models and optional `stats_groups`), reusable `HessianFactor`, and extracted closed-form `Provisional`
+  small models and optional `stats_groups`), reusable `HessianFactor`, and extracted closed-form `Normative`
   `asymmetric_weight_target`.
 
 ### Alternative 11: Multi-Gigabyte Raw Activation Caching `X` Inside `lignax`
@@ -1109,11 +1160,14 @@ ______________________________________________________________________
     sharded by `pspec[0]` iff `child.shape[0] % row_mesh_size == 0`, `axis 1` sharded by `pspec[1]` iff
     `child.shape[1] % tp_size == 0`, else `None`), validates `d_in` and `(d_in // G)` divisibility directly, and
     documents replicated-`H` and `jit` boundary contracts explicitly.
-- **`Provisional` API churn on `asymmetric_weight_target`:**
-  - *Risk:* Upstream asymmetric calibration literature (ICML 2025 `GPTAQ` follow-ups) may refine damping or scaling
-    conventions.
-  - *Mitigation:* `asymmetric_weight_target` is isolated outside `gptq` and explicitly tagged `Provisional`, keeping the
-    `Normative` `gptq` kernel and `HessianFactor` schema insulated from changes.
+- **`Provisional` API evolution and proximal step-size stability on `magr`:**
+  - *Risk:* Closed-form `asymmetric_weight_target` is promoted to `Normative` once `GPTAQ`/`QEP` parity tests pass, but
+    proximal $\ell_\infty$ weight preprocessing (`magr`) can diverge to `NaN` if the step size exceeds
+    $1 / \lambda_{\max}(H_{\text{reg}})$ and may refine ridge/iteration defaults across `0.2.x` validation.
+  - *Mitigation:* `magr` is isolated outside `gptq` and explicitly tagged `Provisional`, bounds
+    $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$ via 15-step `Precision.HIGHEST` power iteration, and
+    falls back to unmutated `weight` on any non-finite input or intermediate, keeping the `Normative` `gptq` kernel and
+    `HessianFactor` schema insulated from changes.
 
 ______________________________________________________________________
 
@@ -1160,9 +1214,10 @@ ______________________________________________________________________
     before tagging `v0.2.0`, establishing an immutable baseline for `meristax` Designs `03`–`04` and `auxinax` Designs
     `01`–`02`.
   - *Compatibility and rollback:* Because `v0.2.0` makes zero changes to Design 01's `QArray` / `StaticQuantizer` PyTree
-    schemas or `QSpec` / `PlanManifest` v1 JSON wire formats, weight and activation checkpoints written under `v0.2.0`
-    remain loadable under `v0.1.2`, enabling package rollback with zero checkpoint migration. `meristax` Design `05`
-    bumps its pin to `lignax>=0.2.0,<0.3.0` and `auxinax` widens its dev pin to `<0.3.0`.
+    schemas and pins byte-identical `v0.1.x` `QSpec` / `Encoding` / `PlanManifest` `to_dict()` JSON output (verified by
+    a frozen `v0.1.x` regression test), weight and activation checkpoints written under `v0.2.0` remain loadable under
+    `v0.1.2`, enabling package rollback with zero checkpoint migration. `meristax` Design `05` bumps its pin to
+    `lignax>=0.2.0,<0.3.0` and `auxinax` widens its dev pin to `<0.3.0`.
 
 ______________________________________________________________________
 
@@ -1174,7 +1229,7 @@ ______________________________________________________________________
   - [Core Engineering Guide (`src/lignax/EGM.md`)](../../src/lignax/EGM.md)
   - [Repository Agent Guidelines (`AGENTS.md`)](../../AGENTS.md)
   - Companion consumer specs in sibling repositories: `meristax` (`docs/designs/03-core-qat-and-qlora.md`,
-    `04-activation-quantization-and-onnx.md`, planned `05-calibration-and-ptq.md`) and `auxinax`
+    `04-activation-quantization-and-onnx.md`, drafted `05-calibration-and-ptq.md`) and `auxinax`
     (`docs/designs/01-quantization-routing-and-steps.md`, `02-qat-recipes-cautious-adamw-and-dynamic-projection.md`,
     `03-low-precision-storage-and-codecs.md`).
 - **Literature & Reference Implementations:**
@@ -1182,6 +1237,8 @@ ______________________________________________________________________
     `arXiv:2210.17323`, `IST-DASLab/gptq`).
   - Li et al., *GPTAQ: Efficient Finetuning-Free Quantization for Asymmetric Calibration* (ICML 2025,
     `arXiv:2504.02692`).
+  - Arai et al., *Quantization Error Propagation: Revisiting Layer-Wise Post-Training Quantization* (2025).
+  - Zhang et al., *MagR: Weight Magnitude Reduction for Enhancing Post-Training Quantization* (NeurIPS 2024).
   - Nagel et al., *Up or Down? Adaptive Rounding for Post-Training Quantization* (ICML 2020, `arXiv:2004.10568`,
     `quic/aimet`).
   - Sinha & Zoltners, *The Multiple-Choice Knapsack Problem* (*Operations Research* 27(3), 1979,
