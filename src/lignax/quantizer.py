@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
+import jax.core
 import jax.numpy as jnp
 import jax.tree_util as jtu
 
@@ -14,7 +15,6 @@ from lignax import export_ops, numerics
 from lignax.errors import PartitionedNodeError, _NoDirectOpsMixin, _safe_getattr
 from lignax.formats import IntFormat
 from lignax.rounding import (
-    _canonicalize_zero_f32,
     _check_real_floating,
     _grad_scale,
     _ste_box_bound,
@@ -38,6 +38,17 @@ from lignax.spec import (
 if TYPE_CHECKING:
     from jax import Array
     from jax.typing import DTypeLike
+
+
+def _validate_concrete_range_bounds(r_min: Array, r_max: Array) -> None:
+    if isinstance(r_min, jax.core.Tracer) or isinstance(r_max, jax.core.Tracer):
+        return
+    if not bool(jnp.all(jnp.isfinite(r_min))) or not bool(jnp.all(jnp.isfinite(r_max))):
+        msg = "r_min and r_max must contain only finite values"
+        raise ValueError(msg)
+    if not bool(jnp.all(r_min <= r_max)):
+        msg = "r_min must be <= r_max elementwise"
+        raise ValueError(msg)
 
 
 def _validate_static_scale_structure(
@@ -246,6 +257,7 @@ class StaticQuantizer:
 
         r_min_f32 = jnp.asarray(r_min, dtype=jnp.float32)
         r_max_f32 = jnp.asarray(r_max, dtype=jnp.float32)
+        _validate_concrete_range_bounds(r_min_f32, r_max_f32)
         lvl = enc.scales[0]
         gran = lvl.granularity
         if isinstance(gran, Tensor) and gran.reduce_axes is None:
@@ -256,48 +268,20 @@ class StaticQuantizer:
             r_max_f32 = jnp.reshape(r_max_f32, ())
 
         fmt = enc.format
-        if lvl.symmetric:
-            amax = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
-            if lvl.scale_dtype == "float8_e8m0fnu":
-                scale = numerics._quantize_e8m0_scale(amax, fmt.qmax)
-            elif lvl.scale_dtype == "float8_e4m3fn":
-                scale = numerics._quantize_e4m3_scale(amax / jnp.float32(fmt.qmax))
-            else:
-                raw_s = amax / jnp.float32(fmt.qmax)
-                fallback = max(
-                    spec.range.zero_init_scale / fmt.qmax
-                    if isinstance(spec.range, Learned)
-                    else 1.0,
-                    spec.eps,
-                )
-                scale = jnp.where(
-                    raw_s == jnp.float32(0.0),
-                    jnp.float32(fallback),
-                    jnp.maximum(raw_s, jnp.float32(spec.eps)),
-                )
-            zp: Array | None = None
-        else:
-            r_min_z = jnp.minimum(r_min_f32, jnp.float32(0.0))
-            r_max_z = jnp.maximum(r_max_f32, jnp.float32(0.0))
-            qmin = jnp.float32(fmt.qmin)
-            qmax = jnp.float32(fmt.qmax)
-            span = jnp.float32(fmt.qmax - fmt.qmin)
-            raw_s = r_max_z / span - r_min_z / span
-            fallback = max(
-                spec.range.zero_init_scale / (fmt.qmax - fmt.qmin)
-                if isinstance(spec.range, Learned)
-                else 1.0,
-                spec.eps,
-            )
-            scale = jnp.where(
-                raw_s == jnp.float32(0.0),
-                jnp.float32(fallback),
-                jnp.maximum(raw_s, jnp.float32(spec.eps)),
-            )
-            zp_f32 = _canonicalize_zero_f32(
-                jnp.clip(jnp.rint(qmin - r_min_z / scale), qmin, qmax)
-            )
-            zp = jax.lax.stop_gradient(fmt.encode(zp_f32))
+        zero_fb: float | None = None
+        if isinstance(spec.range, Learned):
+            denom = fmt.qmax if lvl.symmetric else (fmt.qmax - fmt.qmin)
+            zero_fb = spec.range.zero_init_scale / denom
+
+        scale, zp_raw, _gs, _eps_c, _sc_c = numerics.scales_from_range(
+            r_min_f32,
+            r_max_f32,
+            enc,
+            eps=spec.eps,
+            zero_fallback_scale=zero_fb,
+            centered_zero_point=False,
+        )
+        zp = None if zp_raw is None else jax.lax.stop_gradient(zp_raw)
 
         eff_spec = spec if isinstance(spec.range, Fixed) else replace(spec, range=fixed)
         return cls.from_parts(
@@ -510,6 +494,7 @@ class LearnedQuantizer:
 
         r_min_f32 = jnp.asarray(r_min, dtype=jnp.float32)
         r_max_f32 = jnp.asarray(r_max, dtype=jnp.float32)
+        _validate_concrete_range_bounds(r_min_f32, r_max_f32)
         enc = spec.encoding
         fmt = enc.format
         lvl = enc.scales[0]
@@ -523,16 +508,18 @@ class LearnedQuantizer:
 
         _validate_static_scale_structure(enc, tuple(r_min_f32.shape), None, None)
 
+        denom = fmt.qmax if lvl.symmetric else (fmt.qmax - fmt.qmin)
+        zero_fb = spec.range.zero_init_scale / denom
+        s_0, zp_native, _gs, _eps_c, _sc_c = numerics.scales_from_range(
+            r_min_f32,
+            r_max_f32,
+            enc,
+            eps=spec.eps,
+            zero_fallback_scale=zero_fb,
+            centered_zero_point=True,
+        )
+        base_scale = jax.lax.stop_gradient(s_0)
         if lvl.symmetric:
-            amax = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
-            raw_s = amax / jnp.float32(fmt.qmax)
-            zero_s0 = jnp.float32(max(spec.range.zero_init_scale / fmt.qmax, spec.eps))
-            s_0 = jnp.where(
-                raw_s == jnp.float32(0.0),
-                zero_s0,
-                jnp.maximum(raw_s, jnp.float32(spec.eps)),
-            )
-            base_scale = jax.lax.stop_gradient(s_0)
             return cls(
                 base_scale=base_scale,
                 raw_scale=jnp.ones_like(base_scale),
@@ -540,28 +527,15 @@ class LearnedQuantizer:
                 spec=spec,
             )
 
-        r_min_z = jnp.minimum(r_min_f32, jnp.float32(0.0))
-        r_max_z = jnp.maximum(r_max_f32, jnp.float32(0.0))
+        assert zp_native is not None
         qmin = jnp.float32(fmt.qmin)
-        qmax = jnp.float32(fmt.qmax)
         span = jnp.float32(fmt.qmax - fmt.qmin)
-        raw_s = r_max_z / span - r_min_z / span
-        is_zero = raw_s == jnp.float32(0.0)
-        zero_s0 = jnp.float32(
-            max(spec.range.zero_init_scale / (fmt.qmax - fmt.qmin), spec.eps)
-        )
-        s_0 = jnp.where(is_zero, zero_s0, jnp.maximum(raw_s, jnp.float32(spec.eps)))
-
-        is_signed = isinstance(fmt, IntFormat) and fmt.signed
-        centered_zp = 0.0 if is_signed else float(round((fmt.qmin + fmt.qmax) / 2.0))
-        zp_normal = jnp.clip(jnp.rint(qmin - r_min_z / s_0), qmin, qmax)
-        zp_init = jnp.where(is_zero, jnp.float32(centered_zp), zp_normal)
+        zp_f32 = fmt.decode(zp_native)
         raw_zp = jnp.clip(
-            (zp_init.astype(jnp.float32) - qmin) / span,
+            (zp_f32 - qmin) / span,
             jnp.float32(0.0),
             jnp.float32(1.0),
         )
-        base_scale = jax.lax.stop_gradient(s_0)
         return cls(
             base_scale=base_scale,
             raw_scale=jnp.ones_like(base_scale),

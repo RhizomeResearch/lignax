@@ -60,7 +60,7 @@ MIN_ONNX_OPSET: dict[str, int] = {
     "uint16": 21,
     "block_size": 21,
     "float4_e2m1fn": 23,
-    "float8_e8m0fnu": 23,
+    "float8_e8m0fnu": 24,
     "int2": 25,
     "uint2": 25,
 }

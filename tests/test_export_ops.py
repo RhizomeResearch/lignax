@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import functools
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,7 @@ from lignax.export_ops import (
 from lignax.qarray import QArray, quantize
 from lignax.quantizer import DynamicQuantizer, LearnedQuantizer, StaticQuantizer
 
-# 12-tier runtime import DAG (siblings within a tier must not import each other)
+# 15-tier runtime import DAG (siblings within a tier must not import each other)
 _IMPORT_TIERS: dict[str, int] = {
     "errors": 0,
     "rounding": 1,
@@ -47,7 +49,10 @@ _IMPORT_TIERS: dict[str, int] = {
     "roles": 9,
     "hygiene": 9,
     "lifecycle": 10,
-    "__init__": 11,
+    "calibrate": 11,
+    "ptq": 12,
+    "allocate": 13,
+    "__init__": 14,
 }
 
 
@@ -101,6 +106,7 @@ class TestExportOpsSeam:
         assert MIN_ONNX_OPSET["float8_e4m3fn"] == 19
         assert MIN_ONNX_OPSET["int4"] == 21
         assert MIN_ONNX_OPSET["float4_e2m1fn"] == 23
+        assert MIN_ONNX_OPSET["float8_e8m0fnu"] == 24
         assert MIN_ONNX_OPSET["int2"] == 25
 
     def test_qdq_lowering_context_emits_primitives_and_vmap_batching(self) -> None:
@@ -495,7 +501,7 @@ class TestExportOpsSeam:
         )
         assert out.shape == (4, 4)
 
-    def test_runtime_import_dag_strict_12_tier_order(self) -> None:
+    def test_runtime_import_dag_strict_15_tier_order(self) -> None:
         src_dir = Path(__file__).resolve().parents[1] / "src" / "lignax"
         py_files = sorted(src_dir.glob("*.py"))
         assert py_files
@@ -515,6 +521,26 @@ class TestExportOpsSeam:
                     f"Import DAG violation: {mod_name} (tier {mod_tier}) imports {dep} (tier {dep_tier}); "
                     "higher tiers may only import strictly lower tiers"
                 )
+
+    def test_lazy_submodules_and_scipy_import_isolation(self) -> None:
+        code = (
+            "import sys, lignax\n"
+            "banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt', "
+            "'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate'}\n"
+            "assert not (banned & set(sys.modules)), banned & set(sys.modules)\n"
+            "import lignax.allocate\n"
+            "assert not any(m == 'scipy' or m.startswith('scipy.') for m in sys.modules)\n"
+            "assert lignax.minmax is lignax.spec.minmax\n"
+            "assert callable(lignax.calibrate.minmax)\n"
+            "assert callable(lignax.ptq.gptq)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"Isolation check failed:\n{proc.stderr}"
 
 
 class TestLayer2ExportRouting:

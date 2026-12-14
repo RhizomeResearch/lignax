@@ -579,8 +579,8 @@ class TestTelemetryAndSNR:
                 {"w": jnp.ones((4, 16), dtype=jnp.float32)}, {"w": q_model["w"]}
             )
 
-        # Smoke-check top-level lignax.__version__ and v0.1.2 public exports
-        assert lignax.__version__ == "0.1.2"
+        # Smoke-check top-level lignax.__version__ and v0.2.0 public exports
+        assert lignax.__version__ == "0.2.0"
         for sym in (
             "packing",
             "pack_values_host",
@@ -592,8 +592,12 @@ class TestTelemetryAndSNR:
             "combine",
             "quantized_codes",
             "grid_flip_fraction",
+            "calibrate",
+            "ptq",
+            "allocate",
         ):
             assert sym in lignax.__all__
+            assert sym in dir(lignax)
             assert hasattr(lignax, sym)
         assert lignax.packing.pack_values_host is lignax.pack_values_host
         assert lignax.packing.unpack_values_host is lignax.unpack_values_host
@@ -917,3 +921,215 @@ class TestTelemetryAndSNR:
         )
         with pytest.raises(ValueError, match="stochastic"):
             convert({"act": stoch_lq})
+
+    def test_v020_escape_glob_qarray_health_and_frozen_stat_nodes(self) -> None:
+        from lignax.calibrate import Histogram, estimate_scales
+        from lignax.hygiene import _reconstruct_f32_deterministic
+        from lignax.paths import escape_glob_path, iter_tree_leaves
+        from lignax.plan import Pattern, explain, verify_plan_compatibility
+        from lignax.ptq import (
+            InputStats,
+            damped_cholesky,
+            factor_hessian,
+            gptq,
+            grid_brackets,
+        )
+
+        # 1. escape_glob_path neutralizes '*', '?', '[' on canonical leaf paths
+        weird_tree = {
+            "layers": {"block[0].proj*?.w": jnp.ones((2, 2), dtype=jnp.float32)}
+        }
+        canon_path = next(iter_tree_leaves(weird_tree))[1]
+        pat = Pattern(escape_glob_path(canon_path))
+        assert pat.matches(canon_path, (2, 2), ())
+        assert not pat.matches("layers.block0\\.projAB\\.w", (2, 2), ())
+
+        # 2. _reconstruct_f32_deterministic supports plain float Array and enforces _check_integrity
+        plain_bf16 = jnp.array([1.5, -2.0], dtype=jnp.bfloat16)
+        rec_plain = _reconstruct_f32_deterministic(plain_bf16)
+        assert rec_plain.dtype == jnp.float32
+        np.testing.assert_allclose(np.asarray(rec_plain), np.array([1.5, -2.0]))
+        q_part_tr, _ = partition(
+            quantize(jnp.ones((4, 4), dtype=jnp.float32), presets.w8_per_channel)
+        )
+        with pytest.raises(PartitionedNodeError):
+            _reconstruct_f32_deterministic(q_part_tr)
+
+        # 3. quantizer_health(..., include_qarray=True): 5-key per_leaf schema, unpacked/packed QArray, E8M0, NVFP4, NF4, empty
+        h_default = quantizer_health(
+            {"q": quantize(jnp.ones((4, 4), dtype=jnp.float32), presets.w8_per_channel)}
+        )
+        assert h_default["per_leaf"] == {}
+
+        # Construct QArrays with exact known saturation and scale extrema
+        q_nf4 = QArray.from_parts(
+            jnp.array(
+                [[0, 15, 3, 7]], dtype=jnp.uint4
+            ),  # 2/4 saturated at codebook bounds 0 and 15
+            jnp.array([[2.0]], dtype=jnp.float32),
+            Encoding(formats.get("nf4"), (ScaleLevel(Block(-1, 4), "float32", True),)),
+        )
+        q_nf4_packed = pack_tree(q_nf4)
+        q_e8m0 = QArray.from_parts(
+            jnp.zeros(
+                (1, 32), dtype=jnp.float4_e2m1fn
+            ),  # 0/32 saturated (max is +-6.0)
+            jax.lax.bitcast_convert_type(
+                jnp.zeros((1, 1), dtype=jnp.uint8), jnp.float8_e8m0fnu
+            ),
+            presets.mxfp4.encoding,
+        )
+        q_nv = quantize(jnp.full((1, 16), 10.0, dtype=jnp.float32), presets.nvfp4)
+        q_empty = jax.vmap(lambda x: quantize(x, presets.a8_per_tensor))(
+            jnp.zeros((0, 4), dtype=jnp.float32)
+        )
+
+        h_unpacked = jax.jit(lambda t: quantizer_health(t, include_qarray=True))(
+            {"nf4": q_nf4, "mx": q_e8m0, "nv": q_nv, "empty": q_empty}
+        )
+        h_packed = quantizer_health(
+            {
+                "nf4": q_nf4_packed,
+                "mx": q_e8m0,
+                "nv": pack_tree(q_nv),
+                "empty": q_empty,
+            },
+            include_qarray=True,
+        )
+        assert set(h_unpacked["per_leaf"]["nf4"].keys()) == {
+            "scale_min",
+            "scale_max",
+            "scale_at_eps_fraction",
+            "nonfinite_scale_count",
+            "saturation_fraction",
+        }
+        assert float(h_unpacked["scale_min"]) == np.float32(2.0**-127)
+        assert float(h_unpacked["scale_max"]) == pytest.approx(2.0)
+        # Saturation: nf4 has 2/4, mx has 0/32, nv has 16/16 (uniform 10.0 saturates all 16 elements to +6.0) -> 18/52
+        assert float(h_unpacked["saturation_fraction"]) == pytest.approx(18.0 / 52.0)
+        assert float(h_packed["saturation_fraction"]) == pytest.approx(18.0 / 52.0)
+
+        h_zero_only = quantizer_health({"empty": q_empty}, include_qarray=True)
+        assert float(h_zero_only["saturation_fraction"]) == 0.0
+        assert float(h_zero_only["per_leaf"]["empty"]["saturation_fraction"]) == 0.0
+
+        with pytest.raises(TypeError, match="include_qarray must be a bool"):
+            quantizer_health(q_nf4, include_qarray=1)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(TypeError, match="not a bare str"):
+            quantizer_health(q_nf4, partition_axes="data")  # ty: ignore[invalid-argument-type]
+
+        # 4. All 8 _lignax_frozen_stat_node PyTree containers classify as quant.frozen and skip QuantPlan matching
+        w = jax.random.normal(jax.random.key(7), (4, 8), dtype=jnp.float32)
+        x_act = jax.random.normal(jax.random.key(8), (6, 8), dtype=jnp.float32)
+        hist = Histogram.observe(x_act)
+        cal = estimate_scales(w, presets.w4_per_channel)
+        istats = InputStats.observe(x_act)
+        chol, c_status = damped_cholesky(istats.hessian())
+        del chol
+        hf = factor_hessian(istats.hessian(), actorder=True)
+        _, gptq_diag = gptq(w, hf, presets.w4_per_channel, return_info=True)
+        brackets = grid_brackets(
+            w,
+            cal.encoding,
+            scale=cal.scale,
+            zero_point=cal.zero_point,
+            global_scale=cal.global_scale,
+        )
+
+        stat_bundle = {
+            "hist": hist,
+            "rdiag": cal.diagnostics,
+            "cal": cal,
+            "istats": istats,
+            "c_status": c_status,
+            "hf": hf,
+            "gptq_diag": gptq_diag,
+            "brackets": brackets,
+        }
+        tree_with_stats = {"weight": w, "stats": stat_bundle}
+
+        role_tree = lignax.roles(tree_with_stats)
+        assert role_tree["weight"] is None
+        stat_role_leaves = [
+            leaf
+            for leaf in jax.tree_util.tree_leaves(
+                role_tree["stats"], is_leaf=lambda v: v is None or isinstance(v, str)
+            )
+            if leaf is not None
+        ]
+        assert len(stat_role_leaves) > 0
+        assert all(r == "quant.frozen" for r in stat_role_leaves)
+
+        tm = trainable_mask(tree_with_stats)
+        dm = decay_mask(tree_with_stats)
+        assert tm["weight"] is True and dm["weight"] is True
+        assert all(v is False for v in jax.tree_util.tree_leaves(tm["stats"]))
+        assert all(v is False for v in jax.tree_util.tree_leaves(dm["stats"]))
+
+        tr_part, fr_part = partition(tree_with_stats)
+        assert tr_part["weight"] is not None
+        assert all(
+            v is None
+            for v in jax.tree_util.tree_leaves(
+                tr_part["stats"], is_leaf=lambda x: x is None
+            )
+        )
+        recombined = combine(tr_part, fr_part)
+        np.testing.assert_array_equal(
+            np.asarray(recombined["stats"]["istats"].xxt),
+            np.asarray(istats.xxt),
+        )
+
+        # QuantPlan wildcard '**' matches 'weight' ONLY and skips all frozen stat arrays as non_float
+        wildcard_plan = QuantPlan([Rule(pattern="**", spec=presets.w4_per_channel)])
+        rep = explain(tree_with_stats, wildcard_plan)
+        assert list(rep.matched.keys()) == ["weight"]
+        assert any(p.startswith("stats.") for p in rep.skipped_non_float)
+
+        prepared = prepare(tree_with_stats, wildcard_plan)
+        assert isinstance(prepared["weight"], FakeQuantized)
+        assert isinstance(prepared["stats"]["hist"], Histogram)
+        verify_plan_compatibility(tree_with_stats, extract_manifest(convert(prepared)))
+
+        # tree_nbytes still counts every array buffer inside frozen stat containers
+        assert tree_nbytes(stat_bundle) > tree_nbytes(w)
+
+    @pytest.mark.skipif(
+        jax.device_count() < 4, reason="Requires 4 CPU devices for SPMD sharding test"
+    )
+    def test_spmd_quantizer_health_with_qarray(self) -> None:
+        from jax.sharding import Mesh, NamedSharding
+        from jax.sharding import PartitionSpec as P
+
+        from lignax.calibrate import estimate_scales
+
+        devices = np.array(jax.devices()[:4]).reshape(2, 2)
+        mesh = Mesh(devices, ("dp", "tp"))
+        w = jnp.linspace(-10.0, 10.0, 64, dtype=jnp.float32).reshape(8, 8)
+        q_rep = estimate_scales(w, presets.w4_per_channel).quantize(
+            w, presets.w4_per_channel
+        )
+        h_ref = quantizer_health({"q": q_rep}, include_qarray=True)
+
+        q_sharded = QArray.from_parts(
+            jax.device_put(q_rep.values, NamedSharding(mesh, P("tp", None))),
+            jax.device_put(q_rep.scale, NamedSharding(mesh, P("tp", None))),
+            q_rep.encoding,
+        )
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(P("tp", None),),
+            out_specs=P(),
+        )
+        def _shard_health(q_local: QArray) -> dict[str, jax.Array]:
+            return quantizer_health(
+                {"q": q_local}, include_qarray=True, partition_axes=("tp",)
+            )
+
+        h_spmd = _shard_health(q_sharded)
+        assert float(h_spmd["scale_min"]) == pytest.approx(float(h_ref["scale_min"]))
+        assert float(h_spmd["scale_max"]) == pytest.approx(float(h_ref["scale_max"]))
+        assert float(h_spmd["saturation_fraction"]) == pytest.approx(
+            float(h_ref["saturation_fraction"])
+        )

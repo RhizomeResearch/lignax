@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from lignax import allocate, calibrate, ptq
 
 from lignax import export_ops, formats, packing, presets
 from lignax.errors import (
@@ -161,7 +166,9 @@ __all__ = [
     "TypeQualname",
     "__version__",
     "absmax",
+    "allocate",
     "apply_plan",
+    "calibrate",
     "clip_latent",
     "combine",
     "compile_plan",
@@ -190,6 +197,7 @@ __all__ = [
     "prepare",
     "prepared_template",
     "presets",
+    "ptq",
     "quantization_snr",
     "quantize",
     "quantized_codes",
@@ -211,3 +219,18 @@ __all__ = [
     "verify_plan_compatibility",
     "with_compute_dtype",
 ]
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset({"allocate", "calibrate", "ptq"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SUBMODULES:
+        mod = importlib.import_module(f"lignax.{name}")
+        globals()[name] = mod
+        return mod
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

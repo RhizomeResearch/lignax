@@ -583,3 +583,42 @@ class TestQuantizerNodes:
             lq_lsq(x, n_group=0)
         with pytest.raises(ValueError, match="positive int"):
             lq_lsq(x, n_group=True)  # ty: ignore[invalid-argument-type]
+
+    def test_from_range_validation_and_two_level_parity(self) -> None:
+        # StaticQuantizer.from_range & LearnedQuantizer.from_range reject concrete non-finite or inverted ranges
+        for cls in (StaticQuantizer, LearnedQuantizer):
+            for bad_min, bad_max, pat in (
+                (jnp.float32(jnp.nan), jnp.float32(1.0), "finite"),
+                (jnp.float32(-1.0), jnp.float32(jnp.inf), "finite"),
+                (jnp.float32(2.0), jnp.float32(-1.0), "r_min must be <= r_max"),
+            ):
+                with pytest.raises(ValueError, match=pat):
+                    cls.from_range(bad_min, bad_max, presets.a8_learned_per_tensor)
+
+        # StaticQuantizer.from_range handles 0D Tensor() scales and single-level MXFP4 E8M0
+        sq_0d = StaticQuantizer.from_range(
+            jnp.float32(-2.0), jnp.float32(2.0), presets.a8_per_tensor
+        )
+        assert sq_0d.scale.shape == ()
+        assert sq_0d.spec.range == fixed
+
+        sq_mx = StaticQuantizer.from_range(
+            jnp.array([[-6.0], [0.0]], dtype=jnp.float32),
+            jnp.array([[6.0], [2.0**-126]], dtype=jnp.float32),
+            presets.mxfp4,
+        )
+        assert sq_mx.scale.dtype == jnp.dtype("float8_e8m0fnu")
+        assert float(sq_mx.scale.astype(jnp.float32)[0, 0]) == 1.0
+        assert float(sq_mx.scale.astype(jnp.float32)[1, 0]) == np.float32(2.0**-127)
+
+        # LearnedQuantizer.from_range zero-span asymmetric uses zero_init_scale / span + centered zero_point
+        spec_asym_l = QSpec(
+            Encoding(formats.get("uint8"), (ScaleLevel(Tensor(), "float32", False),)),
+            learned(init="minmax", zero_init_scale=0.51),
+        )
+        lq_zero = LearnedQuantizer.from_range(
+            jnp.float32(0.0), jnp.float32(0.0), spec_asym_l
+        )
+        assert float(lq_zero.base_scale) == pytest.approx(0.51 / 255.0)
+        assert lq_zero.raw_zero_point is not None
+        assert float(lq_zero.raw_zero_point) == pytest.approx(128.0 / 255.0)

@@ -1284,7 +1284,7 @@ def quantize_dequantize_linear(
     plain-arithmetic jaxprs unless traced inside `lowering_context(...)`.
 - **Minimum ONNX opsets (`MIN_ONNX_OPSET`):** Opset 18 (`int8`/`uint8` tensor/channel), Opset 19
   (`float8_e4m3fn`/`float8_e5m2`, BF16/FP16 output), Opset 21 (`int4`/`uint4`/`int16`/`uint16` and `block_size`), Opset
-  23 (`float4_e2m1fn`, `float8_e8m0fnu`), Opset 25 (`int2`/`uint2`).
+  23 (`float4_e2m1fn`), Opset 24 (`float8_e8m0fnu`), Opset 25 (`int2`/`uint2`).
 - **Export notes:** Live `QArray`s (`packed=False`) with `float32` or `float8_e4m3fn` scales pass straight through both
   plugin-less `to_onnx` and `to_onnx(..., state=...)` with zero bitwise unpack ops and zero opset-26 `BitCast` ops; live
   `float8_e8m0fnu` (`mxfp4`/`mxfp8`) `QArray`s likewise emit zero `BitCast` ops when traced inside

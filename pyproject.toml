@@ -1,6 +1,6 @@
 [project]
 name = "lignax"
-version = "0.1.2"
+version = "0.2.0"
 description = "Quantization library for JAX"
 readme = "README.md"
 license = "MIT"
@@ -31,6 +31,11 @@ classifiers = [
 dependencies = [
     "jax>=0.11.1",
     "ml-dtypes>=0.5.0",
+]
+
+[project.optional-dependencies]
+milp = [
+    "scipy>=1.14.1",
 ]
 
 [project.urls]
@@ -75,6 +80,9 @@ source = ["src/lignax"]
 
 [tool.coverage.report]
 fail_under = 90
+
+[tool.ty.analysis]
+allowed-unresolved-imports = ["scipy.**"]
 
 [dependency-groups]
 dev = [

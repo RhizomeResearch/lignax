@@ -67,7 +67,33 @@ def leaf_roles(node: Any) -> dict[str, str]:
             out["raw_zero_point"] = ROLE_QUANT_ZERO_POINT
         return out
 
+    if getattr(type(node), "_lignax_frozen_stat_node", False):
+        children_with_path, _ = jtu.tree_flatten_with_path(
+            node, is_leaf=lambda x: x is not node
+        )
+        return {
+            kp[0].name: ROLE_QUANT_FROZEN
+            for kp, child in children_with_path
+            if child is not None and len(kp) == 1 and isinstance(kp[0], jtu.GetAttrKey)
+        }
+
     return {}
+
+
+def _map_frozen_stat_subtree(
+    node: Any,
+    leaf_fn: Callable[[Any, str | None], Any],
+) -> Any:
+    if node is None:
+        return None
+    if _is_direct_leaf(node):
+        return leaf_fn(node, ROLE_QUANT_FROZEN)
+    children, treedef = jtu.tree_flatten(node, is_leaf=lambda x: x is not node)
+    if treedef == _LEAF_TREEDEF:
+        return leaf_fn(node, ROLE_QUANT_FROZEN)
+    return jtu.tree_unflatten(
+        treedef, [_map_frozen_stat_subtree(child, leaf_fn) for child in children]
+    )
 
 
 def _map_tree_with_roles(
@@ -161,6 +187,9 @@ def _map_tree_with_roles(
             else None,
             compute_dtype=node.compute_dtype,
         )
+
+    if getattr(type(node), "_lignax_frozen_stat_node", False):
+        return _map_frozen_stat_subtree(node, leaf_fn)
 
     if _is_direct_leaf(node):
         return leaf_fn(node, None)

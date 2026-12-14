@@ -725,6 +725,12 @@ def _existing_atomic_entry(leaf: FakeQuantized | QArray, *, path: str) -> Manife
     )
 
 
+def _has_frozen_stat_ancestor(ancestors: tuple[Any, ...]) -> bool:
+    return any(
+        getattr(type(anc), "_lignax_frozen_stat_node", False) for anc in ancestors
+    )
+
+
 def _classify_leaf_for_plan(leaf: Any, *, path: str) -> tuple[str, tuple[int, ...]]:
     """Return ``(kind, shape)`` where kind is ``'float' | 'qarray' | 'fake_quantized' | 'non_float'``."""
     if isinstance(leaf, QArray):
@@ -766,6 +772,8 @@ def _evaluate_plan_matches(
     """Evaluate first-match-wins QuantPlan rules, rejecting double-quantization and dead required rules."""
     win_counts = [0] * len(plan.rules)
     for _kp, path, leaf, ancestors in iter_tree_leaves(model):
+        if _has_frozen_stat_ancestor(ancestors):
+            continue
         kind, shape = _classify_leaf_for_plan(leaf, path=path)
         if kind == "non_float":
             continue
@@ -825,6 +833,9 @@ def explain(model: Any, plan: QuantPlan, *, check_values: bool = False) -> PlanR
     quantized_bits = 0
 
     for _kp, path, leaf, ancestors in iter_tree_leaves(model):
+        if _has_frozen_stat_ancestor(ancestors):
+            skipped_non_float.append(path)
+            continue
         kind, shape = _classify_leaf_for_plan(leaf, path=path)
         if kind == "non_float":
             skipped_non_float.append(path)
@@ -1011,8 +1022,8 @@ def verify_plan_compatibility(
         if exp_fp != chk_fp:
             fingerprint_mismatch = (exp_fp, chk_fp)
 
-    model_leaves: dict[str, Any] = {
-        path: leaf for _kp, path, leaf, _anc in iter_tree_leaves(abstract_model)
+    model_leaves: dict[str, tuple[Any, tuple[Any, ...]]] = {
+        path: (leaf, anc) for _kp, path, leaf, anc in iter_tree_leaves(abstract_model)
     }
 
     missing_paths: list[str] = []
@@ -1023,9 +1034,13 @@ def verify_plan_compatibility(
         if path not in model_leaves:
             missing_paths.append(path)
             continue
-        leaf = model_leaves[path]
-        if not _is_real_float_leaf(leaf):
-            actual = str(getattr(leaf, "dtype", type(leaf).__name__))
+        leaf, anc = model_leaves[path]
+        if _has_frozen_stat_ancestor(anc) or not _is_real_float_leaf(leaf):
+            actual = (
+                "frozen_stat_node"
+                if _has_frozen_stat_ancestor(anc)
+                else str(getattr(leaf, "dtype", type(leaf).__name__))
+            )
             invalid_dtype_paths[path] = actual
             continue
         actual_shape = tuple(leaf.shape)

@@ -4,6 +4,60 @@ All notable changes to Lignax are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Lignax adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- **Single-pass outlier-safe range calibration (`lignax.calibrate`, PEP 562 lazy submodule):**
+  - Dual-layout `Histogram` PyTree (`"log_linear"` default with `2,305` monotonic signed IEEE-754 bins and fused
+    parallel zero-bin extraction; `"linear"` with concrete or traced `linear_bounds` and `bounds_mismatch` detection)
+    backed by split-`uint32` 64-bit counters (`observe`, `merge`, pure-NumPy `merge_host`, `counts_u64`).
+  - `estimate_scales`, `minmax`, `percentile` (with folded `|x|` survival bisection on asymmetric linear histograms),
+    and constant-memory `lax.scan` format-exact `mse` across all formats and scale dtypes (`float32`, `float8_e8m0fnu`,
+    `float8_e4m3fn`, two-level `nvfp4`/`nf4`), returning `CalibratedParams` + `RangeDiagnostics` with
+    `.to_static_quantizer`, `.to_learned_quantizer`, and `.quantize` bridges.
+- **Second-order matrix PTQ and soft-rounding (`lignax.ptq`, PEP 562 lazy submodule):**
+  - `InputStats` running-sum monoid (`Precision.HIGHEST` `xxt`, `x_sum`, `act_abs_sum`, 64-bit counts), dead-column-safe
+    `damped_cholesky` (`CholeskyStatus`), and single reversed-Cholesky `factor_hessian` (`HessianFactor`).
+  - 2D left-looking static-`lax.scan` `gptq` (`GPTQDiagnostics`, `actorder`, `perm`, `dynamic_groups`, transient GSPMD
+    TP column-to-row resharding) and explicit N-D Conv adapters (`fold_weight_2d`, `unfold_qarray_nd`, `gptq_conv`).
+  - Stateless rectified-sigmoid soft-rounding primitives (`GridBrackets`, `grid_brackets`, `soft_round`,
+    `soft_round_init` with zero-`NaN` VJP guards), *Provisional* `asymmetric_weight_target` (`GPTAQ` drift pre-shift),
+    and bounded-HBM group-scheduled `quantize_plan` (`LeafPTQReport`, `PTQReport`).
+- **Key-agnostic mixed-precision bit allocation (`lignax.allocate`, PEP 562 lazy submodule & optional `lignax[milp]`):**
+  - Versioned JSON-serializable `SensitivityTable` (`GroupSensitivity`, `CandidateScore`, `merge_groups`,
+    `merge_samples`), strictly additive scorers (`score_sse`, `score_hessian_trace`, `score_fisher_diagonal`), and cost
+    helpers (`candidate_storage_bits`, `budget_from_avg_bits`, `budget_from_bytes`).
+  - Zero-SciPy Sinha-Zoltners `allocate_lp_hull` (exact continuous LP lower bound + full Pareto-nondominated slack
+    fill), normalized lazy-SciPy `allocate_milp` (`scipy>=1.14.1` via `lignax[milp]`), `bisect_budget`, and
+    `AllocationResult.to_quant_plan` (`AllocationReport`).
+- **Core spine consolidations (`lignax.numerics`, `lignax.paths`, `lignax.hygiene`, `lignax.roles`, `lignax.plan`):**
+  - `numerics.scales_from_range` shared across `StaticQuantizer.from_range`, `LearnedQuantizer.from_range`, and
+    `lignax.calibrate`; `paths.escape_glob_path`; opt-in `QArray` telemetry via
+    `quantizer_health(..., include_qarray=True)`; and zero-upward-import `_lignax_frozen_stat_node` role/plan fencing.
+
+### Fixed
+
+- Updated `export_ops.MIN_ONNX_OPSET["float8_e8m0fnu"]` from `23` to `24` to match ONNX opset 24's `FLOAT8E8M0` scale
+  support.
+
+## [0.1.2] - 2026-12-14
+
+### Added
+
+- **Activation presets and standalone quantizer lifecycle (`lignax.presets`, `lignax.quantizer`, `lignax.lifecycle`):**
+  - Full-range 8-bit activation presets `a8_dynamic_per_token`, `a8_static_per_tensor`, and `a8_learned_per_tensor`.
+  - `StaticQuantizer.from_range`, `LearnedQuantizer.from_range`, canonical 0D `()` scales for standalone `Tensor()`
+    quantizers, `LearnedQuantizer.__call__(..., n_group=...)`, and standalone `LearnedQuantizer -> StaticQuantizer`
+    conversion in `convert()`.
+- **ONNX `Q/DQ` lowering primitives (`lignax.export_ops`):**
+  - `lowering_context(mode="default" | "plain_onnx" | "qdq")`, custom JAX primitives `dequantize_linear_p` and
+    `quantize_dequantize_linear_p` with MLIR lowerings and `vmap` batchers, and symbolic batch dimension support.
+- **Partitioned QAT hygiene and oscillation telemetry (`lignax.roles`, `lignax.hygiene`):**
+  - `partition`, `combine`, `decay_mask(..., decay_latent=True)`, partitioned `clip_latent(model, frozen=None, ...)`,
+    SPMD-aware `quantizer_health(model, frozen=None, *, partition_axes=None)`, `quantized_codes`, and
+    `grid_flip_fraction`.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added

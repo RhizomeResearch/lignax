@@ -26,6 +26,7 @@ from lignax.numerics import (
     fake_quant,
     quantize_raw,
     representable_range,
+    scales_from_range,
 )
 from lignax.rounding import (
     GradientEstimator,
@@ -1116,3 +1117,132 @@ class TestMicroscalingAndSpecValidation:
             presets.make_nf4(64, two_level_scale=1)  # ty: ignore[invalid-argument-type]
         with pytest.raises(ValueError, match="Block.size"):
             presets.make_nf4(1)
+
+    def test_scales_from_range_all_scale_dtypes_and_fallbacks(self) -> None:
+        # 1. Single-level symmetric float32 + zero-span eps_clamped
+        r_min = jnp.array([[-3.0], [0.0]], dtype=jnp.float32)
+        r_max = jnp.array([[3.0], [0.0]], dtype=jnp.float32)
+        s_f32, zp_f32, gs_f32, clamped_f32, sc_f32 = scales_from_range(
+            r_min, r_max, presets.w4_per_channel.encoding, eps=1e-7
+        )
+        assert s_f32.dtype == jnp.float32 and zp_f32 is None and gs_f32 is None
+        np.testing.assert_array_equal(
+            np.asarray(clamped_f32), np.array([[False], [False]])
+        )
+        np.testing.assert_array_equal(np.asarray(sc_f32), np.array([[False], [False]]))
+        assert float(s_f32[0, 0]) == pytest.approx(3.0 / 7.0)
+        assert float(s_f32[1, 0]) == pytest.approx(1.0)
+
+        # Zero-span with zero_fallback_scale=0.0 (< eps) triggers eps_clamped=True
+        s_zf, _, _, clamped_zf, _ = scales_from_range(
+            r_min,
+            r_max,
+            presets.w4_per_channel.encoding,
+            eps=1e-7,
+            zero_fallback_scale=0.0,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(clamped_zf), np.array([[False], [True]])
+        )
+        assert float(s_zf[1, 0]) == pytest.approx(1e-7)
+
+        # 2. Single-level float8_e8m0fnu (DAZ-safe zero-span with zero_fallback_scale=0.0 and eps=0.0 -> 2^-127)
+        s_mx, zp_mx, gs_mx, clamped_mx, sc_mx = scales_from_range(
+            jnp.array([[-6.0], [0.0]], dtype=jnp.float32),
+            jnp.array([[6.0], [0.0]], dtype=jnp.float32),
+            presets.mxfp4.encoding,
+            eps=1e-7,
+            zero_fallback_scale=2.0**-130,
+        )
+        assert s_mx.dtype == jnp.dtype("float8_e8m0fnu")
+        assert zp_mx is None and gs_mx is None
+        np.testing.assert_array_equal(
+            np.asarray(clamped_mx), np.array([[False], [True]])
+        )
+        np.testing.assert_array_equal(np.asarray(sc_mx), np.array([[False], [False]]))
+        assert float(s_mx.astype(jnp.float32)[0, 0]) == 1.0
+
+        # Sub-2^-127 non-zero range triggers scale_clamped=True and clamps to code 0x00 = 2^-127
+        s_mx_sub, _, _, _, sc_mx_sub = scales_from_range(
+            jnp.array([[0.0]], dtype=jnp.float32),
+            jnp.array([[2.0**-126]], dtype=jnp.float32),
+            presets.mxfp4.encoding,
+            eps=1e-7,
+        )
+        assert float(s_mx_sub.astype(jnp.float32)[0, 0]) == np.float32(2.0**-127)
+        np.testing.assert_array_equal(np.asarray(sc_mx_sub), np.array([[True]]))
+
+        # 3. Single-level float8_e4m3fn
+        enc_e4 = Encoding(
+            formats.get("fp4_e2m1fn"),
+            (ScaleLevel(Block(-1, 4), "float8_e4m3fn", True),),
+        )
+        s_e4, _, gs_e4, clamped_e4, sc_e4 = scales_from_range(
+            jnp.array([[-6.0], [0.0]], dtype=jnp.float32),
+            jnp.array([[6.0], [1e-6]], dtype=jnp.float32),
+            enc_e4,
+            eps=1e-7,
+        )
+        assert s_e4.dtype == jnp.dtype("float8_e4m3fn") and gs_e4 is None
+        np.testing.assert_array_equal(
+            np.asarray(clamped_e4), np.array([[False], [False]])
+        )
+        np.testing.assert_array_equal(np.asarray(sc_e4), np.array([[False], [True]]))
+        assert float(s_e4.astype(jnp.float32)[1, 0]) == np.float32(2.0**-9)
+
+        # 4. Asymmetric zero_point in fmt.native_dtype, zero_fallback_scale, and centered_zero_point
+        enc_u8 = Encoding(
+            formats.get("uint8"), (ScaleLevel(per_channel_linear(), "float32", False),)
+        )
+        s_asym, zp_asym, _, clamped_asym, _ = scales_from_range(
+            jnp.array([[0.0], [-1.0]], dtype=jnp.float32),
+            jnp.array([[0.0], [3.0]], dtype=jnp.float32),
+            enc_u8,
+            eps=1e-7,
+            zero_fallback_scale=0.05,
+        )
+        assert zp_asym is not None and zp_asym.dtype == jnp.uint8
+        np.testing.assert_array_equal(
+            np.asarray(clamped_asym), np.array([[False], [False]])
+        )
+        assert float(s_asym[0, 0]) == pytest.approx(0.05)
+
+        s_cent, zp_cent, _, _, _ = scales_from_range(
+            jnp.float32(0.0),
+            jnp.float32(0.0),
+            Encoding(formats.get("uint8"), (ScaleLevel(Tensor(), "float32", False),)),
+            eps=1e-7,
+            zero_fallback_scale=0.05,
+            centered_zero_point=True,
+        )
+        assert float(s_cent) == pytest.approx(0.05)
+        assert zp_cent is not None and zp_cent.dtype == jnp.uint8
+        assert int(zp_cent) == 128
+
+        # 5. Two-level NVFP4 with explicit global_amax and OR-broadcast outer eps_clamped
+        s_nv, zp_nv, gs_nv, clamped_nv, sc_nv = scales_from_range(
+            jnp.array([[-3.0, 0.0]], dtype=jnp.float32),
+            jnp.array([[3.0, 0.0]], dtype=jnp.float32),
+            presets.nvfp4.encoding,
+            eps=1e-7,
+            zero_fallback_scale=0.0,
+            global_amax=jnp.array([[6.0]], dtype=jnp.float32),
+        )
+        assert s_nv.dtype == jnp.dtype("float8_e4m3fn")
+        assert zp_nv is None and gs_nv is not None and gs_nv.shape == (1, 1)
+        np.testing.assert_array_equal(np.asarray(clamped_nv), np.array([[False, True]]))
+        np.testing.assert_array_equal(np.asarray(sc_nv), np.array([[False, True]]))
+        assert float(gs_nv[0, 0]) == pytest.approx(6.0 / (6.0 * 448.0))
+
+        # All-zero global_amax with zero_fallback_scale=0.0 broadcasts outer clamp across all blocks
+        _, _, gs_nv_zero, clamped_nv_zero, _ = scales_from_range(
+            jnp.zeros((1, 2), dtype=jnp.float32),
+            jnp.zeros((1, 2), dtype=jnp.float32),
+            presets.nvfp4.encoding,
+            eps=1e-7,
+            zero_fallback_scale=0.0,
+        )
+        assert gs_nv_zero is not None and float(gs_nv_zero[0, 0]) == pytest.approx(1e-7)
+        np.testing.assert_array_equal(
+            np.asarray(clamped_nv_zero), np.array([[True, True]])
+        )

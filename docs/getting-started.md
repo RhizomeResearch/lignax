@@ -11,6 +11,8 @@ Requires Python `>=3.12`.
 
 ```sh
 pip install lignax
+# Optional multi-budget MILP allocator extra:
+pip install 'lignax[milp]'
 ```
 
 Or with [uv](https://docs.astral.sh/uv/):
@@ -133,6 +135,8 @@ Use `presets.make_nf4(block_size=64, *, two_level_scale=False)` to customize the
   guarantees.
 - [Plans, Lifecycle, and QAT](./plans-and-qat.md) — Rules, manifests, optimizer masks, hygiene, telemetry, and
   `lax.scan` / sharded stochastic rounding.
+- [Calibration, PTQ, and Mixed-Precision Allocation](./calibration-and-ptq.md) — Streaming calibration datasets,
+  outlier-safe `Histogram` + `mse`/`percentile`, single-Cholesky `GPTQ`, soft-rounding, and knapsack bit allocation.
 - [Storage, Checkpoints, and Export](./storage-and-export.md) — `QArray` packing, 1-byte `ml_dtypes` checkpoint reload,
   sharding validation, and `export_ops`.
 - [API Reference](./api-reference.md) — Complete reference of public modules, classes, functions, and exceptions.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import glob
 import hashlib
 import struct
 from collections.abc import Callable, Iterator
@@ -94,6 +95,16 @@ def split_unescaped_dots(text: str) -> tuple[str, ...]:
             i += 1
     segments.append("".join(buf))
     return tuple(segments)
+
+
+def escape_glob_path(path: str) -> str:
+    """Escape glob metacharacters (``*``, ``?``, ``[``) within each canonical path segment."""
+    if type(path) is not str:
+        msg = f"path must be a str, got {type(path).__name__}"
+        raise TypeError(msg)
+    if path == "":
+        return ""
+    return ".".join(glob.escape(seg) for seg in split_unescaped_dots(path))
 
 
 def _segment_matches(seg: str, pseg: str) -> bool:
@@ -331,6 +342,7 @@ def _combine_pair(left: Any, right: Any) -> Any:
 __all__ = [
     "ATOMIC_NODE_TYPES",
     "derive_leaf_key",
+    "escape_glob_path",
     "is_atomic_node",
     "iter_tree_leaves",
     "key_path_to_str",

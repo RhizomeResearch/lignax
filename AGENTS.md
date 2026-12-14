@@ -4,6 +4,10 @@
 
 - Inspect compiled temporary bytes as well as latency for codebook searches. A batched `searchsorted` can allocate
   several full-size index buffers even when the codebook has only 16 entries.
+- On NixOS remote GPU hosts (e.g. `ssh desktop`, login shell `fish`), prefix non-interactive CUDA JAX runs with
+  `env LD_LIBRARY_PATH=/run/opengl-driver/lib PYTHONDONTWRITEBYTECODE=1 UV_PROJECT_ENVIRONMENT=$HOME/.cache/lignax-gpu-venv`
+  (and `-o cache_dir=$HOME/.cache/pytest-lignax` for `pytest`) so `libcuda.so.1` loads outside `devenv` without writing
+  virtualenvs or caches into Syncthing-replicated `~/Sync` or RAM-backed `/tmp`.
 
 ## Specs and Contracts
 

@@ -56,6 +56,9 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `presets.w4_per_channel` — `int4_narrow`, `Channel((-1,))`, `float32` symmetric, `learned()`.
 - `presets.w8_per_channel` — `int8_narrow`, `Channel((-1,))`, `float32` symmetric, `absmax`.
 - `presets.a8_per_tensor` — `int8`, `Tensor()`, `float32` symmetric, `absmax`.
+- `presets.a8_dynamic_per_token` — `int8`, `Channel((-1,))`, `float32` symmetric, `absmax`.
+- `presets.a8_static_per_tensor` — `int8`, `Tensor()`, `float32` symmetric, `fixed`.
+- `presets.a8_learned_per_tensor` — `int8`, `Tensor()`, `float32` symmetric, `learned()`.
 - `presets.mxfp4` *(Provisional)* — `fp4_e2m1fn`, `Block(-1, 32)`, `float8_e8m0fnu` symmetric, `absmax`.
 - `presets.mxfp8` *(Provisional)* — `fp8_e4m3fn`, `Block(-1, 32)`, `float8_e8m0fnu` symmetric, `absmax`.
 - `presets.nvfp4` *(Provisional)* — `fp4_e2m1fn`, `Block(-1, 16)` (`float8_e4m3fn`) + `Tensor()` (`float32`), `absmax`.
@@ -80,6 +83,9 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   dequantization from native `codes` and scale arrays.
 - `representable_range(encoding, scale, zero_point=None, *, global_scale=None) -> tuple[Array, Array]` — Float32
   representable `(lo, hi)` bounds.
+- `numerics.scales_from_range(r_min, r_max, encoding, *, eps=1e-7, zero_fallback_scale=None, centered_zero_point=False, global_amax=None) -> tuple[Array, Array | None, Array | None, Array, Array]`
+  — Derive `(scale, zero_point, global_scale, eps_clamped, scale_clamped)` across `float32`, `float8_e8m0fnu`,
+  `float8_e4m3fn`, and two-level `Encoding`s.
 
 ## Storage, Packing, and Quantizer PyTree Nodes
 
@@ -104,9 +110,11 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `DynamicQuantizer(spec)` — Stateless dynamic-scale quantizer (`__call__(x, *, key=None, out_dtype=None)`).
 - `StaticQuantizer` — Frozen calibrated quantizer (`scale`, optional `zero_point`/`global_scale`, static `spec`).
   - `StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None) -> StaticQuantizer`
+  - `StaticQuantizer.from_range(r_min, r_max, spec) -> StaticQuantizer`
 - `LearnedQuantizer` — Trainable LSQ/LSQ+ quantizer (`base_scale`, `raw_scale`, optional `raw_zero_point`, static
   `spec`).
   - `LearnedQuantizer.init(spec, example) -> LearnedQuantizer`
+  - `LearnedQuantizer.from_range(r_min, r_max, spec) -> LearnedQuantizer`
   - `.scale(*, n_group=None) -> Array`, `.zero_point(*, n_group=None) -> Array | None`
 - `FakeQuantized(weight, quantizer, compute_dtype=...)` — QAT PyTree node pairing a latent master weight with a
   quantizer and compute dtype.
@@ -130,6 +138,8 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   optional checkpoint manifest compatibility (raises `PlanCompatibilityError`).
 - `apply_plan(model, plan_or_manifest, leaf_fn)` — Apply `leaf_fn(path, leaf, spec_or_entry)` to every matched float
   leaf.
+- `paths.escape_glob_path(path) -> str` — Escape glob metacharacters (`*`, `?`, `[`) within each canonical path segment
+  while keeping metacharacter-free paths unchanged for $O(1)$ `Or` lookup.
 
 ## Lifecycle and Templates
 
@@ -153,11 +163,19 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   `from lignax.roles import ROLE_LATENT_WEIGHT, ROLE_QUANT_SCALE, ROLE_QUANT_ZERO_POINT, ROLE_QUANT_FROZEN`.
 - `trainable_mask(model)` — Boolean PyTree mask (`True` for trainable real floats, `False` for frozen/non-float, `None`
   preserved).
-- `decay_mask(model, *, min_ndim=2)` — Weight-decay PyTree mask (`False` for all quant leaves and `ndim < min_ndim`,
-  `None` preserved).
-- `clip_latent(model, *, learned_margin_steps=0.5, return_metrics=False)` — Clip latent QAT weights to representable
-  bounds (with ULP-floored margin for `LearnedQuantizer`) and clamp learned scale/zero-point parameters.
-- `quantizer_health(model) -> dict[str, Any]` — Pure-JAX JIT-safe global and per-leaf quantizer health metrics.
+- `decay_mask(model, *, min_ndim=2, decay_latent=True)` — Weight-decay PyTree mask (`False` for all quant leaves,
+  `ndim < min_ndim`, and `FakeQuantized.weight` when `decay_latent=False`; `None` preserved).
+- `partition(model, filter_spec=None)` / `combine(trainable, frozen)` — Split and recombine PyTrees into complementary
+  `None`-masked subtrees (`filter_spec` defaults to `trainable_mask(model)`).
+- `clip_latent(model, frozen=None, *, learned_margin_steps=0.5, return_metrics=False)` — Clip latent QAT weights to
+  representable bounds (with ULP-floored margin for `LearnedQuantizer`) and clamp learned scale/zero-point parameters.
+- `quantizer_health(model, frozen=None, *, partition_axes=None, include_qarray=False) -> dict[str, Any]` — Pure-JAX
+  JIT-safe global and per-leaf quantizer health metrics (`scale_min`, `scale_max`, `scale_at_eps_fraction`,
+  `nonfinite_scale_count`, `saturation_fraction`), optionally inspecting `QArray` leaves when `include_qarray=True`.
+- `quantized_codes(model, frozen=None) -> dict[str, Array]` — Deterministic nearest-rounded integer/code snapshot per
+  quantized leaf.
+- `grid_flip_fraction(before, after, frozen=None, *, partition_axes=None) -> dict[str, Any]` — Global and per-leaf
+  fraction of quantized elements that changed discrete grid codes between two snapshots.
 - `quantization_snr(float_model, q_model) -> dict[str, dict[str, Array]]` — Per-leaf float32 `sqnr_db` and
   `rel_l2_error`.
 - `tree_nbytes(tree, *, packed=False) -> int` — Total physical byte size across `QArray` (sizing `values` for the
@@ -177,6 +195,91 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `export_ops.to_onnx_canonical_param(arr, encoding, squeeze_axes) -> Array` — Reshape keepdims scale/zero-point leaves
   to ONNX-canonical shapes.
 - `export_ops.MIN_ONNX_OPSET: dict[str, int]` — Minimum ONNX opset per dtype / feature.
+
+## Range Calibration (`lignax.calibrate`)
+
+Loaded lazily via PEP 562 (`lignax.calibrate` or `from lignax import calibrate`).
+
+- `calibrate.Histogram` — Dual-layout (`"log_linear"` default with `2,305` bins; `"linear"` with fixed `linear_bounds`)
+  associative PyTree with split-`uint32` 64-bit counters (`_lignax_frozen_stat_node = True`).
+  - `Histogram.observe(x, encoding_or_spec=None, *, layout="log_linear", reduce_axes=None, keepdims=None, valid_mask=None, linear_bounds=None, num_bins=None, exp_min=-20, exp_max=15, mantissa_bits=5, max_channels=16384) -> Histogram`
+  - `Histogram.merge(a, b) -> Histogram` — Carry-safe 64-bit device merge.
+  - `Histogram.merge_host(histograms) -> Histogram` — Pure-NumPy `uint64` CPU merge (zero JAX device calls).
+  - `.counts_u64() -> np.ndarray` — Recombined host `np.uint64` bin counts.
+- `calibrate.RangeDiagnostics` — Frozen stat PyTree recording `raw_min`, `raw_max`, `clipped_min`, `clipped_max`,
+  `clipping_fraction`, `eps_clamped`, `scale_clamped`, `degenerate_fallback`, split-64-bit sample/nonfinite/tail counts,
+  and static `method`.
+- `calibrate.CalibratedParams` — Frozen stat PyTree holding calibrated
+  `(scale, zero_point, global_scale, r_min, r_max, diagnostics)` and static `(encoding, eps)`.
+  - `.to_static_quantizer(spec, *, target_shape=None) -> StaticQuantizer`
+  - `.to_learned_quantizer(spec) -> LearnedQuantizer`
+  - `.quantize(x, spec_or_encoding, *, compute_dtype=None) -> QArray`
+- `calibrate.estimate_scales(x, encoding_or_spec, *, eps=None) -> CalibratedParams` — Dynamic trial scale estimator
+  bypassing `Fixed`/`Learned` runtime guards (e.g. `presets.w4_per_channel`).
+- `calibrate.minmax(source, encoding_or_spec, *, eps=None) -> CalibratedParams` — Full-extrema calibration over an
+  `Array` or `Histogram`.
+- `calibrate.percentile(source, encoding_or_spec, *, percentile=99.99, eps=None) -> CalibratedParams` — Outlier-clipped
+  quantile calibration (`50.0 < percentile <= 100.0`).
+- `calibrate.mse(source, encoding_or_spec, *, num_candidates=100, min_shrink=0.2, p_norm=2.0, eps=None) -> CalibratedParams`
+  — Constant-memory `lax.scan` minimum-$L_p$-error range solver across all formats and scale dtypes.
+
+## Matrix PTQ and Soft-Rounding (`lignax.ptq`)
+
+Loaded lazily via PEP 562 (`lignax.ptq` or `from lignax import ptq`).
+
+- `ptq.InputStats` — Running-sum monoid PyTree accumulating `xxt` (`Precision.HIGHEST`), `x_sum`, `act_abs_sum`, and
+  split-64-bit `sample_count`/`nonfinite_count`.
+  - `InputStats.observe(x, *, valid_mask=None) -> InputStats` (`valid_mask.shape == x.shape[:-1]`)
+  - `InputStats.merge(a, b) -> InputStats` / `InputStats.merge_host(stats_seq) -> InputStats`
+  - `.hessian() -> Array`, `.mean() -> Array`, `.act_abs_mean() -> Array`
+- `ptq.CholeskyStatus` /
+  `ptq.damped_cholesky(h, *, percdamp=0.01, adaptive_damping=True, max_damp_retries=6) -> tuple[Array, CholeskyStatus]`
+  — Dead-column-decoupled, adaptively damped lower Cholesky factorization.
+- `ptq.HessianFactor` /
+  `ptq.factor_hessian(h_or_stats, *, percdamp=0.01, adaptive_damping=True, max_damp_retries=6, actorder=False, perm=None) -> HessianFactor`
+  — Reusable single reversed-Cholesky inverse factor `U` ($U^\top U = H_{\text{damped}}^{-1}$, carrying
+  `(u_inv, perm, inv_perm, dead_mask, status)` and static `is_permuted`).
+- `ptq.GPTQDiagnostics` /
+  `ptq.gptq(weight, hessian, spec_or_encoding, *, block_size=128, percdamp=None, actorder=None, perm=None, dynamic_groups=False, adaptive_damping=None, scale=None, zero_point=None, global_scale=None, compute_dtype=None, return_info=False) -> QArray | tuple[QArray, GPTQDiagnostics]`
+  — 2D left-looking static-`lax.scan` GPTQ solver with transient GSPMD TP resharding.
+- `ptq.fold_weight_2d(weight, encoding, *, out_axis=0)`,
+  `ptq.unfold_qarray_nd(qarray, orig_shape, orig_encoding, *, out_axis=0)`,
+  `ptq.gptq_conv(weight, hessian, spec_or_encoding, *, out_axis=0, **gptq_kwargs)` — Explicit N-D Conv GPTQ adapters.
+- `ptq.GridBrackets`,
+  `ptq.grid_brackets(x, encoding_or_spec, *, scale=None, zero_point=None, global_scale=None) -> GridBrackets`,
+  `ptq.soft_round(v_param, brackets, *, gamma=-0.1, zeta=1.1) -> Array`, and
+  `ptq.soft_round_init(x, brackets, *, gamma=-0.1, zeta=1.1, eps=1e-6) -> Array` — Stateless rectified-sigmoid
+  soft-rounding primitives with zero-`NaN` VJP guards.
+- `ptq.asymmetric_weight_target(weight, cross_cov, h_tilde_factor, *, alpha=1.0) -> Array` *(Provisional)* — Closed-form
+  asymmetric upstream-drift pre-shift ($W + \alpha (W G^\top) \tilde{H}_{\text{damped}}^{-1}$).
+- `ptq.LeafPTQReport`, `ptq.PTQReport`, and
+  `ptq.quantize_plan(model, plan_or_manifest, stats=None, *, stats_groups=None, method="gptq", conv_out_axis=None, on_missing_stats="error", allow_unused_stats=False, compute_dtype=None, on_leaf=None, **solver_kwargs) -> tuple[Any, PTQReport]`
+  — Bounded-HBM group-factored PTQ plan applier with JSON-serializable provenance reports.
+
+## Mixed-Precision Allocation (`lignax.allocate`)
+
+Loaded lazily via PEP 562 (`lignax.allocate` or `from lignax import allocate`).
+
+- `allocate.CandidateScore(choice_id, damage, costs, metadata={})`,
+  `allocate.GroupSensitivity(group_id, members, candidates, sample_count=None)`, and
+  `allocate.SensitivityTable(groups, metric, cost_units={"storage_bits": "bits"}, metadata={}, schema_version=1)` —
+  Versioned JSON-serializable sensitivity table (`to_json`/`from_json`, `.fingerprint()`, `merge_groups`,
+  `merge_samples`).
+- `allocate.score_sse(reference, quantized) -> Array`,
+  `allocate.score_hessian_trace(reference, quantized, hessian) -> Array`, and
+  `allocate.score_fisher_diagonal(reference, quantized, fisher_diag) -> Array` — Strictly additive float32 damage
+  proxies accepting `QArray | FakeQuantized | Array`.
+- `allocate.candidate_storage_bits(shapes_and_dtypes, encoding, *, packed=True) -> int`,
+  `allocate.budget_from_avg_bits(total_params, avg_bits) -> float`, and `allocate.budget_from_bytes(nbytes) -> float` —
+  Exact storage cost and budget helpers.
+- `allocate.AllocationReport` and `allocate.AllocationResult(choices, report)` — JSON-serializable solver provenance and
+  assignment container (`.to_quant_plan(table, choice_specs, *, filter_paths=None) -> QuantPlan`).
+- `allocate.allocate_lp_hull(table, *, budget, cost_key="storage_bits") -> AllocationResult` — Zero-SciPy Sinha-Zoltners
+  lower-hull single-budget allocator with exact LP `lower_bound` and `optimality_gap`.
+- `allocate.allocate_milp(table, *, budgets, time_limit=60.0, mip_rel_gap=1e-4) -> AllocationResult` — Normalized
+  multi-budget exact MILP allocator via lazy `scipy.optimize.milp` (requires `pip install 'lignax[milp]'`).
+- `allocate.bisect_budget(table, eval_fn, *, cost_key="storage_bits", allocator="lp_hull", max_evals=12, rel_tol=1e-3, min_budget=None, max_budget=None, secondary_budgets=None, **allocator_kwargs) -> AllocationResult`
+  — Deduplicated binary search finding the smallest feasible budget passing `eval_fn(result)`.
 
 ## Exceptions
 

@@ -13,7 +13,7 @@ import numpy as np
 
 from lignax import numerics
 from lignax.errors import PartitionedNodeError
-from lignax.formats import compute_pad_last, lanes_per_byte
+from lignax.formats import CodebookFormat, compute_pad_last, lanes_per_byte
 from lignax.paths import (
     _combine_pair,
     _is_direct_leaf,
@@ -29,7 +29,7 @@ from lignax.quantizer import (
     LearnedQuantizer,
     StaticQuantizer,
 )
-from lignax.rounding import _E8M0_DTYPE
+from lignax.rounding import _E8M0_DTYPE, _check_real_floating
 from lignax.spec import (
     compute_blocked_view,
     scale_to_blocked_view_shape,
@@ -370,14 +370,66 @@ def _pextrema_over(
     return jnp.where(is_nan > jnp.int32(0), jnp.float32(jnp.nan), out_f32)
 
 
+def _inspect_scale_extrema(
+    raw_scale: Array | None,
+    global_scale: Array | None,
+    eff_scale: Array,
+    axes: tuple[str, ...],
+) -> tuple[Array, Array, Array, bool]:
+    if eff_scale.size == 0:
+        return (
+            jnp.zeros((), dtype=jnp.float32),
+            jnp.zeros((), dtype=jnp.float32),
+            jnp.zeros((), dtype=jnp.int32),
+            False,
+        )
+    if (
+        raw_scale is not None
+        and global_scale is None
+        and raw_scale.dtype == _E8M0_DTYPE
+    ):
+        # Reduce in uint8 code order so XLA CPU DAZ/FTZ does not flush 0x00 (2^-127) to 0.0.
+        u = jax.lax.bitcast_convert_type(raw_scale, jnp.uint8)
+        is_nan = u == jnp.uint8(255)
+        has_nan = jnp.any(is_nan)
+        nonfinite = _psum_over(jnp.sum(is_nan.astype(jnp.int32)), axes)
+        min_f32 = jax.lax.bitcast_convert_type(jnp.min(u), jnp.float8_e8m0fnu).astype(
+            jnp.float32
+        )
+        s_min = _pextrema_over(
+            jnp.where(has_nan, jnp.float32(jnp.nan), min_f32),
+            axes,
+            has_e8m0=True,
+            take_max=False,
+        )
+        s_max = _pextrema_over(
+            jax.lax.bitcast_convert_type(jnp.max(u), jnp.float8_e8m0fnu).astype(
+                jnp.float32
+            ),
+            axes,
+            has_e8m0=True,
+            take_max=True,
+        )
+        return s_min, s_max, nonfinite, True
+
+    s_min = _pextrema_over(jnp.min(eff_scale), axes, has_e8m0=False, take_max=False)
+    s_max = _pextrema_over(jnp.max(eff_scale), axes, has_e8m0=False, take_max=True)
+    nonfinite = _psum_over(jnp.sum((~jnp.isfinite(eff_scale)).astype(jnp.int32)), axes)
+    return s_min, s_max, nonfinite, False
+
+
 def quantizer_health(
     model: Any,
     frozen: Any = None,
     *,
     partition_axes: tuple[str, ...] | None = None,
+    include_qarray: bool = False,
 ) -> dict[str, Any]:
-    """Pure-JAX JIT-safe quantizer health telemetry across wrapped and standalone quantizers."""
+    """Pure-JAX JIT-safe quantizer health telemetry across wrapped, standalone, and opt-in QArray leaves."""
     axes = _validate_collective_axes(partition_axes)
+    if type(include_qarray) is not bool:
+        msg = f"include_qarray must be a bool, got {include_qarray!r}"
+        raise TypeError(msg)
     target = model if frozen is None else _combine_pair(model, frozen)
 
     per_leaf: dict[str, dict[str, Array]] = {}
@@ -393,6 +445,53 @@ def quantizer_health(
     for _kp, path, leaf, _anc in iter_tree_leaves(target):
         if isinstance(leaf, QArray):
             leaf._check_integrity(path=path)
+            if not include_qarray:
+                continue
+            unpacked = leaf.unpack() if leaf.packed else leaf
+            enc = unpacked.encoding
+            fmt = enc.format
+            eff_scale = (
+                unpacked.scale.astype(jnp.float32)
+                if unpacked.global_scale is None
+                else unpacked.scale.astype(jnp.float32)
+                * unpacked.global_scale.astype(jnp.float32)
+            )
+            s_min, s_max, nonfinite, used_e8m0 = _inspect_scale_extrema(
+                unpacked.scale, unpacked.global_scale, eff_scale, axes
+            )
+            if used_e8m0:
+                has_e8m0 = True
+            if eff_scale.size > 0:
+                leaf_mins.append(s_min)
+                leaf_maxs.append(s_max)
+                leaf_nonfinites.append(nonfinite)
+
+            vals = unpacked.values
+            if vals.size > 0:
+                if isinstance(fmt, CodebookFormat):
+                    raw_idx = vals.astype(jnp.int32)
+                    last_idx = jnp.int32(len(fmt.levels) - 1)
+                    is_sat = (raw_idx == jnp.int32(0)) | (raw_idx == last_idx)
+                else:
+                    decoded = fmt.decode(vals)
+                    is_sat = (decoded <= jnp.float32(fmt.qmin)) | (
+                        decoded >= jnp.float32(fmt.qmax)
+                    )
+                sat_count = _psum_over(jnp.sum(is_sat.astype(jnp.float32)), axes)
+                sat_count_denom = _psum_over(jnp.float32(vals.size), axes)
+                leaf_sat_frac = sat_count / sat_count_denom
+                sat_nums.append(sat_count)
+                sat_denoms.append(sat_count_denom)
+            else:
+                leaf_sat_frac = jnp.zeros((), dtype=jnp.float32)
+
+            per_leaf[path] = {
+                "scale_min": s_min,
+                "scale_max": s_max,
+                "scale_at_eps_fraction": jnp.zeros((), dtype=jnp.float32),
+                "nonfinite_scale_count": nonfinite,
+                "saturation_fraction": leaf_sat_frac,
+            }
             continue
         if isinstance(leaf, DynamicQuantizer):
             continue
@@ -412,13 +511,13 @@ def quantizer_health(
 
         enc = q.spec.encoding
         gran = enc.scales[0].granularity
-        leaf_e8m0 = False
 
         if isinstance(q, LearnedQuantizer):
             eff_scale = q.scale(n_group=None)
             zp = q.zero_point(n_group=None)
             s_for_range = eff_scale
             gs_for_range = None
+            raw_s_for_extrema: Array | None = None
             raw_s_f32 = q.raw_scale.astype(jnp.float32)
             if raw_s_f32.size > 0:
                 at_eps_count = _psum_over(
@@ -441,56 +540,18 @@ def quantizer_health(
             s_for_range = q.scale
             zp = q.zero_point
             gs_for_range = q.global_scale
+            raw_s_for_extrema = q.scale
             leaf_eps_frac = jnp.zeros((), dtype=jnp.float32)
 
+        s_min, s_max, nonfinite, used_e8m0 = _inspect_scale_extrema(
+            raw_s_for_extrema, gs_for_range, eff_scale, axes
+        )
+        if used_e8m0:
+            has_e8m0 = True
         if eff_scale.size > 0:
-            if (
-                isinstance(q, StaticQuantizer)
-                and q.global_scale is None
-                and q.scale.dtype == _E8M0_DTYPE
-            ):
-                # Reduce in uint8 code order so XLA CPU DAZ/FTZ does not flush 0x00 (2^-127) to 0.0.
-                has_e8m0 = True
-                leaf_e8m0 = True
-                u = jax.lax.bitcast_convert_type(q.scale, jnp.uint8)
-                is_nan = u == jnp.uint8(255)
-                has_nan = jnp.any(is_nan)
-                nonfinite = _psum_over(jnp.sum(is_nan.astype(jnp.int32)), axes)
-                min_f32 = jax.lax.bitcast_convert_type(
-                    jnp.min(u), jnp.float8_e8m0fnu
-                ).astype(jnp.float32)
-                s_min = _pextrema_over(
-                    jnp.where(has_nan, jnp.float32(jnp.nan), min_f32),
-                    axes,
-                    has_e8m0=True,
-                    take_max=False,
-                )
-                s_max = _pextrema_over(
-                    jax.lax.bitcast_convert_type(jnp.max(u), jnp.float8_e8m0fnu).astype(
-                        jnp.float32
-                    ),
-                    axes,
-                    has_e8m0=True,
-                    take_max=True,
-                )
-            else:
-                s_min = _pextrema_over(
-                    jnp.min(eff_scale), axes, has_e8m0=False, take_max=False
-                )
-                s_max = _pextrema_over(
-                    jnp.max(eff_scale), axes, has_e8m0=False, take_max=True
-                )
-                nonfinite = _psum_over(
-                    jnp.sum((~jnp.isfinite(eff_scale)).astype(jnp.int32)), axes
-                )
             leaf_mins.append(s_min)
             leaf_maxs.append(s_max)
             leaf_nonfinites.append(nonfinite)
-        else:
-            s_min = jnp.zeros((), dtype=jnp.float32)
-            s_max = jnp.zeros((), dtype=jnp.float32)
-            nonfinite = jnp.zeros((), dtype=jnp.int32)
-        del leaf_e8m0
 
         if weight is not None and weight.size > 0:
             view = compute_blocked_view(gran, weight.shape, path=path)
@@ -557,9 +618,20 @@ def quantizer_health(
     }
 
 
-def _reconstruct_f32_deterministic(leaf: QArray | FakeQuantized) -> Array:
+def _reconstruct_f32_deterministic(leaf: QArray | FakeQuantized | Array) -> Array:
     if isinstance(leaf, QArray):
+        leaf._check_integrity()
         return leaf.dequantize(jnp.float32)
+    if not isinstance(leaf, FakeQuantized):
+        if not isinstance(leaf, (jax.Array, np.ndarray)) or jax.dtypes.issubdtype(
+            leaf.dtype, jax.dtypes.prng_key
+        ):
+            msg = f"leaf must be a QArray, FakeQuantized, or real floating Array, got {type(leaf).__name__}"
+            raise TypeError(msg)
+        arr = jnp.asarray(leaf)
+        _check_real_floating(arr, name="leaf")
+        return arr.astype(jnp.float32)
+    leaf._check_integrity()
     q = leaf.quantizer
     spec = q.spec
     if spec.rounding != "stochastic":

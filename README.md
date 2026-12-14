@@ -13,6 +13,9 @@ Requires Python `>=3.12`.
 
 ```sh
 pip install lignax
+
+# Optional: exact multi-budget MILP mixed-precision solver (SciPy HiGHS)
+pip install 'lignax[milp]'
 ```
 
 ## Quickstart
@@ -49,6 +52,8 @@ q_model = lignax.convert(qat_model)  # frozen native int4 QArray weights
   `Encoding`, `QSpec`, rounding, and numerical guarantees.
 - [Plans, Lifecycle, and QAT](./docs/plans-and-qat.md) — `QuantPlan` rules, `explain`, `PlanManifest`, quantizer nodes,
   optimizer masks, `clip_latent`, telemetry, and scanned/sharded stochastic rounding.
+- [Calibration, PTQ, and Mixed-Precision Allocation](./docs/calibration-and-ptq.md) — Streaming C4/WikiText-2/ImageNet
+  calibration datasets, single-pass 64-bit histograms, bounded-memory `GPTQ`/`GPTAQ`, soft-rounding, and bit allocation.
 - [Storage, Checkpoints, and Export](./docs/storage-and-export.md) — `QArray` storage, sub-byte packing, sharding
   validation, 1-byte `ml_dtypes` deserialization, and the provisional `export_ops` ONNX lowering seam.
 - [API Reference](./docs/api-reference.md) — Reference of all public modules, classes, functions, and exceptions.

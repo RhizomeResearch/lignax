@@ -48,12 +48,8 @@ def _check_scale_floating(scale: Array, *, allow_e8m0: bool, name: str) -> None:
         raise ValueError(msg)
 
 
-def _quantize_e8m0_scale(amax: Array, qmax: float) -> Array:
-    """OCP MX v1.0 floor-exponent E8M0 scale extraction (0x00=2^-127, 0xFE=2^127, 0xFF=NaN).
-
-    Evaluated purely on uint32 bits so x86 XLA CPU Denormals-Are-Zero (DAZ) cannot flush
-    float32 subnormals, and +Inf clamps to 0xFE (2^127) rather than treating biased_exp=255 as +128.
-    """
+def _quantize_e8m0_scale_with_clamp(amax: Array, qmax: float) -> tuple[Array, Array]:
+    """OCP MX v1.0 floor-exponent E8M0 scale extraction with [2^-127, 2^127] clamping flag."""
     qmax_exp = math.floor(math.log2(qmax))
     bits = jax.lax.bitcast_convert_type(amax.astype(jnp.float32), jnp.uint32)
     mag = bits & jnp.uint32(0x7FFFFFFF)
@@ -63,11 +59,32 @@ def _quantize_e8m0_scale(amax: Array, qmax: float) -> Array:
     # so e8m0 biased (+127) before subtracting qmax_exp is 9 - clz(mant).
     sub_biased = jnp.int32(9) - jax.lax.clz(mant).astype(jnp.int32)
     eff_biased = jnp.where(biased_exp == jnp.int32(0), sub_biased, biased_exp)
-    e8m0_code = jnp.clip(eff_biased - jnp.int32(qmax_exp), jnp.int32(0), jnp.int32(254))
-    e8m0_code = jnp.where(mag == jnp.uint32(0), jnp.int32(0), e8m0_code)
-    e8m0_code = jnp.where(mag == jnp.uint32(0x7F800000), jnp.int32(254), e8m0_code)
-    e8m0_code = jnp.where(mag > jnp.uint32(0x7F800000), jnp.int32(255), e8m0_code)
-    return jax.lax.bitcast_convert_type(e8m0_code.astype(jnp.uint8), jnp.float8_e8m0fnu)
+    unclamped_code = eff_biased - jnp.int32(qmax_exp)
+    is_zero = mag == jnp.uint32(0)
+    is_inf = mag == jnp.uint32(0x7F800000)
+    is_nan = mag > jnp.uint32(0x7F800000)
+    clamped = (
+        (~is_zero)
+        & (~is_nan)
+        & (is_inf | (unclamped_code < jnp.int32(0)) | (unclamped_code > jnp.int32(254)))
+    )
+    e8m0_code = jnp.clip(unclamped_code, jnp.int32(0), jnp.int32(254))
+    e8m0_code = jnp.where(is_zero, jnp.int32(0), e8m0_code)
+    e8m0_code = jnp.where(is_inf, jnp.int32(254), e8m0_code)
+    e8m0_code = jnp.where(is_nan, jnp.int32(255), e8m0_code)
+    return (
+        jax.lax.bitcast_convert_type(e8m0_code.astype(jnp.uint8), jnp.float8_e8m0fnu),
+        clamped,
+    )
+
+
+def _quantize_e8m0_scale(amax: Array, qmax: float) -> Array:
+    """OCP MX v1.0 floor-exponent E8M0 scale extraction (0x00=2^-127, 0xFE=2^127, 0xFF=NaN).
+
+    Evaluated purely on uint32 bits so x86 XLA CPU Denormals-Are-Zero (DAZ) cannot flush
+    float32 subnormals, and +Inf clamps to 0xFE (2^127) rather than treating biased_exp=255 as +128.
+    """
+    return _quantize_e8m0_scale_with_clamp(amax, qmax)[0]
 
 
 @jax.custom_jvp
@@ -203,6 +220,173 @@ def estimate_minmax(
     )
     zp = encoding.format.encode(zp_f32)
     return scale, zp, None
+
+
+def scales_from_range(
+    r_min: Array,
+    r_max: Array,
+    encoding: Encoding,
+    *,
+    eps: float = 1e-7,
+    zero_fallback_scale: float | None = None,
+    centered_zero_point: bool = False,
+    global_amax: Array | None = None,
+) -> tuple[Array, Array | None, Array | None, Array, Array]:
+    """Derive ``(scale, zero_point, global_scale, eps_clamped, scale_clamped)`` from range bounds."""
+    if not isinstance(encoding, Encoding):
+        msg = f"encoding must be an Encoding, got {type(encoding).__name__}"
+        raise ValueError(msg)
+    _check_real_floating(r_min, name="r_min")
+    _check_real_floating(r_max, name="r_max")
+    if tuple(r_min.shape) != tuple(r_max.shape):
+        msg = f"r_min shape {tuple(r_min.shape)} must match r_max shape {tuple(r_max.shape)}"
+        raise ValueError(msg)
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(eps)
+        or eps <= 0.0
+    ):
+        msg = f"eps must be a positive finite float, got {eps!r}"
+        raise ValueError(msg)
+    eps_f = float(eps)
+
+    if zero_fallback_scale is None:
+        sub_raw = 1.0
+    else:
+        if (
+            isinstance(zero_fallback_scale, bool)
+            or not isinstance(zero_fallback_scale, (int, float))
+            or not math.isfinite(zero_fallback_scale)
+            or zero_fallback_scale < 0.0
+        ):
+            msg = f"zero_fallback_scale must be a non-negative finite float or None, got {zero_fallback_scale!r}"
+            raise ValueError(msg)
+        sub_raw = float(zero_fallback_scale)
+
+    if type(centered_zero_point) is not bool:
+        msg = f"centered_zero_point must be a bool, got {centered_zero_point!r}"
+        raise ValueError(msg)
+
+    if global_amax is not None and len(encoding.scales) != 2:
+        msg = "global_amax is only valid for two-level encodings"
+        raise ValueError(msg)
+
+    r_min_f32 = jnp.asarray(r_min, dtype=jnp.float32)
+    r_max_f32 = jnp.asarray(r_max, dtype=jnp.float32)
+    scale_shape = tuple(r_min_f32.shape)
+    fmt = encoding.format
+    inner = encoding.scales[0]
+
+    sub_eps = sub_raw < eps_f
+    sub_floored = max(sub_raw, eps_f)
+
+    if len(encoding.scales) == 2:
+        amax_b = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
+        max_fmt = jnp.float32(fmt.qmax)
+        max_scale_fmt = jnp.float32(_FP8_E4M3_SCALE_MAX)
+        if global_amax is None:
+            amax_g = jnp.max(amax_b, keepdims=True) if amax_b.ndim > 0 else amax_b
+        else:
+            _check_real_floating(global_amax, name="global_amax")
+            if (
+                jnp.broadcast_shapes(scale_shape, tuple(global_amax.shape))
+                != scale_shape
+            ):
+                msg = (
+                    f"global_amax shape {tuple(global_amax.shape)} is not broadcast-compatible "
+                    f"with range shape {scale_shape}"
+                )
+                raise ValueError(msg)
+            amax_g = jnp.abs(jnp.asarray(global_amax, dtype=jnp.float32))
+            if amax_g.ndim < len(scale_shape):
+                amax_g = amax_g.reshape(
+                    (*((1,) * (len(scale_shape) - amax_g.ndim)), *amax_g.shape)
+                )
+
+        raw_global = amax_g / (max_fmt * max_scale_fmt)
+        is_zero_g = amax_g == jnp.float32(0.0)
+        s_global = jnp.where(
+            is_zero_g,
+            jnp.float32(sub_floored),
+            jnp.maximum(raw_global, jnp.float32(eps_f)),
+        )
+        outer_eps = jnp.where(
+            is_zero_g, jnp.bool_(sub_eps), raw_global < jnp.float32(eps_f)
+        )
+
+        is_zero_b = amax_b == jnp.float32(0.0)
+        raw_inner = amax_b / (max_fmt * s_global)
+        eff_inner = jnp.where(is_zero_b, jnp.float32(sub_floored), raw_inner)
+        s_block = _quantize_e4m3_scale(eff_inner)
+        eps_clamped = jnp.broadcast_to(outer_eps, scale_shape) | jnp.where(
+            is_zero_b, jnp.bool_(sub_eps), jnp.bool_(False)
+        )
+        scale_clamped = (eff_inner < jnp.float32(_FP8_E4M3_SCALE_MIN)) | (
+            eff_inner > jnp.float32(_FP8_E4M3_SCALE_MAX)
+        )
+        return s_block, None, s_global, eps_clamped, scale_clamped
+
+    if inner.symmetric:
+        amax = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
+        is_zero = amax == jnp.float32(0.0)
+
+        if inner.scale_dtype == "float8_e8m0fnu":
+            _, e_64 = math.frexp(sub_floored)
+            sub_unclamped_code = (e_64 - 1) + 127
+            sub_sc_clamped = (sub_unclamped_code < 0) or (sub_unclamped_code > 254)
+            sub_code = min(max(sub_unclamped_code, 0), 254)
+            sub_e8m0 = jax.lax.bitcast_convert_type(
+                jnp.uint8(sub_code), jnp.float8_e8m0fnu
+            )
+            s_nz, clamped_nz = _quantize_e8m0_scale_with_clamp(amax, fmt.qmax)
+            scale = jnp.where(is_zero, sub_e8m0, s_nz)
+            eps_clamped = jnp.where(is_zero, jnp.bool_(sub_eps), jnp.bool_(False))
+            scale_clamped = jnp.where(is_zero, jnp.bool_(sub_sc_clamped), clamped_nz)
+            return scale, None, None, eps_clamped, scale_clamped
+
+        if inner.scale_dtype == "float8_e4m3fn":
+            raw_s = amax / jnp.float32(fmt.qmax)
+            eff_raw = jnp.where(is_zero, jnp.float32(sub_floored), raw_s)
+            scale = _quantize_e4m3_scale(eff_raw)
+            eps_clamped = jnp.where(is_zero, jnp.bool_(sub_eps), jnp.bool_(False))
+            scale_clamped = (eff_raw < jnp.float32(_FP8_E4M3_SCALE_MIN)) | (
+                eff_raw > jnp.float32(_FP8_E4M3_SCALE_MAX)
+            )
+            return scale, None, None, eps_clamped, scale_clamped
+
+        raw_s = amax / jnp.float32(fmt.qmax)
+        scale = jnp.where(
+            is_zero, jnp.float32(sub_floored), jnp.maximum(raw_s, jnp.float32(eps_f))
+        )
+        eps_clamped = jnp.where(is_zero, jnp.bool_(sub_eps), raw_s < jnp.float32(eps_f))
+        scale_clamped = jnp.zeros(scale_shape, dtype=jnp.bool_)
+        return scale, None, None, eps_clamped, scale_clamped
+
+    r_min_z = jnp.minimum(r_min_f32, jnp.float32(0.0))
+    r_max_z = jnp.maximum(r_max_f32, jnp.float32(0.0))
+    qmin = jnp.float32(fmt.qmin)
+    qmax = jnp.float32(fmt.qmax)
+    span = jnp.float32(fmt.qmax - fmt.qmin)
+    raw_s = r_max_z / span - r_min_z / span
+    is_zero = raw_s == jnp.float32(0.0)
+    scale = jnp.where(
+        is_zero, jnp.float32(sub_floored), jnp.maximum(raw_s, jnp.float32(eps_f))
+    )
+    eps_clamped = jnp.where(is_zero, jnp.bool_(sub_eps), raw_s < jnp.float32(eps_f))
+    scale_clamped = jnp.zeros(scale_shape, dtype=jnp.bool_)
+
+    zp_normal = jnp.clip(jnp.rint(qmin - r_min_z / scale), qmin, qmax)
+    if centered_zero_point:
+        is_signed = isinstance(fmt, formats.IntFormat) and fmt.signed
+        centered_val = 0.0 if is_signed else float(round((fmt.qmin + fmt.qmax) / 2.0))
+        zp_f32 = _canonicalize_zero_f32(
+            jnp.where(is_zero, jnp.float32(centered_val), zp_normal)
+        )
+    else:
+        zp_f32 = _canonicalize_zero_f32(zp_normal)
+    zp = fmt.encode(zp_f32)
+    return scale, zp, None, eps_clamped, scale_clamped
 
 
 def _estimate_dynamic(
@@ -581,4 +765,5 @@ __all__ = [
     "fake_quant",
     "quantize_raw",
     "representable_range",
+    "scales_from_range",
 ]

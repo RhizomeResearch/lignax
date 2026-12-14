@@ -1,7 +1,7 @@
 # Design 02: Calibration, PTQ Solvers, and Mixed-Precision Allocation
 
 - **Author:** clementpoiret
-- **Status:** Draft
+- **Status:** Implemented (`v0.2.0`)
 - **Date:** 2026-12-14
 
 ______________________________________________________________________
@@ -310,26 +310,13 @@ flowchart TD
     model-resident parameter/quantizer nodes, while Design 02 containers enforce explicit validation at solver entry
     points).
   - None of these containers is added to `paths.ATOMIC_NODE_TYPES` (reserved exclusively for model parameter/quantizer
-    nodes), and `paths.iter_tree_leaves`, `paths.map_tree_leaves`, and `paths._is_direct_leaf` remain unchanged so
-    `hygiene.tree_nbytes` counts all stat array bytes accurately and `roles.combine` stays intact. To prevent accidental
-    inclusion inside a model PyTree from marking floating-point buffers (`min_val`, `max_val`, `xxt`, `x_sum`,
-    `act_abs_sum`, `u_inv`, `scale`, `r_min`, `r_max`) as trainable or matching them under `QuantPlan` rules
-    (`default=...`, `MinNdim(2)`), all eight array-bearing Design 02 containers set
-    `_lignax_frozen_stat_node: ClassVar[bool] = True`:
-    - In [src/lignax/roles.py](../../src/lignax/roles.py) (Tier 9), both entry points check
-      `getattr(type(node), "_lignax_frozen_stat_node", False)` with zero upward runtime import from Tier 9 to Tiers
-      11–12: (a) `leaf_roles(node)` flattens one level
-      (`jtu.tree_flatten_with_path(node, is_leaf=lambda x: x is not node)`) and maps every direct non-`None`
-      `GetAttrKey.name` child to `ROLE_QUANT_FROZEN` (`"quant.frozen"`), matching `meristax`'s
-      `type(node).__module__.startswith("lignax.") -> lignax.leaf_roles(node)` delegation contract; and (b)
-      `_map_tree_with_roles(node, leaf_fn)` (backing `roles()`, `trainable_mask()`, `decay_mask()`, and `partition()`)
-      recursively traverses the stat subtree (including nested `CholeskyStatus` inside `HessianFactor` and
-      `RangeDiagnostics` inside `CalibratedParams`) and calls `leaf_fn(leaf, ROLE_QUANT_FROZEN)` on every non-`None`
-      descendant leaf while preserving `None`.
-    - In [src/lignax/plan.py](../../src/lignax/plan.py) (Tier 9), `_evaluate_plan_matches` and `explain` already receive
-      each leaf's `ancestors` tuple from `paths.iter_tree_leaves(model)`; any leaf whose `ancestors` contain a node with
-      `getattr(type(anc), "_lignax_frozen_stat_node", False)` is classified as `"non_float"` (appended to
-      `skipped_non_float` in `explain` and skipped by rule matching and quantization).
+    nodes), keeping `paths.iter_tree_leaves` unchanged so `hygiene.tree_nbytes` accounts for every buffer accurately. To
+    prevent accidental inclusion inside a model PyTree from marking floating-point stat buffers as trainable or matching
+    them under `QuantPlan` rules, all eight containers set `_lignax_frozen_stat_node: ClassVar[bool] = True`. Tier 9
+    ([src/lignax/roles.py](../../src/lignax/roles.py) and [src/lignax/plan.py](../../src/lignax/plan.py)) inspects that
+    attribute via duck typing—classifying all non-`None` descendant leaves as `ROLE_QUANT_FROZEN` (`"quant.frozen"`) and
+    skipping them as `"non_float"` during plan matching with zero upward imports (see
+    [src/lignax/EGM.md](../../src/lignax/EGM.md#pytree-node-invariants)).
   - Pure-Python JSON/provenance records (`SensitivityTable`, `GroupSensitivity`, `CandidateScore`, `AllocationResult`,
     `AllocationReport`, `LeafPTQReport`, `PTQReport`) are `@dataclass(frozen=True)` with value equality (`eq=True`),
     strict `to_dict`/`from_dict`/`to_json`/`from_json` (`allow_nan=False` on `json.dumps` and strict `parse_constant`
@@ -501,18 +488,10 @@ flowchart TD
       per-channel histograms).
     - Validates `x` via `rounding._check_real_floating`, promotes to `float32`, applies optional `valid_mask` (boolean
       array broadcastable to `x.shape`), counts masked-in non-finite entries into `nonfinite_count`, updates
-      `min_val`/`max_val` with `initial=±inf`, and indexes bins with zero `searchsorted`:
-      - `"log_linear"`: extracts IEEE-754 sign, biased exponent, and top `mantissa_bits` via
-        `lax.bitcast_convert_type(x_f32, jnp.uint32)`. To avoid GPU global atomic contention on post-ReLU exact-`0.0`
-        activations, counts `valid_finite & (x_f32 == 0.0)` via a parallel `jnp.sum` reduction fused alongside the
-        summary counters, routes exact-zero, masked-out, and non-finite entries to out-of-bounds sentinel bin index `B`
-        under `.at[idx].add(1, mode="drop")`, and adds the reduced `zero_count` once into the center bin (`1152`) after
-        the scatter. Maps `0 < |x| < 2^{exp_min}` to the innermost signed bin (+ `underflow_count`) and
-        `|x| >= 2^{exp_max + 1}` to the outermost signed bin (+ `overflow_count`).
-      - `"linear"`: requires `linear_bounds=(lo, hi)` (accepting both concrete and traced arrays under `jax.jit`;
-        validating finite `lo <= hi` strictly when concrete and setting `bounds_mismatch = True` on non-finite or
-        inverted runtime bounds under `jit`), computes `floor((x - lo) * inv_w)` with edge clamping tracking
-        `underflow_count`/`overflow_count`, and maps constant `lo == hi` finite in-range samples to bin `0`.
+      `min_val`/`max_val` with `initial=±inf`, and indexes bins with zero `searchsorted` (`"log_linear"` extracts
+      IEEE-754 exponent/mantissa bits with fused parallel zero-bin reduction to eliminate post-ReLU GPU atomic
+      contention; `"linear"` requires `linear_bounds=(lo, hi)` and flags runtime bound mismatches in `bounds_mismatch`;
+      see [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)).
     - Empty batches (`sample_count == 0`) act as exact monoid identities under `merge` and `merge_host`.
 
 - **Encoding-Level Dynamic Scale Estimator (`calibrate.estimate_scales`):**
@@ -550,28 +529,12 @@ flowchart TD
     - Validates `isinstance(num_candidates, int)` with `num_candidates >= 2`, `0.0 < min_shrink < 1.0`, and
       `p_norm > 0.0`, and forces `"nearest"` rounding during offline `mse` evaluation (rejecting
       `rounding == "stochastic"` with `ValueError`, since `mse` accepts no PRNG `key`).
-    - Evaluates candidate clipping thresholds inside a constant-memory `jax.lax.scan`, snapping every trial scale
-      through `numerics.scales_from_range` (including `float8_e8m0fnu`, `float8_e4m3fn`, and two-level `nvfp4` scale
-      quantization) and evaluating `|x - fake_quant(x)|^p_norm` via `Format.quantize_elements` on the array or
-      density-weighted bin midpoints (anchored on `[hist.min_val, hist.max_val]`).
-    - Deterministic static candidate grid (`M = num_candidates`):
-      - `float8_e8m0fnu`: fixed static `M_e8m0 = 16` candidate exponents `e_max - 15 .. e_max` (derived from
-        `floor(log2(raw_amax / qmax))`, clamped to `[-127, 127]`), independent of `num_candidates` for constant-shape
-        `jax.jit`.
-      - Other formats on `Histogram`: `M // 2` log-spaced thresholds from `max(min_shrink * raw_amax, median_abs)` to
-        `raw_amax` plus the remaining `M - M // 2` empirical CDF quantiles spaced evenly across `[90%, 100%]`.
-      - Other formats on direct `Array`: 2-stage static scan with `M_coarse = M // 2` log-spaced thresholds from
-        `min_shrink * raw_amax` to `raw_amax` (or `1e-3 * raw_amax` when `raw_amax > 10 * rms`, floored at `eps`)
-        followed by `M - M_coarse` linearly spaced fine candidates across
-        `[0.5 * t_coarse, min(2.0 * t_coarse, raw_amax)]`.
-      - Asymmetric (`symmetric=False`): initializes `(r_min, r_max)` from `(min(raw_min, 0), max(raw_max, 0))`, then
-        runs 2 passes of
-        `(sweep r_max holding r_min fixed over max(1, M // 4) candidates, then sweep r_min holding r_max fixed over max(1, M // 4) candidates)`
-        enforcing `r_min <= 0 <= r_max`.
-      - Two-level `nvfp4` / two-level `nf4`: fixes outer FP32 `global_scale` once from unclipped tensor
-        `raw_amax / (qmax * 448.0)` and sweeps inner block clipping thresholds independently per block via
-        `scales_from_range(..., global_amax=raw_amax)`. On `Array` inputs with `Channel`, `Block`, or `Block2D`
-        granularity, selects the optimal threshold independently per channel/block.
+    - Evaluates deterministic static candidate grids inside a constant-memory `jax.lax.scan`, snapping every trial scale
+      through `numerics.scales_from_range` across `float32`, `float8_e8m0fnu` (static `M_e8m0 = 16` exponent grid),
+      `float8_e4m3fn`, two-level `nvfp4`/`nf4` (fixed outer `global_scale` with independent per-block inner sweeps), and
+      asymmetric 2-pass coordinate sweeps, evaluating `|x - fake_quant(x)|^p_norm` on the array or density-weighted bin
+      midpoints (candidate grid schedules are detailed in
+      [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)).
   - **Defaults and fail-closed guards:** All three solvers resolve `eps` to `spec.eps` (when given a `QSpec` and
     `eps is None`) or `1e-7`, and fail closed (`ValueError`) on concrete `sample_count == 0`, `nonfinite_count > 0`,
     `bounds_mismatch == True`, or `r_min > r_max`.
@@ -648,8 +611,9 @@ flowchart LR
     factor $U$ ($U^\top U = (H_p + \lambda I_{\text{active}})^{-1}$) in **one** reversed Cholesky plus one triangular
     solve ($P$ reverses `[::-1, ::-1]`): $L_{\text{rev}} = \text{cholesky}(P(H_p + \lambda I_{\text{active}})P)$ and
     $U = P\,\text{solve\_triangular}(L_{\text{rev}}, I, \text{lower}=\text{True})\,P$, returning
-    `HessianFactor(u_inv=U, perm=perm, inv_perm=inv_perm, dead_mask=dead_mask, status=status)` reusable across sibling
-    `q/k/v` and `gate/up` projections regardless of per-weight `QSpec`.
+    `HessianFactor(u_inv=U, perm=perm, inv_perm=inv_perm, dead_mask=dead_mask, status=status, is_permuted=is_permuted)`
+    (`is_permuted: bool | None = None` stored in static `aux_data` so `@jax.jit` skips permutation gathers when
+    `actorder=False`) reusable across sibling `q/k/v` and `gate/up` projections regardless of per-weight `QSpec`.
 
 - **2D Left-Looking Static-`lax.scan` `gptq` and Explicit `OIHW` Conv Adapter:**
 
@@ -727,51 +691,24 @@ flowchart LR
       `range=Learned()`) and defaults `compute_dtype` to `weight.dtype` (preserving
       `compile_plan().fingerprint() == extract_manifest().fingerprint()`).
   - **Left-looking pull-based static-`lax.scan` algorithm:** Pads `d_in` to
-    `D_pad = ceil(d_in / block_size) * block_size` (zeros on `W_perm`, identity `1` on padded diagonal of `U`, clamping
-    padded column indices `col >= d_in` to valid dummy scale/perm indices with zeroed error contribution). Outer
-    `lax.scan` over `k = 0 .. n_blocks - 1` keeps `W_perm` read-only, carries `Err: float32[d_out, D_pad]` and scalar
-    `nonfinite_output_count: int32`, and emits encoded block codes `q_blk: native[d_out, B]` as scan output `ys` (under
-    `dynamic_groups=True`, also emitting recomputed per-group `scale_blk` and optional `zp_blk` shaped `[d_out, B // G]`
-    in `ys`, avoiding carrying full `Q_codes` or mutable scale buffers):
-    1. Pulls all prior-block error updates in one constant-shape `Precision.HIGHEST` GEMM:
-       `W_blk = W_perm[:, k*B:(k+1)*B] - lax.dot_general(Err, U[:, k*B:(k+1)*B], ..., precision=Precision.HIGHEST)`.
-    1. Inner `lax.scan` over `j = 0 .. B - 1` scales column `j` in `float32` (decoding `float8_e8m0fnu` via Design 01's
-       `numerics._decode_e8m0_scale_parts`—which splits E8M0 exponents into float32 factors immune to XLA CPU `0x00`
-       DAZ/FTZ flushing—indexing frozen original scales via `perm[k*B + j]`, or recomputing fresh `G`-column scales via
-       `lax.cond((j % G) == 0, ...)` over `lax.dynamic_slice_in_dim(W_blk, j, G, axis=1)` when `dynamic_groups=True`),
-       increments `nonfinite_output_count` on `~jnp.isfinite(w_j) | ~jnp.isfinite(v_j)` (masked strictly to
-       `k*B + j < d_in`) **before** `Format.encode` / `_encode_scaled` can replace `NaN` with `0`, quantizes via Layer 1
-       primitives (never calling `QArray.dequantize`, preventing `export_ops` trace-state leakage and avoiding
-       `searchsorted` temporaries), computes `err_j = (w_j - w_hat_j) / U_bb[j, j]` (zeroed for padded columns), updates
-       trailing block columns `W_blk -= outer(err_j, triu(U_bb, k=1)[j])`, and emits `err_j` and `q_j`.
-    1. Writes `err_blk` into `Err` via `lax.dynamic_update_slice`, reshapes scan output `ys` to `[d_out, D_pad]`, slices
-       `:d_in` (and under `dynamic_groups=True`, reshapes emitted `scale_blk` / `zp_blk` and slices `:(d_in // G)`),
-       applies `inv_perm`, and returns `QArray.from_parts(..., packed=False)`. `gptq` records runtime device anomalies
-       in `GPTQDiagnostics` without raising Python exceptions on device values inside `gptq` (while `quantize_plan`
-       fails closed on `nonfinite_input` or `nonfinite_output_count > 0`). When `return_info=True`, emits
-       `GPTQDiagnostics` (`rtn_hessian_loss`, `hessian_loss_after`, `dead_columns`, `effective_damping`, `damp_retries`,
-       `cholesky_converged`, `fell_back_to_rtn = ~cholesky_converged | (dead_columns == d_in)`, `nonfinite_input`,
-       `nonfinite_output_count`), computing both damped Hessian losses
-       $\text{Tr}(\Delta W H_{\text{damped}} \Delta W^\top)$ directly from `U` via
-       `||solve_triangular(U, Delta_W_p.T, lower=False, trans="T")||_F^2` (reporting `nan` on device when
-       `not cholesky_converged`, which `LeafPTQReport` converts to `None`) without storing raw `H`.
-  - **Multi-GPU GSPMD TP resharding:** Operates on global GSPMD arrays (not manual `shard_map`) with replicated `H` /
-    `HessianFactor`. Row-sharded `W` (`P("tp", None)`) executes with zero inner-loop collectives. When eager concrete
-    `W` has a `NamedSharding` sharded along axis `-1` (`pspec[-1] is not None`, e.g., `o_proj`/`down_proj` with
-    `P(None, "tp")` or 2D `P("fsdp", "tp")`), `gptq` transiently reshards the single active layer to row-sharded
-    `P(combined_row_axes, None)` if `d_out` is divisible by the combined row-mesh size (falling back to existing
-    `P(pspec[0], None)` before full replication), executes the solve with zero inner-loop collectives, and applies
-    per-child output shardings via `jax.lax.with_sharding_constraint` gating **both** axes of every `QArray` child
-    (`values`, `scale`, optional `zero_point`, optional `global_scale`) by divisibility:
-    - Axis `0` uses `pspec[0]` iff `pspec[0] is not None` and `child.shape[0] % row_mesh_size == 0`, else `None`
-      (replicating `(1, 1)` `global_scale`, `Tensor()`, and `Channel((-2,))` scales cleanly under 2D `P("fsdp", "tp")`).
-    - Axis `1` uses `pspec[1]` iff `pspec[1] is not None` and `child.shape[1] % tp_size == 0`, else `None` (returning
-      `values` to the input `NamedSharding`, replicating `Channel((-1,))` `(d_out, 1)` and `Tensor()` `(1, 1)` children
-      across `tp_axes`, and sharding `Block(-1, G)` children along `tp_axes` iff `(d_in // G) % tp_size == 0`, checking
-      divisibility directly rather than calling `qarray.validate_sharding`, which is a no-op on unpacked
-      `QArray(packed=False)`).
-    - Inside an outer `jax.jit` where `W` is a `Tracer`, callers pass row-sharded weights directly or invoke
-      `quantize_plan` outside `jit` (which performs per-leaf transient resharding before invoking compiled `gptq`).
+    `D_pad = ceil(d_in / block_size) * block_size`, keeps permuted `W` read-only across an outer block `lax.scan`
+    pulling prior-block errors in one constant-shape `Precision.HIGHEST` GEMM, and quantizes columns inside a nested
+    `B`-step scan using Layer 1 primitives while counting pre-encode `nonfinite_output_count` *before* `Format.encode`
+    can map `NaN -> 0` (scan carry/output layout and `dynamic_groups=True` scale slicing are documented in
+    [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)). `gptq` records runtime
+    device anomalies in `GPTQDiagnostics` without raising Python exceptions on device values inside `gptq` (while
+    `quantize_plan` fails closed on `nonfinite_input` or `nonfinite_output_count > 0`). When `return_info=True`, emits
+    `GPTQDiagnostics` (`rtn_hessian_loss`, `hessian_loss_after`, `dead_columns`, `effective_damping`, `damp_retries`,
+    `cholesky_converged`, `fell_back_to_rtn = ~cholesky_converged | (dead_columns == d_in)`, `nonfinite_input`,
+    `nonfinite_output_count`), computing both damped Hessian losses
+    $\text{Tr}(\Delta W H_{\text{damped}} \Delta W^\top)$ directly from `U` via `solve_triangular` without storing raw
+    `H`.
+  - **Multi-GPU GSPMD TP resharding:** Operates on global GSPMD arrays with replicated `H` / `HessianFactor`.
+    Row-sharded `W` (`P("tp", None)`) executes with zero inner-loop collectives. Eager concrete weights sharded along
+    axis `-1` (`P(None, "tp")` or 2D `P("fsdp", "tp")`) transiently reshard to row-sharded layout for the solve and
+    restore per-child output shardings gating both axes of every `QArray` child individually by divisibility (see
+    [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)); inside an outer `jax.jit`,
+    callers pass row-sharded weights directly or invoke `quantize_plan` outside `jit`.
 
 - **Stateless Soft-Rounding Primitives (`grid_brackets`, `soft_round`, `soft_round_init`) and `Provisional`
   `asymmetric_weight_target`:**
@@ -779,32 +716,18 @@ flowchart LR
   - `GridBrackets` (`_lignax_frozen_stat_node = True`) holds `(x_lo, x_hi, q_lo, q_hi, scale, zero_point, global_scale)`
     as array children and `encoding` in static `aux_data`.
   - `grid_brackets(x: Array, encoding_or_spec: Encoding | QSpec, *, scale: Array | None = None, zero_point: Array | None = None, global_scale: Array | None = None) -> GridBrackets`
-    resolves missing `scale` via `calibrate.estimate_scales(x, encoding_or_spec)` (handling `presets.w4_per_channel`),
-    computes scaled values `v = x / eff_scale` (decoding `e8m0` via `_decode_e8m0_scale_parts`), and returns exact
-    lower/upper neighbors `(x_lo, x_hi)` in dequantized `float32` space and `(q_lo, q_hi)` as `float32` unscaled
-    grid-level values **in scaled grid space** (before multiplying by `eff_scale`, so callers can encode discrete
-    selections uniformly via `fmt.encode` across `IntFormat`, `FloatFormat`, and `CodebookFormat`) without altering
-    `spec._REQUIRED_FORMAT_METHODS`:
-    - `IntFormat`: `q_lo = clip(floor(v) + zp, qmin, qmax)` and
-      `q_hi = jnp.where(v + zp <= qmin, qmin, jnp.minimum(q_lo + 1, qmax))` (so both negative and positive saturated
-      outliers collapse to `(qmin, qmin)` and `(qmax, qmax)` and never round inward).
-    - `FloatFormat`: `q_lo = fmt.quantize_elements(v, "floor", None)` and
-      `q_hi = -fmt.quantize_elements(-v, "floor", None)` (clamped to finite format bounds; exact on sign-symmetric
-      IEEE-like grids, collapsing to `q_lo == q_hi` at exact grid points and saturated outliers).
-    - `CodebookFormat`: reuses `CodebookFormat`'s register binary search `(lvls[lo_idx], lvls[hi_idx])` clamped to
-      `(lvls[0], lvls[0])` for `v <= lvls[0]` and `(lvls[-1], lvls[-1])` for `v >= lvls[-1]` (exact on asymmetric `NF4`
-      and preventing saturated outliers from rounding inward).
-    - Custom third-party `Format`: checks optional duck-typed `fmt.grid_brackets(v)` hook and raises `TypeError` if
-      absent.
+    resolves missing `scale` via `calibrate.estimate_scales(x, encoding_or_spec)`, returns lower/upper neighbors
+    `(x_lo, x_hi)` in dequantized `float32` space and `(q_lo, q_hi)` as `float32` unscaled values **in scaled grid
+    space** (encodable uniformly via `fmt.encode`) across `IntFormat`, `FloatFormat`, `CodebookFormat` (`NF4`), and an
+    optional `fmt.grid_brackets(v)` hook on custom formats (`TypeError` if absent), collapsing saturated low and high
+    outliers to `x_lo == x_hi` so they never round inward (format-specific bracketing and double-where VJP guards are
+    detailed in [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)).
   - `soft_round(v_param: Array, brackets: GridBrackets, *, gamma: float = -0.1, zeta: float = 1.1) -> Array` returns
     `brackets.x_lo + h(v_param) * (brackets.x_hi - brackets.x_lo)` where
-    $h(V) = \text{clip}(\sigma(V)(\zeta - \gamma) + \gamma, 0, 1)$ (Nagel et al., ICML 2020, Eq. 23).
-  - `soft_round_init(x: Array, brackets: GridBrackets, *, gamma: float = -0.1, zeta: float = 1.1, eps: float = 1e-6) -> Array`
-    computes `eq = (brackets.x_hi == brackets.x_lo) | ~jnp.isfinite(brackets.x_lo) | ~jnp.isfinite(brackets.x_hi)`, uses
-    a JAX double-where guard `span = jnp.where(eq, 1.0, brackets.x_hi - brackets.x_lo)`, clamps
-    `rest = jnp.clip((x - brackets.x_lo) / span, eps, 1.0 - eps)`, and returns
-    `V_0 = jnp.where(eq, 0.0, jnp.log((rest - gamma) / (zeta - rest)))` so saturated, exact-grid, or non-finite
-    `fp8_e5m2` endpoints produce zero `0/0` `NaN`s in both forward values and VJP gradients.
+    $h(V) = \text{clip}(\sigma(V)(\zeta - \gamma) + \gamma, 0, 1)$ (Nagel et al., ICML 2020, Eq. 23), and
+    `soft_round_init(x: Array, brackets: GridBrackets, *, gamma: float = -0.1, zeta: float = 1.1, eps: float = 1e-6) -> Array`
+    inverts $h(V_0) \approx (x - x_{\text{lo}}) / (x_{\text{hi}} - x_{\text{lo}})$ with zero `0/0` `NaN`s in forward
+    values or VJP gradients at `x_hi == x_lo`.
   - `asymmetric_weight_target(weight: Array, cross_cov: Array, h_tilde_factor: HessianFactor, *, alpha: float = 1.0) -> Array`
     (`Provisional`): takes unpermuted `weight` `(d_out, d_in)`, cross-covariance `cross_cov`
     $G = \frac{1}{N} \tilde{X}^\top (X - \tilde{X})$ `(d_in, d_in)` computed externally from paired float upstream
@@ -935,9 +858,9 @@ flowchart LR
        budget constraint row by `row_k / max(budget_k, max(row_k))` to `O(1)` before calling HiGHS with tight primal and
        integrality tolerances (`1e-9` where supported by the installed SciPy version).
     1. Verifies the decoded binary assignment (`sum_j x_{g,j} == 1`) against the **unscaled exact budgets** (exact
-       Python `int` arithmetic whenever all costs and budgets are integral, `float64` otherwise). If HiGHS primal
-       tolerance allows any overshoot $\Delta_k = \text{achieved}_k - \text{budget}_k > 0$, executes one Pass-2
-       tightened re-solve with RHS `(budget_k - max(Delta_k, margin_k)) / scale_k` where
+       Python `int` arithmetic against `math.floor(budget_k)` whenever all candidate costs are integral, `float64`
+       otherwise). If HiGHS primal tolerance allows any overshoot $\Delta_k = \text{achieved}_k - \text{budget}_k > 0$,
+       executes one Pass-2 tightened re-solve with RHS `(budget_k - max(Delta_k, margin_k)) / scale_k` where
        `margin_k = max(abs(budget_k) * 1e-9, 1.0)` (at least `1` for integer budgets, clamped above
        `min_achievable_cost`) within remaining `time_limit`, falling back to a greedy feasible integer downgrade repair
        ordered by ascending `(delta_damage / max(cost_saved, 1e-12), group_id, choice_id)` (or returning
@@ -1072,7 +995,7 @@ flowchart LR
   $n_{\text{blocks}}\times$ HBM write amplification when masked.
 - **Reason for Rejection:** Rejected in favor of mathematically equivalent single reversed-Cholesky
   ($U = P \, \text{solve\_triangular}(\text{cholesky}(P H_{\text{damped}} P), I) \, P$) plus left-looking read-only-`W`
-  static-`lax.scan` blocks (`Precision.HIGHEST`), to be verified 1-to-1 against `IST-DASLab/gptq` in CI.
+  static-`lax.scan` blocks (`Precision.HIGHEST`), verified 1-to-1 against `IST-DASLab/gptq` in CI.
 
 ### Alternative 9: Adding a `g_idx` Column-Permutation Field to `QArray`
 
@@ -1150,8 +1073,8 @@ ______________________________________________________________________
     `scatter_add` updates if routed into the center bin.
   - *Mitigation:* `Histogram.observe` counts `valid_finite & (x_f32 == 0.0)` via a parallel `jnp.sum` reduction, routes
     exact-zero, masked-out, and non-finite entries to an out-of-bounds sentinel index under `mode="drop"`, and adds the
-    reduced count once into index `1152` after the scatter (gated by a pre-release GPU latency check `<= 1.5x` uniform
-    random inputs).
+    reduced count once into index `1152` after the scatter (verified on RTX 4080 at `0.28x` uniform-random latency, well
+    below the `<= 1.5x` gate).
 - **Non-PSD Hessians and peak `factor_hessian` HBM on wide MLP layers (`d_in >= 14336..28672`):**
   - *Risk:* Rank-deficient calibration batches or TF32 drift can trigger silent cuSOLVER `NaN`s, and holding `H`, `H_p`,
     `L_rev`, `I`, and `U` simultaneously consumes `~4.11 GB` at `d_in=14336` and `~16.4 GB` at `d_in=28672` per rank.
@@ -1211,9 +1134,11 @@ ______________________________________________________________________
     pairs); `Channel` histograms enforce `max_channels=16,384` (`~303 MB` / `~289 MiB` ceiling per site), while
     `Block`/`Block2D` histograms are rejected upfront.
   - *PTQ workspace & compile cost:* Peak Hessian scratch is bounded to one active layer/group per rank: one FP32
-    `(d_in, d_in)` matrix occupies `67.1 MB` at `d_in=4096` (`~134 MB` steady `H`+`U`, `~336 MB` 5-buffer peak during
-    `factor_hessian`) and `822.1 MB` at `d_in=14336` (`~1.64 GB` steady `H`+`U`, `~4.11 GB` 5-buffer peak during
-    `factor_hessian`), plus `1/TP` weight/error buffers under GSPMD, enforced across models by lazy `stats` providers,
+    `(d_in, d_in)` matrix occupies `67.1 MB` at `d_in=4096` (`~134 MB` steady `H`+`U`, `~201 MB` 3-buffer temp peak
+    during `factor_hessian`) and `822.1 MB` at `d_in=14336` (`~1.64 GB` steady `H`+`U`, `2.47 GB` / `2.30 GiB` 3-buffer
+    `temp_size_in_bytes` during `factor_hessian` and `492.1 MB` / `0.458 GiB` `temp_size_in_bytes` on pre-factored
+    `(4096, 14336)` `nf4`/`int4` `jax.jit(ptq.gptq)` \[`3.29 GB` / `3.06 GiB` when factoring raw `H` inline\] measured
+    on RTX 4080), plus `1/TP` weight/error buffers under GSPMD, enforced across models by lazy `stats` providers,
     `stats_groups`, and per-leaf `jax.block_until_ready`. Static-shape `lax.scan` compiles once per
     `(d_out, D_pad, dtype, encoding, compute_dtype, sharding_spec, flags)` signature.
   - *Allocator latency & conditioning:* Target latency for `allocate_lp_hull` on 3,000 four-candidate groups is `< 5 ms`
@@ -1280,412 +1205,6 @@ ______________________________________________________________________
 - **Interaction-aware mixed-precision allocation (pairwise second-order `MPQCO` / `CoopQ` extensions):** Extend
   `lignax.allocate` with pairwise inter-layer interaction terms only if sub-3-bit mixed-precision evaluations
   demonstrate measurable additive-proxy ranking error.
-
-______________________________________________________________________
-
-## Detailed Implementation Plan
-
-All implementation work is additive on top of Design 01 (`v0.1.2`) and leaves Design 01's `Format` required protocol,
-`QArray` PyTree schema, and `Encoding`, `QSpec`, and `PlanManifest` v1 JSON wire formats unchanged. Publish `v0.1.2` to
-PyPI before Phase 4 bumps `project.version` to `"0.2.0"` and tags the release.
-
-### Implementation Phases
-
-1. **Phase 1 — Shared Core Consolidations and Stat-Node Role Isolation:**
-   - Factor `numerics.scales_from_range`; delegate `StaticQuantizer.from_range` and `LearnedQuantizer.from_range` with
-     concrete non-finite and `r_min > r_max` validation; add `paths.escape_glob_path` (keeping `paths.iter_tree_leaves`
-     unchanged so `hygiene.tree_nbytes` stays accurate); classify `_lignax_frozen_stat_node` descendants in
-     `plan._evaluate_plan_matches`, `plan.explain`, `roles.leaf_roles`, and `roles._map_tree_with_roles`; add opt-in
-     `include_qarray: bool = False` to `hygiene.quantizer_health` (retaining the 5-key schema) and plain-`Array` +
-     `_check_integrity()` support to `hygiene._reconstruct_f32_deterministic`.
-   - *Exit gate:* new Phase 1 unit tests in `tests/test_numerics_and_ste.py`, `tests/test_quantizer.py`, and
-     `tests/test_hygiene.py` (using a dummy `_lignax_frozen_stat_node` dataclass) plus all existing tests pass.
-1. **Phase 2 — `lignax.calibrate` Histograms and Offline Range Solvers:**
-   - Implement `src/lignax/calibrate.py` (Tier 11) with dual-layout split-`uint32` `Histogram`, `estimate_scales`,
-     `minmax`, `percentile`, deterministic `mse`, and `CalibratedParams` / `RangeDiagnostics` target bridges; extend
-     `_IMPORT_TIERS` in `tests/test_export_ops.py` for Tier 11.
-   - *Exit gate:* `tests/test_calibrate.py` passes (including `--xla_cpu_enable_fast_math=false` and `> 2^32` counter
-     checks), and `tests/test_hygiene.py` verifies role/plan isolation across `Histogram`, `CalibratedParams`, and
-     `RangeDiagnostics`.
-1. **Phase 3 — `lignax.ptq` Single-Cholesky Left-Looking GPTQ, Soft-Rounding Brackets, and `quantize_plan`:**
-   - Implement `src/lignax/ptq.py` (Tier 12) with `InputStats`, `CholeskyStatus`, `damped_cholesky`, `factor_hessian`,
-     left-looking static-`lax.scan` `gptq` + `gptq_conv`, stateless `grid_brackets` / `soft_round` / `soft_round_init`,
-     `Provisional` `asymmetric_weight_target`, and group-scheduled `quantize_plan` + `PTQReport`; extend `_IMPORT_TIERS`
-     for Tier 12.
-   - *Exit gate:* `tests/test_ptq.py` passes (including `IST-DASLab/gptq` uniform-int parity, Nagel et al. Eq. 23
-     soft-rounding parity, ICML 2025 `GPTAQ` error reduction, and 4-CPU-device GSPMD sharding emulation), and
-     `tests/test_hygiene.py` covers all 8 concrete `_lignax_frozen_stat_node` containers.
-1. **Phase 4 — `lignax.allocate`, Lazy `__init__`, Packaging (`0.2.0` + `lignax[milp]`), CI, and Documentation:**
-   - Implement `src/lignax/allocate.py` (Tier 13) with `SensitivityTable`, additive scorers via
-     `hygiene._reconstruct_f32_deterministic`, `allocate_lp_hull`, normalized lazy `allocate_milp`, `bisect_budget`, and
-     `to_quant_plan`; implement PEP 562 lazy attributes in `src/lignax/__init__.py` (Tier 14); finalize the 15-tier DAG
-     test in `tests/test_export_ops.py`; after `v0.1.2` PyPI publication, bump `pyproject.toml` to `"0.2.0"` with
-     optional `lignax[milp]`, update `tests/test_hygiene.py:583`, `uv.lock`, `.gitlab-ci.yml`, `src/lignax/EGM.md`, user
-     docs, and `CHANGELOG.md`.
-   - *Exit gate:* full lint, type, import-isolation, combined base/`[milp]`/4-device branch coverage (`>= 90%`), build,
-     and pre-tag GPU gates pass.
-
-### Target Files to Create/Modify
-
-#### 1. `./pyproject.toml` (`Modify`)
-
-- **Type / Scope:** Package build, dependency, and static-analysis configuration.
-- **Proposed Changes:** Bump `project.version` to `"0.2.0"` (after `v0.1.2` PyPI release); add
-  `[project.optional-dependencies]` with `milp = ["scipy>=1.14.1"]`; add `[tool.ty.analysis]` setting
-  `allowed-unresolved-imports = ["scipy.**"]` so `ty check src` passes in base environments where `scipy` is absent;
-  retain `dependencies = ["jax>=0.11.1", "ml-dtypes>=0.5.0"]`, `[tool.coverage.run] branch = true`, and
-  `[tool.coverage.report] fail_under = 90`.
-
-#### 2. `./uv.lock` (`Modify`)
-
-- **Type / Scope:** Resolved dependency lockfile.
-- **Proposed Changes:** Regenerate via `uv lock` so `0.2.0` package metadata and the optional `milp` extra resolve
-  deterministically across Python `3.12`–`3.14` without adding `scipy` to the base dependency tree.
-
-#### 3. `./.gitlab-ci.yml` (`Modify`)
-
-- **Type / Scope:** CI pipeline verification.
-- **Proposed Changes:** Within the existing single `test` job using `uv run --locked`: extend the isolated `--no-dev`
-  import-isolation check to assert `import lignax` loads none of
-  `{'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt', 'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate'}`;
-  run `uv run --locked coverage run --parallel-mode -m pytest` (base, zero `scipy`),
-  `uv run --locked --extra milp coverage run --parallel-mode -m pytest` (with SciPy), and
-  `XLA_FLAGS="--xla_cpu_enable_fast_math=false --xla_force_host_platform_device_count=4" uv run --locked --extra milp coverage run --parallel-mode -m pytest tests/test_formats_conformance.py tests/test_numerics_and_ste.py tests/test_hygiene.py tests/test_calibrate.py tests/test_ptq.py tests/test_allocate.py`
-  (IEEE-754 conformance + 4-CPU-device GSPMD sharding emulation), followed by `uv run --locked coverage combine` and
-  `uv run --locked coverage report` (`>= 90%` combined branch coverage).
-
-#### 4. `./src/lignax/numerics.py` (`Modify`)
-
-- **Type / Scope:** Tier 4 Layer 1 pure array numerics.
-- **Proposed Changes:** Factor and export
-  `scales_from_range(r_min, r_max, encoding, *, eps=1e-7, zero_fallback_scale=None, centered_zero_point=False, global_amax=None) -> tuple[Array, Array | None, Array | None, Array, Array]`
-  returning `(scale, zero_point, global_scale, eps_clamped, scale_clamped)`, with `zero_point` cast to
-  `encoding.format.native_dtype` (`None` when symmetric or non-`IntFormat`), elementwise `bool_[*scale_shape]` clamping
-  flags, and `global_amax` broadcastable to `r_min`/`r_max`. Handle single-level `float32`, `float8_e8m0fnu`
-  (`[2^-127, 2^127]`), `float8_e4m3fn` (`[2^-9, 448.0]`), zero-span `zero_fallback_scale` (`eps_clamped = True` iff
-  fallback `< eps`, `scale_clamped` iff format clamping applies), asymmetric zero-inclusive `IntFormat` zero points
-  (including `centered_zero_point=True`), and two-level `nvfp4` / two-level `nf4` (OR-broadcasting outer `global_scale`
-  `eps`-clamping into `eps_clamped`), shared across `quantizer.py` and `calibrate.py`.
-
-#### 5. `./src/lignax/quantizer.py` (`Modify`)
-
-- **Type / Scope:** Tier 7 Layer 2 quantizer nodes.
-- **Proposed Changes:** Refactor `StaticQuantizer.from_range` and `LearnedQuantizer.from_range` to delegate single-level
-  scale/zero-point derivation to `numerics.scales_from_range` (preserving existing `0D` `()` scale reshaping for
-  standalone `Tensor(reduce_axes=None)` quantizers, `zero_init_scale`, and `centered_zero_point=True` in
-  `LearnedQuantizer.from_range`), and add fail-closed concrete checks rejecting non-finite bounds or `r_min > r_max`
-  with `ValueError`.
-
-#### 6. `./src/lignax/paths.py` (`Modify`)
-
-- **Type / Scope:** Tier 8 Layer 3 canonical PyTree path utilities.
-- **Proposed Changes:** Add and export `escape_glob_path(path: str) -> str`, splitting via `split_unescaped_dots` and
-  applying `glob.escape` per segment (`*`, `?`, `[`) so metacharacter-free paths hit `Or._exact_paths` in $O(1)$ and
-  escaped metacharacter paths match exact characters via `Or._fallback`. Keep `iter_tree_leaves`, `map_tree_leaves`,
-  `_is_direct_leaf`, and `ATOMIC_NODE_TYPES` unchanged so `hygiene.tree_nbytes` counts all stat array bytes accurately
-  and `roles.combine` stays intact.
-
-#### 7. `./src/lignax/plan.py` (`Modify`)
-
-- **Type / Scope:** Tier 9 Layer 3 quantization plan matching and validation.
-- **Proposed Changes:** In `_evaluate_plan_matches` (`L768`) and `explain` (`L827`), inspect each leaf's `ancestors`
-  tuple from `paths.iter_tree_leaves(model)` and treat any leaf whose `ancestors` contain a node with
-  `getattr(type(anc), "_lignax_frozen_stat_node", False)` as `"non_float"` (appending to `skipped_non_float` in
-  `explain` and skipping rule matching/quantization so `QuantPlan` rules never quantize stat buffers).
-
-#### 8. `./src/lignax/roles.py` (`Modify`)
-
-- **Type / Scope:** Tier 9 Layer 3 semantic leaf role classification.
-- **Proposed Changes:** Add duck-typed `getattr(type(node), "_lignax_frozen_stat_node", False)` handling with zero
-  upward imports in both entry points: (a) `leaf_roles(node)` flattens one level
-  (`jtu.tree_flatten_with_path(node, is_leaf=lambda x: x is not node)`) and maps every direct non-`None`
-  `GetAttrKey.name` child to `ROLE_QUANT_FROZEN` (`"quant.frozen"`); (b) `_map_tree_with_roles(node, leaf_fn)`
-  recursively traverses the stat subtree (including nested `CholeskyStatus` and `RangeDiagnostics`) and calls
-  `leaf_fn(leaf, ROLE_QUANT_FROZEN)` on every non-`None` descendant leaf while preserving `None`. This classifies
-  stat-container leaves as `ROLE_QUANT_FROZEN` / `False` across `roles()`, `trainable_mask()`, `decay_mask()`,
-  `partition()`, and `meristax`'s `leaf_roles` delegation.
-
-#### 9. `./src/lignax/hygiene.py` (`Modify`)
-
-- **Type / Scope:** Tier 9 Layer 3 QAT/PTQ diagnostics and telemetry.
-- **Proposed Changes:**
-  - `quantizer_health`: keep `partition_axes: tuple[str, ...] | None = None` (rejecting bare `str` with `TypeError`),
-    add `include_qarray: bool = False` (validating `type(include_qarray) is bool`, preserving Design 01's default skip
-    behavior), and retain the exact existing 5-key `per_leaf` schema (`scale_min`, `scale_max`, `scale_at_eps_fraction`,
-    `nonfinite_scale_count`, `saturation_fraction`—pointing code inspection to `hygiene.quantized_codes`). When
-    `include_qarray=True`, inspect `QArray` leaves: call `leaf._check_integrity()`, locally unpack sub-byte `values` if
-    `leaf.packed=True`, compute `float8_e8m0fnu` extrema via `uint8` code order, multiply `scale * global_scale` on
-    two-level encodings, compute `saturation_fraction` (`(decoded <= qmin) | (decoded >= qmax)` for
-    `IntFormat`/`FloatFormat`, `(raw_idx == 0) | (raw_idx == len(levels) - 1)` for `CodebookFormat`, `0.0` when
-    `values.size == 0`, reduced via `_psum_over(..., axes)`), and feed global rollups.
-  - `_reconstruct_f32_deterministic`: extend to accept plain real-floating `Array` inputs (via
-    `rounding._check_real_floating` + `astype(jnp.float32)`) and call `leaf._check_integrity()` on `FakeQuantized` and
-    `QArray` leaves before reconstructing `float32`.
-
-#### 10. `./src/lignax/calibrate.py` (`Create`)
-
-- **Type / Scope:** Tier 11 Design 02 offline range calibration module.
-- **Proposed Changes:** Implement and export:
-  - `Histogram` (`_lignax_frozen_stat_node = True`): dual-mode (`"log_linear"` default with `2,305` monotonic signed
-    bins, `1.56%–3.125%` relative bin width, fused `jnp.sum` zero-bin extraction + `mode="drop"` scatter; `"linear"`
-    with `num_bins=2048` default, concrete or traced `linear_bounds`, and `bounds_mismatch` detection), explicit
-    `uint32[*scale_shape]` split-64-bit fields (`counts_lo`/`counts_hi`, `sample_count_lo`/`sample_count_hi`,
-    `nonfinite_count_lo`/`nonfinite_count_hi`, `underflow_count_lo`/`underflow_count_hi`,
-    `overflow_count_lo`/`overflow_count_hi`), `Histogram.observe(...)` (`num_bins=None`, `keepdims=None` inferring
-    `True` for `Channel` and `Tensor(reduce_axes=(...))`, mutually exclusive `encoding_or_spec` vs. `reduce_axes`,
-    `valid_mask`, rejecting `Block`/`Block2D`, `max_channels=16384`), `Histogram.merge`, pure-NumPy
-    `Histogram.merge_host`, and `Histogram.counts_u64()`.
-  - `RangeDiagnostics` (`_lignax_frozen_stat_node = True`, static
-    `method: Literal["minmax", "percentile", "mse", "estimate"]`, explicit `*_lo`/`*_hi` `uint32[*scale_shape]` counts,
-    `degenerate_fallback`) and `CalibratedParams` (`_lignax_frozen_stat_node = True`, optional
-    `zero_point`/`global_scale` PyTree children gated on static `Encoding`, and target bridges `.to_static_quantizer`,
-    `.to_learned_quantizer` requiring `isinstance(spec.range, Learned)`, and `.quantize` rejecting
-    `rounding == "stochastic"` and validating `spec.encoding == self.encoding`).
-  - `estimate_scales(x, encoding_or_spec, *, eps=None)` (handling `Fixed`/`Learned` presets such as
-    `presets.w4_per_channel`, and computing `r_min`/`r_max` from `x` for diagnostics when `CustomRangeEstimator` is
-    used), plus offline solvers `minmax`, `percentile` (one-sided `|x|` symmetric—using folded `|x|` CDF on asymmetric
-    `"linear"` `Histogram`—and two-sided zero-inclusive asymmetric, tail-anchored on `[hist.min_val, hist.max_val]`),
-    and deterministic `mse` (`num_candidates >= 2`, `0 < min_shrink < 1`, `p_norm > 0`, rejecting
-    `rounding == "stochastic"`, static `M_e8m0 = 16` exponents on `float8_e8m0fnu`, `M // 2` log-spaced + `M - M // 2`
-    `[90%, 100%]` CDF quantiles on `Histogram`, 2-stage `M // 2` coarse + `M - M // 2` fine bracket on `Array`,
-    asymmetric 2-pass `max(1, M // 4)` sweeps, fixed outer `global_scale` on two-level `nvfp4`/`nf4`).
-
-#### 11. `./src/lignax/ptq.py` (`Create`)
-
-- **Type / Scope:** Tier 12 Design 02 matrix PTQ solvers and soft-rounding primitives.
-- **Proposed Changes:** Implement and export:
-  - `InputStats` (`_lignax_frozen_stat_node = True`): running-sum monoid (`xxt` in `Precision.HIGHEST`, `x_sum`,
-    `act_abs_sum`, scalar `()` `uint32` `sample_count_lo`/`sample_count_hi`/`nonfinite_count_lo`/`nonfinite_count_hi`),
-    `observe(x, valid_mask=None)` requiring `valid_mask.shape == x.shape[:-1]`, `merge`, `merge_host`, `.hessian()`,
-    `.mean()`, and `.act_abs_mean()`.
-  - `CholeskyStatus` (`_lignax_frozen_stat_node = True`, `converged`, `effective_damping`, `damp_retries`,
-    `dead_columns`, `nonfinite_input`), `damped_cholesky` (`percdamp > 0`, non-finite short-circuit, dead-column
-    decoupling with $\lambda$ added only to active diagonals and all-dead returning `L = I, converged = True`, bounded
-    `lax.while_loop`), `HessianFactor` (`_lignax_frozen_stat_node = True`, `dead_mask: bool_[d_in]` in original
-    unpermuted column order), and `factor_hessian` (single reversed-Cholesky).
-  - `GPTQDiagnostics` (`_lignax_frozen_stat_node = True`,
-    `fell_back_to_rtn = ~cholesky_converged | (dead_columns == d_in)`) and 2D `gptq`: left-looking static-`lax.scan`
-    emitting `q_blk` (plus `scale_blk`/`zp_blk` under `dynamic_groups=True`, sliced `:(d_in // G)` post-scan) as scan
-    outputs `ys`, accumulating pre-encode `nonfinite_output_count` inside the inner column scan before `Format.encode` /
-    `_encode_scaled`, recording device diagnostics without raising inside `gptq`, validating `HessianFactor` kwarg
-    conflicts, supporting all frozen-scale Design 01 2D granularities under `dynamic_groups=False`, restricting
-    `dynamic_groups=True` to `block_size % G == 0` (`G <= block_size`) on single-level `Block(-1, G)` with
-    `actorder=False`, `perm=None`, `scale=None`, computing damped Hessian losses via
-    `solve_triangular(U, Delta_W_p.T, lower=False, trans="T")`, and per-child GSPMD TP resharding gating both axes of
-    every `QArray` child by divisibility (`axis 0` by `row_mesh_size`, `axis 1` by `tp_size`).
-  - Explicit N-D Conv adapters `fold_weight_2d` (accepting `Tensor`, `Channel` preserving `out_axis`, or trailing
-    `Block(-1, G)` dividing `W.shape[-1]`, rejecting other `Block`/`Block2D` with `ValueError`), `unfold_qarray_nd`, and
-    `gptq_conv` (folding explicit N-D `scale`/`zero_point` identically to `weight`).
-  - Stateless soft-rounding primitives `GridBrackets` (`_lignax_frozen_stat_node = True`, `q_lo`/`q_hi` as `float32`
-    unscaled values in scaled grid space), `grid_brackets` (collapsing negative saturated `IntFormat` bounds to
-    `(qmin, qmin)`, `scale=None` via `estimate_scales`, and optional `fmt.grid_brackets` hook), `soft_round`, and
-    `soft_round_init` (double-where `NaN`-gradient guards).
-  - `Provisional` `asymmetric_weight_target` (permuting/unpermuting via `h_tilde_factor.perm`/`inv_perm`, zeroing
-    original-order `h_tilde_factor.dead_mask` after `inv_perm`, no-op when `~status.converged`).
-  - `LeafPTQReport` / `PTQReport` (exact typed schemas converting unconverged/non-GPTQ fields to `None` / JSON `null`,
-    `PTQReport.leaves: tuple[LeafPTQReport, ...]`, `manifest_fingerprint: str | None`, `.fingerprint()` excluding
-    `lignax_version`) and `quantize_plan` (`PlanManifest` via `verify_plan_compatibility`, `method="rtn"` and
-    `on_missing_stats="rtn"` via `calibrate.estimate_scales(...).quantize(...)`, `method="mse"`, `conv_out_axis`,
-    `stats_groups` path-to-`group_id` validation + `stats_groups.get(path, path)` lookup without `id()` deduplication,
-    `ValueError` on missing/unused stats-key diffs, complete compile cache key, `jax.block_until_ready`).
-
-#### 12. `./src/lignax/allocate.py` (`Create`)
-
-- **Type / Scope:** Tier 13 Design 02 mixed-precision sensitivity table and knapsack allocators.
-- **Proposed Changes:** Implement and export:
-  - `CandidateScore`, `GroupSensitivity`, and `SensitivityTable` (`schema_version=1`, finite non-negative `damage >= 0`,
-    `parse_constant` rejecting `NaN`/`Infinity`, non-empty/unique/disjoint checks, total candidate+member cap
-    `<= _MAX_MANIFEST_ENTRIES`, `.fingerprint()` hashing `schema_version`, `metric`, `cost_units`, and canonical
-    `groups` excluding `metadata`, `__str__`, `merge_groups`, `merge_samples` enforcing exact group/member/choice
-    alignment).
-  - Additive local scorers `score_sse`, `score_hessian_trace` (`Array | InputStats`, 2D), and `score_fisher_diagonal`
-    reconstructing `QArray | FakeQuantized | Array` via `hygiene._reconstruct_f32_deterministic`; cost helpers
-    `candidate_storage_bits`, `budget_from_avg_bits`, and `budget_from_bytes`.
-  - `AllocationReport` (`schema_version=1`,
-    `status: Literal["optimal", "feasible", "feasible_time_limit", "infeasible", "tolerance_reached"]`, nullable
-    `lower_bound`/`upper_bound`/`optimality_gap`/`achieved_budgets`/`exact_budget_slack` on `"infeasible"`,
-    `choice_histogram: dict[str, int]`, `eval_count=0`, `eval_history=()`, `.fingerprint()` excluding `elapsed_seconds`)
-    and `AllocationResult` (`.to_quant_plan` raising `ValueError` on infeasible reports or missing `choice_specs`,
-    emitting `Pattern(p)` for single-path choices and `Or(tuple(Pattern(p) for p in paths))` for multi-path choices,
-    omitting empty filtered choices to prevent dead-rule `ValueError` in `plan._evaluate_plan_matches`, keeping rule
-    count `<= _MAX_PLAN_RULES`).
-  - Zero-SciPy `allocate_lp_hull` (Pareto-nondominated set for integer split/slack fill, lower convex hull for exact LP
-    `lower_bound`, `"optimal"` at gap `0.0` / `"feasible"` otherwise), lazy-SciPy `allocate_milp`
-    (`pruned_dominated_count`, `c / max(|c|)` normalization without `1.0` floor, tight HiGHS tolerances, exact unscaled
-    verification, Pass-2 `margin_k = max(abs(budget_k) * 1e-9, 1.0)`, greedy downgrade tie-breaking by
-    `(delta_damage / max(cost_saved, 1e-12), group_id, choice_id)`), and `bisect_budget` (`rel_tol=1e-3`,
-    `secondary_budgets`, boundary contracts).
-
-#### 13. `./src/lignax/__init__.py` (`Modify`)
-
-- **Type / Scope:** Tier 14 top-level package facade.
-- **Proposed Changes:** Add `if TYPE_CHECKING:` imports for `allocate`, `calibrate`, and `ptq`; add `"allocate"`,
-  `"calibrate"`, and `"ptq"` (sorted) to `__all__`; implement PEP 562 `__getattr__(name: str)` and `__dir__()` loading
-  those three submodules lazily via `importlib.import_module` so `import lignax` keeps zero eager import of Design 02 or
-  `scipy` and preserves `lignax.minmax` unchanged.
-
-#### 14. `./src/lignax/EGM.md` (`Modify`)
-
-- **Type / Scope:** Internal module engineering guide.
-- **Proposed Changes:** Update the 1-indexed runtime import DAG numbered list to 15 tiers (`calibrate` [11], `ptq` [12],
-  `allocate` [13], `__init__` [14]), record stability tiers (`Normative` vs. `Provisional` `asymmetric_weight_target`),
-  document the `_lignax_frozen_stat_node` stat-container classification invariant across `plan.py` and `roles.py`
-  (keeping `paths.iter_tree_leaves` intact for `hygiene.tree_nbytes`), and document JAX/XLA pitfalls for split-`uint32`
-  64-bit counters, single reversed-Cholesky `Precision.HIGHEST`, and `CodebookFormat` asymmetric bracketing.
-
-#### 15. `./tests/test_export_ops.py` (`Modify`)
-
-- **Type / Scope:** AST import-DAG and lazy-import isolation test suite.
-- **Proposed Changes:** Update `_IMPORT_TIERS` and the tier comment at line 33 to the 15-tier map (`calibrate: 11`,
-  `ptq: 12`, `allocate: 13`, `__init__: 14`), rename `test_runtime_import_dag_strict_12_tier_order` to
-  `test_runtime_import_dag_strict_15_tier_order`, and add isolated-subprocess tests verifying `import lignax` loads none
-  of `lignax.calibrate`, `lignax.ptq`, `lignax.allocate`, or `scipy`, and `import lignax.allocate` loads zero `scipy`
-  modules until `allocate_milp` is called.
-
-#### 16. `./tests/test_numerics_and_ste.py` (`Modify`), `./tests/test_quantizer.py` (`Modify`), and `./tests/test_hygiene.py` (`Modify`)
-
-- **Type / Scope:** Phase 1 core consolidations, version/export checks, stat-node isolation, and `quantizer_health`
-  tests.
-- **Proposed Changes:**
-  - `./tests/test_numerics_and_ste.py`: test `numerics.scales_from_range` across `float32`, `float8_e8m0fnu`,
-    `float8_e4m3fn`, two-level `nvfp4` (`global_amax` + outer `eps_clamped` OR-broadcast), `fmt.native_dtype`
-    `zero_point`, zero-span `zero_fallback_scale`, and `centered_zero_point=True`.
-  - `./tests/test_quantizer.py`: test `StaticQuantizer.from_range` and `LearnedQuantizer.from_range` delegation,
-    concrete non-finite and `r_min > r_max` rejection, preserved `0D` `Tensor()` scales, and `centered_zero_point=True`
-    behavior in `LearnedQuantizer.from_range`.
-  - `./tests/test_hygiene.py`:
-    - Update line 583 version assertion (`"0.1.2"` -> `"0.2.0"`) and verify `"calibrate"`, `"ptq"`, and `"allocate"` in
-      `lignax.__all__` and `dir(lignax)`.
-    - Test `paths.escape_glob_path`, `hygiene._reconstruct_f32_deterministic` on plain `Array` + `_check_integrity()`,
-      and `hygiene.tree_nbytes` accuracy on stat containers.
-    - Keep default `include_qarray=False` assertions passing; test 5-key `quantizer_health(..., include_qarray=True)` on
-      unpacked/packed `QArray` (`float32`, `e8m0` code `0x00` DAZ/FTZ safety, two-level `nvfp4`, `CodebookFormat` index
-      saturation, `size == 0 -> 0.0`, `type(include_qarray) is bool`, `partition_axes` rejecting bare `str`, and
-      4-CPU-device SPMD collectives gated with `pytest.mark.skipif(jax.device_count() < 4, ...)`).
-    - Test `roles.leaf_roles`, `_map_tree_with_roles`, `trainable_mask`, `decay_mask`, `partition`, and `QuantPlan`
-      classification using a Phase 1 dummy `_lignax_frozen_stat_node` dataclass, extended in Phases 2–3 to all 8
-      concrete containers (including nested `CholeskyStatus` and `RangeDiagnostics`).
-
-#### 17. `./tests/test_calibrate.py` (`Create`)
-
-- **Type / Scope:** Range calibration conformance and overflow test suite (reusing `assert_aux_data_allowed` and
-  `assert_bitwise_equal` from `tests/conftest.py`).
-- **Proposed Changes:**
-  - *`Histogram` monoid and overflow:* verify `"log_linear"` (including exact-zero `jnp.sum` extraction) and `"linear"`
-    (concrete and traced `linear_bounds`) associativity/commutativity across shard permutations, `> 2^32` accumulation
-    under `jax_enable_x64=False`, `valid_mask`, empty-batch identity, `bounds_mismatch`, `keepdims=None` on `Channel`
-    and `Tensor(reduce_axes=(...))`, `Block`/`Block2D` rejection, `counts_u64()`, and pure-NumPy `merge_host`.
-  - *Range solvers and `estimate_scales`:* verify `estimate_scales` on `presets.w4_per_channel` (`range=Learned`) and
-    `CustomRangeEstimator`; test `minmax`, `percentile` (including folded `|x|` CDF for symmetric encodings on
-    asymmetric `"linear"` histograms), and deterministic `mse` (500x-outlier activations, static `M_e8m0=16` `e8m0`
-    exponents, `e4m3fn`, two-level `nvfp4` fixed outer `global_scale`, asymmetric 2-pass `max(1, M // 4)` sweeps, and
-    `rounding == "stochastic"` rejection).
-  - *`CalibratedParams` bridges:* verify static `Encoding`-gated PyTree children, `.to_static_quantizer`,
-    `.to_learned_quantizer` (`Learned` range guard), `.quantize` (`stochastic` rejection), and encoding-mismatch
-    rejection.
-
-#### 18. `./tests/test_ptq.py` (`Create`)
-
-- **Type / Scope:** Matrix PTQ, 4-CPU-device GSPMD sharding emulation, and reference-paper parity test suite (reusing
-  `assert_aux_data_allowed`, `assert_bitwise_equal`, `MockLinear`, `MockConv2d`, `make_mock_vit`, and
-  `make_stacked_model` from `tests/conftest.py`).
-- **Proposed Changes:**
-  - *`InputStats` and `damped_cholesky` / `factor_hessian`:* verify running-sum associativity,
-    `valid_mask.shape == x.shape[:-1]`, `.act_abs_mean()`, FP16/BF16 overflow safety, `percdamp > 0`, non-finite
-    short-circuit, dead-column decoupling (active-only $\lambda$, all-dead `converged=True`, original-order
-    `dead_mask`), rank-deficient `N < d_in` adaptive damping, and single reversed-Cholesky equivalence to
-    $(H + \lambda I_{\text{active}})^{-1}$.
-  - *`gptq` reference parity and format coverage:* verify 1-to-1 numerical parity on uniform integer encodings against a
-    standalone `IST-DASLab/gptq` reference implementation (`atol=1e-4` on dequantized weights / exact integer codes for
-    `actorder=False`, `actorder=True` frozen scales, and `dynamic_groups=True` with `block_size % G == 0`); separately
-    verify Lignax formats (`nf4`, `mxfp4` `e8m0` `0x00`, `nvfp4`, `Block2D`), `G > block_size` and `HessianFactor`
-    kwarg-conflict rejection, in-scan pre-encode `nonfinite_output_count`, `fell_back_to_rtn`, and
-    `packing.validate_codes_host`.
-  - *Conv adapter and 4-CPU-device GSPMD sharding emulation:* verify `gptq_conv` `OIHW` equivalence to `im2col`
-    (including explicit N-D `scale`/`zero_point` folding and invalid `Block`/`Block2D` rejection); verify 4-CPU-device
-    GSPMD sharding emulation (gated with `pytest.mark.skipif(jax.device_count() < 4, ...)`) across replicated,
-    `P("tp", None)`, `P(None, "tp")`, and 2D `P("fsdp", "tp")` weights checking both-axis divisibility on every `QArray`
-    child.
-  - *Soft-rounding, `asymmetric_weight_target`, and `quantize_plan`:* verify `soft_round` / `soft_round_init` parity
-    against Nagel et al. (ICML 2020) Eq. 23 and `grid_brackets` (`float32` scaled-grid `(q_lo, q_hi)` across `IntFormat`
-    including negative saturated outliers, `FloatFormat`, asymmetric `NF4`, `e8m0`, and `x_hi == x_lo` zero-`NaN`
-    gradients); verify `asymmetric_weight_target` ICML 2025 `GPTAQ` error reduction under unpermuted and permuted
-    `HessianFactor`s (applying original-order `dead_mask` after `inv_perm`) plus `converged=False` no-op; verify
-    `quantize_plan` + `PTQReport` JSON round-trips (including unconverged/non-GPTQ `null` fields, `.fingerprint()`
-    excluding `lignax_version`, `stats_groups` lookup, `method="rtn"`/`"mse"`, `PlanManifest`, `conv_out_axis`,
-    `ValueError` stats-key diffs, and `compile_plan().fingerprint() == extract_manifest().fingerprint()`).
-
-#### 19. `./tests/test_allocate.py` (`Create`)
-
-- **Type / Scope:** Mixed-precision sensitivity table and knapsack reference-parity test suite (gating SciPy tests with
-  `pytest.importorskip("scipy")`).
-- **Proposed Changes:**
-  - *Table schema, merges, and scorers:* verify `SensitivityTable` JSON round-trips (`parse_constant` `NaN`/`Infinity`
-    rejection, duplicate/overlap/empty/entry-cap errors, `.fingerprint()` excluding `metadata`, `merge_groups`, and
-    `merge_samples` exact group/member/choice alignment); verify `score_sse`, `score_hessian_trace`, and
-    `score_fisher_diagonal` across unpacked/packed `QArray`, `FakeQuantized`, and `Array` (plus negative-Fisher
-    rejection) and `candidate_storage_bits` including `"keep_float"`.
-  - *Solvers and reports:* verify `allocate_lp_hull` LP lower bound, Pareto-nondominated non-convex integer slack fill,
-    `"optimal"` vs. `"feasible"` statuses, and gap against `scipy.optimize.milp` (HAWQ-V3 formulation); verify
-    normalized `allocate_milp` exact unscaled integer feasibility on synthetic 70B-scale magnitudes (`~3e11` bits +
-    `~1e-9` Fisher damages, including Pass-2 `margin_k` tightening and greedy downgrade tie-breaking), multi-budget
-    solving, `AllocationReport` JSON round-trips (including `"infeasible"` `null` fields and `.fingerprint()`), and
-    `ImportError` mentioning `lignax[milp]` and `allocate_lp_hull` when `scipy` is monkeypatched absent.
-  - *Bisection and `QuantPlan` bridge:* verify `bisect_budget` (`rel_tol`, boundary cases, deduplicated `<= 12`-eval
-    convergence) and `AllocationResult.to_quant_plan()` (`ValueError` on infeasible/missing `choice_specs`, `Pattern(p)`
-    for 1-path choices and `Or(...)` for multi-path choices, `<= _MAX_PLAN_RULES`, `"keep_float"` `Rule(skip=True)`,
-    omitting empty filtered choices, and `Or._exact_paths` / `Or._fallback` matching on escaped metacharacters).
-
-#### 20. Documentation and Release Metadata (`Create` / `Modify`)
-
-- `./docs/calibration-and-ptq.md` (`Create`) — User guide covering single-pass activation calibration, bounded-memory
-  GPTQ (single- and multi-GPU TP), researcher soft-rounding/GPTAQ composition, and mixed-precision allocation.
-- `./docs/api-reference.md` (`Modify`) — Document public APIs for `lignax.calibrate`, `lignax.ptq`, `lignax.allocate`,
-  `numerics.scales_from_range`, `paths.escape_glob_path`, and `hygiene.quantizer_health(..., include_qarray=...)`.
-- `./docs/development.md` (`Modify`) — Update the 4-bullet layer architecture list (`Layers 1–4`), the `--no-dev`
-  import-isolation check, the 4-CPU-device `XLA_FLAGS` conformance/GSPMD command, and dual base/`[milp]`
-  `coverage combine` verification commands.
-- `./docs/designs/02-calibration-and-ptq.md` (`Modify`) and `./docs/designs/SITEMAP.md` (`Modify`) — Update Design 02
-  status from `Draft` to `Implemented` upon release completion.
-- `./README.md` (`Modify`) and `./CHANGELOG.md` (`Modify`) — Add `pip install 'lignax[milp]'` note, link
-  `./docs/calibration-and-ptq.md`, and add the `v0.2.0` release entry.
-
-### Verification Plan
-
-- **Lint, Format, Markdown, and Type Checking:**
-  ```bash
-  devenv shell -- uv run --locked ruff check src tests && \
-  devenv shell -- uv run --locked ruff format --check src tests && \
-  devenv shell -- uv run --locked mdformat --check --wrap 120 ./*.md docs src tests && \
-  devenv shell -- uv run --locked ty check src
-  ```
-- **Isolated Base-Import Isolation Check (Zero Eager Design 02 or `scipy` Imports):**
-  ```bash
-  devenv shell -- uv run --locked --no-dev python -c "import sys, lignax; banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt', 'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate'}; assert not (banned & set(sys.modules))"
-  ```
-- **Unit, Reference Parity, IEEE-754 Conformance, 4-CPU-Device GSPMD Sharding Emulation, and Combined Branch Coverage
-  (`>= 90%`):**
-  ```bash
-  rm -f .coverage .coverage.* && \
-  devenv shell -- uv run --locked coverage run --parallel-mode -m pytest && \
-  devenv shell -- uv run --locked --extra milp coverage run --parallel-mode -m pytest && \
-  XLA_FLAGS="--xla_cpu_enable_fast_math=false --xla_force_host_platform_device_count=4" \
-    devenv shell -- uv run --locked --extra milp coverage run --parallel-mode -m pytest \
-      tests/test_formats_conformance.py tests/test_numerics_and_ste.py tests/test_hygiene.py \
-      tests/test_calibrate.py tests/test_ptq.py tests/test_allocate.py && \
-  devenv shell -- uv run --locked coverage combine && \
-  devenv shell -- uv run --locked coverage report
-  ```
-- **Package Build Verification:**
-  ```bash
-  devenv shell -- uv build --no-cache --no-sources
-  ```
-- **GPU Temporary-Memory and Contention Gate (before tagging `v0.2.0`):** On a single-layer `(4096, 14336)` GPTQ solve
-  (`nf4` and `int4`), inspect lowered HLO text to confirm zero `sort` / `searchsorted` ops and inspect
-  `compiled.memory_analysis().temp_size_in_bytes` (per [AGENTS.md](../../AGENTS.md)) against
-  `<= 2.0 * (2 * d_in^2 + 2 * d_out * D_pad) * 4` bytes; benchmark `"log_linear"` `Histogram.observe` on
-  `(16, 4096, 1024)` `bfloat16` 90%-zero post-ReLU tensors confirming wall time stays `<= 1.5x` dense uniform-random
-  inputs.
 
 ______________________________________________________________________
 

@@ -28,9 +28,11 @@ lint:
 test:
   stage: test
   script:
-    - uv run --locked --no-dev python -c "import sys, lignax; banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt'}; assert not (banned & set(sys.modules))"
-    - uv run --locked coverage run -m pytest && uv run --locked coverage report
-    - XLA_FLAGS=--xla_cpu_enable_fast_math=false uv run --locked pytest tests/test_formats_conformance.py tests/test_numerics_and_ste.py
+    - uv run --locked --no-dev python -c "import sys, lignax; banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt', 'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate'}; assert not (banned & set(sys.modules))"
+    - uv run --locked coverage run --parallel-mode -m pytest tests/test_export_ops.py tests/test_allocate.py
+    - XLA_FLAGS="--xla_cpu_enable_fast_math=false --xla_force_host_platform_device_count=4" uv run --locked --extra milp coverage run --parallel-mode -m pytest
+    - uv run --locked coverage combine
+    - uv run --locked coverage report
 
 build:
   stage: build

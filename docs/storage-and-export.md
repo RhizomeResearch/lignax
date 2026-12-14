@@ -221,5 +221,6 @@ module-attribute patches always take effect during tracing.
 | `int8`, `uint8`                                               | 18                 |
 | `float8_e4m3fn`, `float8_e5m2`, `float16_out`, `bfloat16_out` | 19                 |
 | `int4`, `uint4`, `int16`, `uint16`, `block_size`              | 21                 |
-| `float4_e2m1fn`, `float8_e8m0fnu`                             | 23                 |
+| `float4_e2m1fn`                                               | 23                 |
+| `float8_e8m0fnu`                                              | 24                 |
 | `int2`, `uint2`                                               | 25                 |
