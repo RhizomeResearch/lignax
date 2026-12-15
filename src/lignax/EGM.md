@@ -37,10 +37,12 @@ test in `tests/test_export_ops.py`):
    1-byte `ml_dtypes` `deserialise_filter_spec`.
 1. `qarray.py` and `quantizer.py` (Tier 7, Layer 2, `Normative`) — `QArray`, `quantize`, `pack_tree`/`unpack_tree`,
    host-side `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer` (including `from_range` delegating to
-   `numerics.scales_from_range`), `LearnedQuantizer` (including `from_range` with `centered_zero_point=True` and
-   `n_group` override on `__call__`), `FakeQuantized`, and fail-closed `mode="qdq"` export guards.
-1. `paths.py` (Tier 8, Layer 3, `Normative`) — Meristax-aligned escaped dot-path codec, `escape_glob_path`,
-   segment-aware glob matching, single-level recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
+   `numerics.scales_from_range` and public `validate_scale_structure`), `LearnedQuantizer` (including `from_range` with
+   `centered_zero_point=True` and `n_group` override on `__call__`), `FakeQuantized`, and fail-closed `mode="qdq"`
+   export guards.
+1. `paths.py` (Tier 8, Layer 3, `Normative`) — Meristax-aligned escaped dot-path codec (`key_path_to_str`,
+   `split_unescaped_dots`, `escape_glob_path`), segment-aware glob matching, `validate_node_integrity` across all five
+   `ATOMIC_NODE_TYPES`, single-level recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
 1. `plan.py`, `roles.py`, and `hygiene.py` (Tier 9, Layer 3, `Normative`) — `QuantPlan`, declarative predicates (with
    $O(1)$ exact-path `Or` indexing), `PlanManifest` JSON and canonical sha256 fingerprints, `explain`, `compile_plan`,
    `extract_manifest`, `verify_plan_compatibility`, `apply_plan`; `leaf_roles`/`roles`/`trainable_mask`/
@@ -54,24 +56,26 @@ test in `tests/test_export_ops.py`):
    `"linear"`, `observe`, `merge`, pure-NumPy `merge_host`, `counts_u64`), `RangeDiagnostics`, `CalibratedParams`
    (`.to_static_quantizer`, `.to_learned_quantizer`, `.quantize`), `estimate_scales`, `minmax`, `percentile`, and
    format-exact `mse`.
-1. `ptq.py` (Tier 12, Design 02, `Normative` + `Provisional` `asymmetric_weight_target`) — `InputStats`,
-   `CholeskyStatus`, `damped_cholesky`, `HessianFactor`, single reversed-Cholesky `factor_hessian`, `GPTQDiagnostics`,
-   2D left-looking static-`lax.scan` `gptq` with transient GSPMD TP resharding, explicit N-D Conv adapters
-   (`fold_weight_2d`, `unfold_qarray_nd`, `gptq_conv`), stateless soft-rounding primitives (`GridBrackets`,
-   `grid_brackets`, `soft_round`, `soft_round_init`), `Provisional` `asymmetric_weight_target`, and group-scheduled
-   `quantize_plan` + `LeafPTQReport` / `PTQReport`.
+1. `ptq.py` (Tier 12, Design 02, `Normative` + `Provisional` `magr`) — `InputStats`, `CholeskyStatus`,
+   `damped_cholesky`, `HessianFactor`, single reversed-Cholesky `factor_hessian`, `GPTQDiagnostics`, 2D left-looking
+   static-`lax.scan` `gptq` with transient GSPMD TP resharding, explicit N-D Conv adapters (`fold_weight_2d`,
+   `unfold_qarray_nd`, `gptq_conv`), stateless soft-rounding primitives (`GridBrackets`, `grid_brackets`, `soft_round`,
+   `soft_round_init`), `Normative` float32 `asymmetric_weight_target` (`QEP` / `GPTAQ`), `Provisional` single-leaf
+   `magr`, and group-scheduled `quantize_plan` + `LeafPTQReport` / `PTQReport`.
 1. `allocate.py` (Tier 13, Design 02, `Normative`) — `CandidateScore`, `GroupSensitivity`, `SensitivityTable`
    (`merge_groups`, `merge_samples`), additive scorers (`score_sse`, `score_hessian_trace`, `score_fisher_diagonal`),
    cost/budget helpers (`candidate_storage_bits`, `budget_from_avg_bits`, `budget_from_bytes`), `AllocationReport`,
    `AllocationResult` (`.to_quant_plan`), zero-SciPy Sinha-Zoltners `allocate_lp_hull`, normalized lazy-SciPy
    `allocate_milp`, and `bisect_budget`.
-1. `__init__.py` (Tier 14) — top-level public exports, `__version__`, and PEP 562 lazy `__getattr__` / `__dir__`
-   exposing `lignax.calibrate`, `lignax.ptq`, and `lignax.allocate` without loading Design 02 modules or `scipy` on
-   `import lignax` (and preserving `lignax.minmax` unchanged).
+1. `__init__.py` (Tier 14) — top-level public exports (including `numerics`, `paths`, `spec`, and
+   `validate_node_integrity`), `__version__`, and PEP 562 lazy `__getattr__` / `__dir__` exposing `lignax.calibrate`,
+   `lignax.ptq`, and `lignax.allocate` without loading Design 02 modules or `scipy` on `import lignax` (and preserving
+   `lignax.minmax` unchanged).
 
 Stability tiers are orthogonal to import order: Layers 1–3 and Design 02 APIs are `Normative` (frozen schemas and wire
-contracts), except `export_ops.py` (Layer 4.1), the microscaling/codebook/odd-width extensions on `Encoding.scales` and
-`Format` (Layer 4.2), and `ptq.asymmetric_weight_target`, which are `Provisional`.
+contracts, with `v0.1.x` `QSpec`/`Encoding`/`PlanManifest` `to_dict()` JSON byte-identity pinned in
+`tests/data/v0_1_wire_reference.json`), except `export_ops.py` (Layer 4.1), the microscaling/codebook/odd-width
+extensions on `Encoding.scales` and `Format` (Layer 4.2), and `ptq.magr`, which are `Provisional`.
 
 ## PyTree Node Invariants
 
@@ -174,6 +178,15 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
     `CodebookFormat` reuses register binary search clamped at `(levels[0], levels[0])` and `(levels[-1], levels[-1])` so
     asymmetric `NF4` never rounds saturated outliers inward and never allocates `searchsorted` index buffers.
     `soft_round` and `soft_round_init` use JAX double-where guards on `x_hi == x_lo` so VJP gradients stay `NaN`-free.
+  - `magr` (`Provisional`) transiently reshards eager GSPMD TP column-sharded weights (`P(None, "tp")` /
+    `P("fsdp", "tp")`) to row-sharded work buffers for zero inner-loop collectives before restoring input sharding, and
+    runs inside a `@jax.jit(..., static_argnames=("num_iters",))` `jax.lax.fori_loop` adding `ridge` via
+    `.at[idx, idx].add(ridge)` (zero dense `jnp.eye` buffer), estimating $\lambda_{\max}(H_{\text{reg}})$ from a
+    non-uniform deterministic unit seed floored by $\|H_{\text{reg}} v_{\text{top}}\|_2$ and
+    $\max(\operatorname{diag}(H_{\text{reg}}))$ (preventing zero-row-sum $H \mathbf{1} = 0$ nullspace step-size
+    blowups), and iterating in displacement coordinates $\Delta_t = W_t - W_0$ with telescoping water-filling Moreau
+    $\ell_1$-ball projections ($W_k = \sum_{j < k}(j + 1)(u_j - u_{j+1})$, zero `searchsorted` and zero float32
+    catastrophic cancellation on sub-ULP steps or tied `bfloat16` maxima).
 - **Exact knapsack accounting and MILP conditioning (`allocate.py`):**
   - `SensitivityTable` packs flat NumPy candidate buffers (`_flat_costs`, `_flat_damage`, `_flat_choice_codes`) and
     precomputes exact Python-`int` (`_min_int_costs`, `_max_int_costs`) and `math.fsum` min/max achievable bounds plus
@@ -208,8 +221,8 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
   `np.uint64` only on CPU (`counts_u64`, `merge_host`).
 
 - Always pass `precision=jax.lax.Precision.HIGHEST` to `jnp.matmul` / `lax.dot_general` inside `InputStats.observe`,
-  `gptq` block updates, `asymmetric_weight_target`, and `score_hessian_trace`; default TF32 matmuls on Hopper/Ampere
-  break PSD Gram symmetry and accumulate left-looking Cholesky error drift.
+  `gptq` block updates, `asymmetric_weight_target`, `magr`, and `score_hessian_trace`; default TF32 matmuls on
+  Hopper/Ampere break PSD Gram symmetry and accumulate left-looking Cholesky error drift.
 
 - `float8_e8m0fnu` code `0x00` ($2^{-127}$) converts to a float32 subnormal whose arithmetic ops flush to `0.0` on XLA
   CPU worker threads (`MXCSR DAZ=1, FTZ=1`) even under `--xla_cpu_enable_fast_math=false`. In `mode="default"`, decode

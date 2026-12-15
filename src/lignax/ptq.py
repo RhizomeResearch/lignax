@@ -1216,6 +1216,54 @@ def _constrain_2d_child_sharding(
     )
 
 
+def _transient_row_sharding_spec(
+    weight: Array,
+) -> (
+    tuple[
+        jax.sharding.Mesh | jax.sharding.AbstractMesh,
+        Any,
+        Any,
+        int,
+        int,
+        Any,
+        int,
+    ]
+    | None
+):
+    raw_sharding = getattr(weight, "sharding", None)
+    if isinstance(weight, jax.core.Tracer) or not isinstance(
+        raw_sharding, jax.sharding.NamedSharding
+    ):
+        return None
+    d_out = int(weight.shape[0])
+    mesh = raw_sharding.mesh
+    pspec = raw_sharding.spec
+    p0 = pspec[0] if len(pspec) >= 1 else None
+    p1 = pspec[1] if len(pspec) >= 2 else None
+    axes0 = _axes_tuple(p0)
+    axes1 = _axes_tuple(p1)
+    row_mesh_size = math.prod(int(mesh.shape[ax]) for ax in axes0)
+    tp_size = math.prod(int(mesh.shape[ax]) for ax in axes1)
+    if tp_size > 1:
+        combined_axes = axes0 + tuple(ax for ax in axes1 if ax not in axes0)
+        combined_size = math.prod(int(mesh.shape[ax]) for ax in combined_axes)
+        if combined_axes and d_out % combined_size == 0:
+            comp_p0: Any = (
+                combined_axes[0] if len(combined_axes) == 1 else combined_axes
+            )
+            comp_row_size = combined_size
+        elif axes0 and d_out % row_mesh_size == 0:
+            comp_p0 = p0
+            comp_row_size = row_mesh_size
+        else:
+            comp_p0 = None
+            comp_row_size = 1
+    else:
+        comp_p0 = p0
+        comp_row_size = row_mesh_size
+    return mesh, p0, p1, row_mesh_size, tp_size, comp_p0, comp_row_size
+
+
 def gptq(
     weight: Array,
     hessian: Array | InputStats | HessianFactor,
@@ -1318,45 +1366,15 @@ def gptq(
             raise ValueError(msg)
 
     # Detect eager GSPMD NamedSharding for transient column-to-row TP resharding.
-    raw_sharding = getattr(weight, "sharding", None)
-    orig_sharding = (
-        raw_sharding
-        if (
-            not isinstance(weight, jax.core.Tracer)
-            and isinstance(raw_sharding, jax.sharding.NamedSharding)
-        )
-        else None
-    )
+    sharding_plan = _transient_row_sharding_spec(weight)
     weight_work = weight
     scale_work = scale
     zp_work = zero_point
     gs_work = global_scale
 
-    if orig_sharding is not None:
-        mesh = orig_sharding.mesh
-        pspec = orig_sharding.spec
-        p0 = pspec[0] if len(pspec) >= 1 else None
-        p1 = pspec[1] if len(pspec) >= 2 else None
-        axes0 = _axes_tuple(p0)
-        axes1 = _axes_tuple(p1)
-        row_mesh_size = math.prod(int(mesh.shape[ax]) for ax in axes0)
-        tp_size = math.prod(int(mesh.shape[ax]) for ax in axes1)
-
+    if sharding_plan is not None:
+        mesh, p0, p1, row_mesh_size, tp_size, comp_p0, comp_row_size = sharding_plan
         if tp_size > 1:
-            combined_axes = axes0 + tuple(ax for ax in axes1 if ax not in axes0)
-            combined_size = math.prod(int(mesh.shape[ax]) for ax in combined_axes)
-            if combined_axes and d_out % combined_size == 0:
-                comp_p0: Any = (
-                    combined_axes[0] if len(combined_axes) == 1 else combined_axes
-                )
-                comp_row_size = combined_size
-            elif axes0 and d_out % row_mesh_size == 0:
-                comp_p0 = p0
-                comp_row_size = row_mesh_size
-            else:
-                comp_p0 = None
-                comp_row_size = 1
-
             weight_work = jax.lax.with_sharding_constraint(
                 weight,
                 jax.sharding.NamedSharding(
@@ -1465,13 +1483,8 @@ def gptq(
         return_info=return_info,
     )
 
-    if orig_sharding is not None:
-        mesh = orig_sharding.mesh
-        pspec = orig_sharding.spec
-        p0 = pspec[0] if len(pspec) >= 1 else None
-        p1 = pspec[1] if len(pspec) >= 2 else None
-        row_mesh_size = math.prod(int(mesh.shape[ax]) for ax in _axes_tuple(p0))
-        tp_size = math.prod(int(mesh.shape[ax]) for ax in _axes_tuple(p1))
+    if sharding_plan is not None:
+        mesh, p0, p1, row_mesh_size, tp_size, _comp_p0, _comp_row_size = sharding_plan
         codes_c = _constrain_2d_child_sharding(
             codes_out, mesh, p0, row_mesh_size, p1, tp_size
         )
@@ -1719,7 +1732,7 @@ def gptq_conv(
 
 
 # ---------------------------------------------------------------------------
-# Stateless Soft-Rounding Primitives and Provisional Asymmetric Target
+# Stateless Soft-Rounding Primitives, Asymmetric Target, and Provisional MagR
 # ---------------------------------------------------------------------------
 
 
@@ -2086,7 +2099,7 @@ def asymmetric_weight_target(
     *,
     alpha: float = 1.0,
 ) -> Array:
-    """Provisional completing-the-square asymmetric pre-shift ``W + alpha (W G^T) H_tilde_damped^{-1}``."""
+    """Closed-form completing-the-square asymmetric pre-shift ``W + alpha (W G^T) H_tilde_damped^{-1}`` in ``float32``."""
     _check_real_floating(weight, name="weight")
     _check_real_floating(cross_cov, name="cross_cov")
     if not isinstance(h_tilde_factor, HessianFactor):
@@ -2127,6 +2140,182 @@ def asymmetric_weight_target(
         w_f32 + jnp.float32(alpha) * shift,
         w_f32,
     )
+
+
+def _moreau_l1_ball_rows(z: Array, tau: Array) -> tuple[Array, Array]:
+    """Return ``(collapse_to_zero, l1_ball_projection)`` for row-wise ``prox_{tau ||.||_inf}``.
+
+    Computes telescoping non-negative water-filling volumes
+    ``W_k = sum_{j < k} (j + 1) * (u_j - u_{j+1})`` so tied maxima have ``W_k == 0``
+    and small ``tau < 0.5 * ulp(u_0)`` suffers zero float32 cancellation against ``cumsum(u)``.
+    """
+    d_out, d_in = z.shape
+    abs_z = jnp.abs(z)
+    u = jnp.sort(abs_z, axis=-1)[:, ::-1]
+    row_l1 = jnp.sum(u, axis=-1)
+    if d_in == 1:
+        water = jnp.zeros_like(u)
+    else:
+        steps = (u[:, :-1] - u[:, 1:]) * jnp.arange(1, d_in, dtype=jnp.float32)[None, :]
+        water = jnp.concatenate(
+            [jnp.zeros((d_out, 1), dtype=jnp.float32), jnp.cumsum(steps, axis=-1)],
+            axis=-1,
+        )
+    idx_i32 = jnp.arange(d_in, dtype=jnp.int32)[None, :]
+    rho_idx = jnp.max(jnp.where(water < tau, idx_i32, jnp.int32(0)), axis=-1)
+    u_rho = jnp.take_along_axis(u, rho_idx[:, None], axis=-1)[:, 0]
+    w_rho = jnp.take_along_axis(water, rho_idx[:, None], axis=-1)[:, 0]
+    rem = (tau - w_rho) / (rho_idx.astype(jnp.float32) + jnp.float32(1.0))
+    proj_mag = jnp.clip(
+        (abs_z - u_rho[:, None]) + rem[:, None], jnp.float32(0.0), abs_z
+    )
+    collapse = row_l1 <= tau
+    proj = jnp.where(collapse[:, None], z, jnp.sign(z) * proj_mag)
+    return collapse, proj
+
+
+@functools.partial(jax.jit, static_argnames=("num_iters",))
+def _magr_kernel(
+    weight: Array,
+    h_raw: Array,
+    alpha_f32: Array,
+    ridge_f32: Array,
+    *,
+    num_iters: int,
+) -> Array:
+    orig_dtype = weight.dtype
+    d_in = weight.shape[1]
+    w0 = weight.astype(jnp.float32)
+    h_f32 = h_raw.astype(jnp.float32)
+    inputs_ok = jnp.all(jnp.isfinite(w0)) & jnp.all(jnp.isfinite(h_f32))
+
+    def _solve() -> Array:
+        idx = jnp.arange(d_in, dtype=jnp.int32)
+        h_sym = jnp.float32(0.5) * (h_f32 + h_f32.T)
+        h_reg = h_sym.at[idx, idx].add(ridge_f32)
+
+        # Non-uniform deterministic unit seed avoids constant-vector nullspaces (e.g. centered features
+        # where H @ 1 = 0), paired with ||H_reg v||_2 and max(diag(H_reg)) lower bounds.
+        seed_raw = jnp.cos(
+            jnp.arange(d_in, dtype=jnp.float32) * jnp.float32(1.61803398875)
+            + jnp.float32(0.5)
+        )
+        v0 = seed_raw / jnp.linalg.norm(seed_raw)
+
+        def _power_step(_i: Array, v: Array) -> Array:
+            hv = jnp.matmul(h_reg, v, precision=jax.lax.Precision.HIGHEST)
+            norm = jnp.linalg.norm(hv)
+            safe_norm = jnp.where(norm > jnp.float32(0.0), norm, jnp.float32(1.0))
+            return jnp.where(norm > jnp.float32(0.0), hv / safe_norm, v)
+
+        v_top = jax.lax.fori_loop(0, 15, _power_step, v0)
+        hv_top = jnp.matmul(h_reg, v_top, precision=jax.lax.Precision.HIGHEST)
+        rayleigh = jnp.sum(v_top * hv_top, dtype=jnp.float32)
+        hv_norm = jnp.linalg.norm(hv_top)
+        spectral_est = jnp.where(
+            jnp.isfinite(hv_norm), jnp.maximum(rayleigh, hv_norm), rayleigh
+        )
+        lam_max = jnp.maximum(
+            jnp.maximum(spectral_est, jnp.max(jnp.diag(h_reg))),
+            jnp.float32(1e-8),
+        )
+        eta = jnp.float32(0.95) / lam_max
+        tau = eta * alpha_f32
+
+        # Iterate on displacement dw = W_t - W_0 so sub-ULP proximal steps accumulate at full FP32 precision.
+        def _prox_step(_t: Array, dw: Array) -> Array:
+            grad = jnp.matmul(dw, h_reg, precision=jax.lax.Precision.HIGHEST)
+            d_step = dw - eta * grad
+            collapse, proj = _moreau_l1_ball_rows(w0 + d_step, tau)
+            return jnp.where(collapse[:, None], -w0, d_step - proj)
+
+        dw_final = jax.lax.fori_loop(0, num_iters, _prox_step, jnp.zeros_like(w0))
+        return w0 + dw_final
+
+    w_solved = jax.lax.cond(inputs_ok, _solve, lambda: w0)
+    w_cast = w_solved.astype(orig_dtype)
+    valid_out = (
+        inputs_ok & jnp.all(jnp.isfinite(w_solved)) & jnp.all(jnp.isfinite(w_cast))
+    )
+    return jnp.where(valid_out, w_cast, weight)
+
+
+def magr(
+    weight: Array,
+    hessian: Array | InputStats,
+    *,
+    alpha: float = 1e-4,
+    num_iters: int = 200,
+    ridge: float = 1e-4,
+) -> Array:
+    """Provisional single-leaf L-infinity weight-magnitude preprocessor (Zhang et al., NeurIPS 2024)."""
+    _check_real_floating(weight, name="weight")
+    if weight.ndim != 2 or weight.shape[0] == 0 or weight.shape[1] == 0:
+        msg = f"magr requires a non-empty 2D (d_out, d_in) weight matrix, got shape {tuple(weight.shape)}"
+        raise ValueError(msg)
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or float(alpha) < 0.0
+    ):
+        msg = f"alpha must be a non-negative finite float, got {alpha!r}"
+        raise ValueError(msg)
+    if type(num_iters) is not int or num_iters < 1:
+        msg = f"num_iters must be a positive int, got {num_iters!r}"
+        raise ValueError(msg)
+    if (
+        isinstance(ridge, bool)
+        or not isinstance(ridge, (int, float))
+        or not math.isfinite(ridge)
+        or float(ridge) < 0.0
+    ):
+        msg = f"ridge must be a non-negative finite float, got {ridge!r}"
+        raise ValueError(msg)
+
+    h_raw = hessian.hessian() if isinstance(hessian, InputStats) else hessian
+    _check_real_floating(h_raw, name="hessian")
+    d_in = weight.shape[1]
+    if h_raw.ndim != 2 or h_raw.shape != (d_in, d_in):
+        msg = f"hessian shape {tuple(h_raw.shape)} must equal ({d_in}, {d_in})"
+        raise ValueError(msg)
+
+    w_arr = jnp.asarray(weight)
+    if float(alpha) == 0.0:
+        return w_arr
+    h_arr = jnp.asarray(h_raw)
+    sharding_plan = _transient_row_sharding_spec(w_arr)
+    w_work = w_arr
+    h_work = h_arr
+    if sharding_plan is not None:
+        mesh, p0, p1, row_mesh_size, tp_size, comp_p0, _comp_row_size = sharding_plan
+        if tp_size > 1:
+            w_work = jax.lax.with_sharding_constraint(
+                w_arr,
+                jax.sharding.NamedSharding(
+                    mesh, jax.sharding.PartitionSpec(comp_p0, None)
+                ),
+            )
+        h_work = jax.lax.with_sharding_constraint(
+            h_arr,
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        )
+
+    out_work = _magr_kernel(
+        w_work,
+        h_work,
+        jnp.float32(alpha),
+        jnp.float32(ridge),
+        num_iters=num_iters,
+    )
+    if sharding_plan is not None:
+        mesh, p0, p1, row_mesh_size, tp_size, _comp_p0, _comp_row_size = sharding_plan
+        out_c = _constrain_2d_child_sharding(
+            out_work, mesh, p0, row_mesh_size, p1, tp_size
+        )
+        assert out_c is not None
+        return out_c
+    return out_work
 
 
 # ---------------------------------------------------------------------------
@@ -2829,6 +3018,7 @@ __all__ = [
     "gptq",
     "gptq_conv",
     "grid_brackets",
+    "magr",
     "quantize_plan",
     "soft_round",
     "soft_round_init",

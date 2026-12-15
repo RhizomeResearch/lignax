@@ -57,11 +57,11 @@ import-DAG test in `tests/test_export_ops.py`) and two stability tiers:
   `prepared_template`, `storage_bits`), semantic `leaf_roles`/`roles` and `partition`/`combine` masks (with
   `_lignax_frozen_stat_node` isolation), ULP-safe `clip_latent`, JIT-safe `quantizer_health(..., include_qarray=...)` /
   `quantized_codes` / `grid_flip_fraction` / `quantization_snr` / `tree_nbytes`, plus PEP 562 lazy submodules
-  `lignax.calibrate`, `lignax.ptq` (`Normative` except `Provisional` `asymmetric_weight_target`), and `lignax.allocate`.
+  `lignax.calibrate`, `lignax.ptq` (`Normative` except `Provisional` `magr`), and `lignax.allocate`.
 - **Layer 4 — Export Seam and Additive Extensions (`Provisional`):** Flat unpacked `lignax.export_ops` lowering
   boundaries (`dequantize_linear`, `quantize_dequantize_linear`, `lowering_context`) and provisional extensions for
   `Block2D`, FP8 scale dtypes (`float8_e8m0fnu`, `float8_e4m3fn`), MXFP4/MXFP8/NVFP4 scaling, `CodebookFormat` (`nf4`),
-  odd integer bit widths (`int3`, `int5`–`int7`), and `ptq.asymmetric_weight_target`.
+  odd integer bit widths (`int3`, `int5`–`int7`), and `ptq.magr`.
 
 ## Further Reading
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import json
+from pathlib import Path
 from typing import Any, cast
 
 import jax
@@ -1345,3 +1347,261 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         scoped_stats = scoped_compiled.memory_analysis()
         assert top_stats is not None and scoped_stats is not None
         assert scoped_stats.temp_size_in_bytes < top_stats.temp_size_in_bytes
+
+    def test_public_integrity_path_dtype_hooks_and_v0_1_wire_byte_identity(
+        self,
+    ) -> None:
+        # 1. Public hook exports across top-level lignax, lignax.paths, lignax.spec, and lignax.numerics
+        for submod in ("numerics", "paths", "spec", "validate_node_integrity"):
+            assert submod in lignax.__all__
+        assert lignax.validate_node_integrity is lignax.paths.validate_node_integrity
+        for path_sym in (
+            "escape_glob_path",
+            "key_path_to_str",
+            "split_unescaped_dots",
+            "validate_node_integrity",
+        ):
+            assert path_sym in lignax.paths.__all__
+        assert "normalize_float_dtype_name" in lignax.spec.__all__
+        assert lignax.spec.normalize_float_dtype_name(jnp.bfloat16) == "bfloat16"
+        assert lignax.paths.split_unescaped_dots(r"blocks.0.a\.b.weight") == (
+            "blocks",
+            "0",
+            r"a\.b",
+            "weight",
+        )
+        assert (
+            lignax.paths.key_path_to_str((jtu.GetAttrKey("blocks"), jtu.SequenceKey(0)))
+            == "blocks.0"
+        )
+
+        # 2. validate_node_integrity across all five ATOMIC_NODE_TYPES + TypeError on non-atomic / bad path
+        w = jnp.ones((4, 16), dtype=jnp.float32)
+        qa_ok = quantize(w, presets.nvfp4)
+        dq_ok = lignax.DynamicQuantizer(presets.a8_dynamic_per_token)
+        sq_ok = StaticQuantizer.from_range(
+            jnp.float32(-1.0), jnp.float32(1.0), presets.a8_static_per_tensor
+        )
+        lq_ok = LearnedQuantizer.init(presets.w4_per_channel, w)
+        fq_dq = FakeQuantized(w, dq_ok, "float32")
+        fq_sq = FakeQuantized(w, sq_ok, "float32")
+        fq_lq = FakeQuantized(w, lq_ok, "float32")
+
+        for valid_node in (qa_ok, dq_ok, sq_ok, lq_ok, fq_dq, fq_sq, fq_lq):
+            lignax.validate_node_integrity(valid_node, path="layer.node")
+
+        broken_nodes = [
+            (
+                QArray(
+                    None,
+                    qa_ok.scale,
+                    None,
+                    qa_ok.global_scale,
+                    qa_ok.encoding,
+                    "float32",
+                ),
+                "layer.node",
+                ("values",),
+            ),
+            (
+                lignax.DynamicQuantizer(None),  # ty: ignore[invalid-argument-type]
+                "layer.node",
+                ("spec",),
+            ),
+            (
+                StaticQuantizer(None, None, None, presets.a8_static_per_tensor),
+                "layer.node",
+                ("scale",),
+            ),
+            (
+                LearnedQuantizer(lq_ok.base_scale, None, None, presets.w4_per_channel),
+                "layer.node",
+                ("raw_scale",),
+            ),
+            (
+                FakeQuantized(None, dq_ok, "float32"),
+                "layer.node",
+                ("weight",),
+            ),
+            (
+                FakeQuantized(
+                    w,
+                    StaticQuantizer(None, None, None, presets.a8_static_per_tensor),
+                    "float32",
+                ),
+                "layer.node.quantizer",
+                ("scale",),
+            ),
+            (
+                QArray(
+                    qa_ok.values,
+                    qa_ok.scale,
+                    None,
+                    qa_ok.global_scale,
+                    None,  # ty: ignore[invalid-argument-type]
+                    "float32",
+                ),
+                "layer.node",
+                ("encoding",),
+            ),
+            (
+                StaticQuantizer(sq_ok.scale, None, None, None),  # ty: ignore[invalid-argument-type]
+                "layer.node",
+                ("spec",),
+            ),
+            (
+                LearnedQuantizer(lq_ok.base_scale, lq_ok.raw_scale, None, None),  # ty: ignore[invalid-argument-type]
+                "layer.node",
+                ("spec",),
+            ),
+        ]
+        for bad_node, expected_err_path, expected_fields in broken_nodes:
+            with pytest.raises(PartitionedNodeError) as exc_info:
+                lignax.validate_node_integrity(bad_node, path="layer.node")
+            assert exc_info.value.path == expected_err_path
+            assert exc_info.value.missing_fields == expected_fields
+
+        for wrong_meta_node in (
+            FakeQuantized(w, "not_a_quantizer", "float32"),
+            QArray(
+                qa_ok.values,
+                qa_ok.scale,
+                None,
+                qa_ok.global_scale,
+                "bad_enc",  # ty: ignore[invalid-argument-type]
+                "float32",
+            ),
+            lignax.DynamicQuantizer("bad_spec"),  # ty: ignore[invalid-argument-type]
+            StaticQuantizer(sq_ok.scale, None, None, "bad_spec"),  # ty: ignore[invalid-argument-type]
+            LearnedQuantizer(lq_ok.base_scale, lq_ok.raw_scale, None, "bad_spec"),  # ty: ignore[invalid-argument-type]
+        ):
+            with pytest.raises(TypeError):
+                lignax.validate_node_integrity(wrong_meta_node, path="layer.node")
+
+        for non_atomic in (
+            w,
+            {"w": w},
+            None,
+            42,
+            lignax.calibrate.Histogram.observe(w),
+            lignax.ptq.InputStats.observe(w),
+        ):
+            with pytest.raises(TypeError, match="atomic PyTree node"):
+                lignax.validate_node_integrity(non_atomic)
+        with pytest.raises(TypeError, match="path must be a str"):
+            lignax.validate_node_integrity(qa_ok, path=123)  # ty: ignore[invalid-argument-type]
+
+        # 3. Frozen v0.1.2 (commit ynzvompq) to_dict() JSON & PlanManifest fingerprint byte-identity
+        fixture_path = Path(__file__).parent / "data" / "v0_1_wire_reference.json"
+        ref = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+        def _canon(obj: Any) -> str:
+            return json.dumps(
+                obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+
+        for name, expected_json in ref["presets_to_dict_json"].items():
+            spec_obj = (
+                presets.make_nf4(32, two_level_scale=True)
+                if name == "nf4_two_level_32"
+                else getattr(presets, name)
+            )
+            assert _canon(spec_obj.to_dict()) == expected_json
+            assert QSpec.from_dict(json.loads(expected_json)) == spec_obj
+
+        custom_specs = {
+            "asym_uint8_minmax_floor_identity": QSpec(
+                encoding=Encoding(
+                    formats.get("uint8"),
+                    (ScaleLevel(lignax.Channel((-1,)), "float32", False),),
+                ),
+                range=lignax.minmax,
+                rounding="floor",
+                estimator=lignax.ste_identity,
+                eps=1e-6,
+            ),
+            "asym_uint4_learned_lsq_stochastic": QSpec(
+                encoding=Encoding(
+                    formats.get("uint4"),
+                    (ScaleLevel(Tensor((-2, -1)), "float32", False),),
+                ),
+                range=lignax.Learned(
+                    init="minmax", grad_scale="lsq", zero_init_scale=0.05
+                ),
+                rounding="stochastic",
+                estimator=lignax.ste_clipped,
+                eps=1e-5,
+            ),
+            "conv_int4_per_channel_fixed": QSpec(
+                encoding=Encoding(
+                    formats.get("int4_narrow"),
+                    (ScaleLevel(lignax.per_channel_conv2d(), "float32", True),),
+                ),
+                range=fixed,
+            ),
+        }
+        for key, expected_json in ref["custom_qspecs_to_dict_json"].items():
+            assert _canon(custom_specs[key].to_dict()) == expected_json
+            assert QSpec.from_dict(json.loads(expected_json)) == custom_specs[key]
+
+        encoding_objs = {
+            "nvfp4_2d": presets.nvfp4_2d.encoding,
+            "mxfp8": presets.mxfp8.encoding,
+            **{k: v.encoding for k, v in custom_specs.items()},
+        }
+        for key, expected_json in ref["encodings_to_dict_json"].items():
+            assert _canon(encoding_objs[key].to_dict()) == expected_json
+            assert Encoding.from_dict(json.loads(expected_json)) == encoding_objs[key]
+
+        plan = QuantPlan(
+            rules=(
+                Rule(pattern="**.bias", skip=True, allow_empty=True),
+                Rule(
+                    predicate=Or((Pattern("blocks.0.w"), Pattern("blocks.1.w"))),
+                    spec=presets.w4_per_channel,
+                ),
+                Rule(
+                    predicate=And(
+                        (
+                            MinNdim(4),
+                            MaxNdim(4),
+                            MinSize(16),
+                            Not(Pattern("skip.*")),
+                        )
+                    ),
+                    spec=custom_specs["conv_int4_per_channel_fixed"],
+                ),
+            ),
+            default=None,
+        )
+        assert _canon(plan.to_dict()) == ref["quant_plan_to_dict_json"]
+        assert QuantPlan.from_dict(json.loads(ref["quant_plan_to_dict_json"])) == plan
+
+        abstract_model = {
+            "blocks": [
+                {
+                    "w": jax.ShapeDtypeStruct((16, 32), jnp.bfloat16),
+                    "bias": jax.ShapeDtypeStruct((16,), jnp.bfloat16),
+                },
+                {
+                    "w": jax.ShapeDtypeStruct((16, 32), jnp.bfloat16),
+                    "bias": jax.ShapeDtypeStruct((16,), jnp.bfloat16),
+                },
+            ],
+            "conv": jax.ShapeDtypeStruct((8, 4, 3, 3), jnp.float32),
+            "head": jax.ShapeDtypeStruct((4, 16), jnp.bfloat16),
+        }
+        manifest = compile_plan(abstract_model, plan)
+        assert manifest.fingerprint() == ref["plan_manifest_fingerprint"]
+        manifest_pinned = PlanManifest(
+            entries=manifest.entries,
+            schema_version=manifest.schema_version,
+            lignax_version="0.1.2",
+        )
+        assert _canon(manifest_pinned.to_dict()) == ref["plan_manifest_to_dict_json"]
+        assert manifest_pinned.to_json() == ref["plan_manifest_to_json"]
+        loaded_manifest = PlanManifest.from_json(ref["plan_manifest_to_json"])
+        assert loaded_manifest.fingerprint() == ref["plan_manifest_fingerprint"]
+        verify_plan_compatibility(
+            abstract_model, manifest, checkpoint_manifest=loaded_manifest
+        )

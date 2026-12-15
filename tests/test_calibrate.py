@@ -689,3 +689,13 @@ class TestCalibrationSolversAndBridges:
         )
         with pytest.raises(ValueError, match="must not be None"):
             cp_none.to_static_quantizer(presets.a8_per_tensor)
+
+        # CalibratedParams.to_static_quantizer normalizes AbsMax / MinMax / Learned range to fixed
+        for raw_spec in (
+            presets.a8_per_tensor,
+            presets.a8_learned_per_tensor,
+            QSpec(enc_asym, spec_minmax),
+        ):
+            cal_norm = minmax(jnp.array([-2.0, 0.0, 3.0], dtype=jnp.float32), raw_spec)
+            sq_norm = cal_norm.to_static_quantizer(raw_spec)
+            assert sq_norm.spec.range == fixed

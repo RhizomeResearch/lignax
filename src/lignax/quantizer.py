@@ -23,6 +23,7 @@ from lignax.rounding import (
 )
 from lignax.spec import (
     Block,
+    Block2D,
     Channel,
     Encoding,
     Fixed,
@@ -54,15 +55,44 @@ def _validate_concrete_range_bounds(r_min: Array, r_max: Array) -> None:
 def _validate_static_scale_structure(
     encoding: Encoding,
     scale_shape: tuple[int, ...],
-    zero_point: Array | None,
-    global_scale: Array | None,
+    zero_point: Array | None = None,
+    global_scale: Array | None = None,
 ) -> None:
-    if zero_point is not None and tuple(zero_point.shape) != scale_shape:
-        msg = f"StaticQuantizer.zero_point shape {tuple(zero_point.shape)} must match scale shape {scale_shape}"
+    if not isinstance(encoding, Encoding):
+        msg = f"encoding must be an Encoding, got {type(encoding).__name__}"
         raise ValueError(msg)
-    if global_scale is not None and not all(d == 1 for d in global_scale.shape):
-        msg = f"StaticQuantizer.global_scale shape {tuple(global_scale.shape)} must have singleton dimensions"
+    if not isinstance(scale_shape, tuple) or any(
+        type(d) is not int or d < 0 for d in scale_shape
+    ):
+        msg = f"scale_shape must be a tuple of non-negative ints, got {scale_shape!r}"
         raise ValueError(msg)
+    for name, arr in (("zero_point", zero_point), ("global_scale", global_scale)):
+        if arr is not None and not hasattr(arr, "shape"):
+            msg = (
+                f"StaticQuantizer.{name} must be an array-like object with .shape, "
+                f"got {type(arr).__name__}"
+            )
+            raise TypeError(msg)
+    if zero_point is not None:
+        if encoding.scales[0].symmetric or not encoding.format.supports_zero_point:
+            msg = "zero_point must be None for symmetric encoding"
+            raise ValueError(msg)
+        if tuple(zero_point.shape) != scale_shape:
+            msg = f"StaticQuantizer.zero_point shape {tuple(zero_point.shape)} must match scale shape {scale_shape}"
+            raise ValueError(msg)
+    if global_scale is not None:
+        if len(encoding.scales) < 2:
+            msg = "global_scale must be None for single-level encoding (only valid for two-level encodings)"
+            raise ValueError(msg)
+        if not all(d == 1 for d in global_scale.shape):
+            msg = f"StaticQuantizer.global_scale shape {tuple(global_scale.shape)} must have singleton dimensions"
+            raise ValueError(msg)
+        if len(global_scale.shape) > len(scale_shape):
+            msg = (
+                f"StaticQuantizer.global_scale rank {len(global_scale.shape)} "
+                f"must not exceed scale rank {len(scale_shape)}"
+            )
+            raise ValueError(msg)
 
     gran = encoding.scales[0].granularity
     scale_to_blocked_view_shape(gran, scale_shape)
@@ -72,7 +102,16 @@ def _validate_static_scale_structure(
         if not all(d == 1 for d in scale_shape):
             msg = f"StaticQuantizer.scale shape {scale_shape} must have singleton dimensions for Tensor()"
             raise ValueError(msg)
+    elif isinstance(gran, Block2D):
+        p0 = s_ndim + gran.axes[0]
+        p1 = s_ndim + gran.axes[1]
+        if scale_shape[p0] == 0 or scale_shape[p1] == 0:
+            msg = f"StaticQuantizer.scale shape {scale_shape} must have >= 1 block along Block2D axes {gran.axes}"
+            raise ValueError(msg)
     elif isinstance(gran, (Tensor, Channel, Block)) and gran.reduce_axes is not None:
+        if isinstance(gran, Block) and scale_shape[s_ndim + gran.axis] == 0:
+            msg = f"StaticQuantizer.scale shape {scale_shape} must have >= 1 block along Block axis {gran.axis}"
+            raise ValueError(msg)
         for ax in gran.reduce_axes:
             pos = s_ndim + ax
             if pos < 0 or scale_shape[pos] != 1:
@@ -85,6 +124,15 @@ class DynamicQuantizer:
     """Stateless quantizer computing scales dynamically at each forward pass."""
 
     spec: QSpec
+
+    def _check_integrity(self, *, path: str = "") -> None:
+        if self.spec is None:
+            raise PartitionedNodeError(path, "DynamicQuantizer", ("spec",))
+        if not isinstance(self.spec, QSpec):
+            msg = (
+                f"DynamicQuantizer.spec must be a QSpec, got {type(self.spec).__name__}"
+            )
+            raise TypeError(msg)
 
     def __call__(
         self,
@@ -143,12 +191,33 @@ class StaticQuantizer:
         missing: list[str] = []
         if self.scale is None:
             missing.append("scale")
+        if self.spec is None:
+            missing.append("spec")
+            raise PartitionedNodeError(path, "StaticQuantizer", tuple(missing))
+        if not isinstance(self.spec, QSpec):
+            msg = (
+                f"StaticQuantizer.spec must be a QSpec, got {type(self.spec).__name__}"
+            )
+            raise TypeError(msg)
         if not self.spec.encoding.scales[0].symmetric and self.zero_point is None:
             missing.append("zero_point")
         if len(self.spec.encoding.scales) == 2 and self.global_scale is None:
             missing.append("global_scale")
         if missing:
             raise PartitionedNodeError(path, "StaticQuantizer", tuple(missing))
+
+    @classmethod
+    def validate_scale_structure(
+        cls,
+        encoding: Encoding,
+        scale_shape: tuple[int, ...],
+        zero_point: Array | None = None,
+        global_scale: Array | None = None,
+    ) -> None:
+        """Validate ``StaticQuantizer`` scale, zero_point, and global_scale shapes against ``encoding``."""
+        _validate_static_scale_structure(
+            encoding, scale_shape, zero_point, global_scale
+        )
 
     @classmethod
     def from_parts(
@@ -231,7 +300,7 @@ class StaticQuantizer:
                 )
                 raise ValueError(msg)
         else:
-            _validate_static_scale_structure(
+            cls.validate_scale_structure(
                 enc, tuple(scale.shape), zero_point, global_scale
             )
 
@@ -409,6 +478,14 @@ class LearnedQuantizer:
             missing.append("base_scale")
         if self.raw_scale is None:
             missing.append("raw_scale")
+        if self.spec is None:
+            missing.append("spec")
+            raise PartitionedNodeError(path, "LearnedQuantizer", tuple(missing))
+        if not isinstance(self.spec, QSpec):
+            msg = (
+                f"LearnedQuantizer.spec must be a QSpec, got {type(self.spec).__name__}"
+            )
+            raise TypeError(msg)
         if not self.spec.encoding.scales[0].symmetric and self.raw_zero_point is None:
             missing.append("raw_zero_point")
         if missing:
@@ -727,9 +804,16 @@ class FakeQuantized(_NoDirectOpsMixin):
             missing.append("quantizer")
         if missing:
             raise PartitionedNodeError(path, "FakeQuantized", tuple(missing))
-        if isinstance(self.quantizer, (StaticQuantizer, LearnedQuantizer)):
-            q_path = f"{path}.quantizer" if path else "quantizer"
-            self.quantizer._check_integrity(path=q_path)
+        if not isinstance(
+            self.quantizer, (DynamicQuantizer, StaticQuantizer, LearnedQuantizer)
+        ):
+            msg = (
+                "FakeQuantized.quantizer must be a DynamicQuantizer, StaticQuantizer, "
+                f"or LearnedQuantizer, got {type(self.quantizer).__name__}"
+            )
+            raise TypeError(msg)
+        q_path = f"{path}.quantizer" if path else "quantizer"
+        self.quantizer._check_integrity(path=q_path)
 
     def __repr__(self) -> str:
         w_info = (

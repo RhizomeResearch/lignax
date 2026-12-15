@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from lignax import allocate, calibrate, ptq
 
-from lignax import export_ops, formats, packing, presets
+from lignax import export_ops, formats, numerics, packing, paths, presets, spec
 from lignax.errors import (
     LignaxError,
     PartitionedNodeError,
@@ -49,6 +49,7 @@ from lignax.packing import (
     unpack_values_host,
     validate_codes_host,
 )
+from lignax.paths import validate_node_integrity
 from lignax.plan import (
     And,
     ManifestEntry,
@@ -187,10 +188,12 @@ __all__ = [
     "leaf_roles",
     "learned",
     "minmax",
+    "numerics",
     "pack_tree",
     "pack_values_host",
     "packing",
     "partition",
+    "paths",
     "per_channel_conv2d",
     "per_channel_linear",
     "per_token",
@@ -206,6 +209,7 @@ __all__ = [
     "resolve",
     "roles",
     "round_to",
+    "spec",
     "ste_clipped",
     "ste_identity",
     "storage_bits",
@@ -215,6 +219,7 @@ __all__ = [
     "unpack_tree",
     "unpack_values_host",
     "validate_codes_host",
+    "validate_node_integrity",
     "validate_sharding",
     "verify_plan_compatibility",
     "with_compute_dtype",

@@ -22,8 +22,9 @@ All notable changes to Lignax are documented in this file. The format follows
   - 2D left-looking static-`lax.scan` `gptq` (`GPTQDiagnostics`, `actorder`, `perm`, `dynamic_groups`, transient GSPMD
     TP column-to-row resharding) and explicit N-D Conv adapters (`fold_weight_2d`, `unfold_qarray_nd`, `gptq_conv`).
   - Stateless rectified-sigmoid soft-rounding primitives (`GridBrackets`, `grid_brackets`, `soft_round`,
-    `soft_round_init` with zero-`NaN` VJP guards), *Provisional* `asymmetric_weight_target` (`GPTAQ` drift pre-shift),
-    and bounded-HBM group-scheduled `quantize_plan` (`LeafPTQReport`, `PTQReport`).
+    `soft_round_init` with zero-`NaN` VJP guards), float32 `asymmetric_weight_target` (`QEP` / `GPTAQ` completing-the-
+    square drift pre-shift), *Provisional* single-leaf `magr` (Zhang et al., NeurIPS 2024 $\ell_\infty$ weight-magnitude
+    reduction), and bounded-HBM group-scheduled `quantize_plan` (`LeafPTQReport`, `PTQReport`).
 - **Key-agnostic mixed-precision bit allocation (`lignax.allocate`, PEP 562 lazy submodule & optional `lignax[milp]`):**
   - Versioned JSON-serializable `SensitivityTable` (`GroupSensitivity`, `CandidateScore`, `merge_groups`,
     `merge_samples`), strictly additive scorers (`score_sse`, `score_hessian_trace`, `score_fisher_diagonal`), and cost
@@ -31,10 +32,15 @@ All notable changes to Lignax are documented in this file. The format follows
   - Zero-SciPy Sinha-Zoltners `allocate_lp_hull` (exact continuous LP lower bound + full Pareto-nondominated slack
     fill), normalized lazy-SciPy `allocate_milp` (`scipy>=1.14.1` via `lignax[milp]`), `bisect_budget`, and
     `AllocationResult.to_quant_plan` (`AllocationReport`).
-- **Core spine consolidations (`lignax.numerics`, `lignax.paths`, `lignax.hygiene`, `lignax.roles`, `lignax.plan`):**
+- **Core spine consolidations (`lignax.numerics`, `lignax.quantizer`, `lignax.paths`, `lignax.hygiene`, `lignax.roles`,
+  `lignax.plan`):**
   - `numerics.scales_from_range` shared across `StaticQuantizer.from_range`, `LearnedQuantizer.from_range`, and
-    `lignax.calibrate`; `paths.escape_glob_path`; opt-in `QArray` telemetry via
-    `quantizer_health(..., include_qarray=True)`; and zero-upward-import `_lignax_frozen_stat_node` role/plan fencing.
+    `lignax.calibrate`; public `StaticQuantizer.validate_scale_structure` and `validate_node_integrity`
+    (`lignax.validate_node_integrity` & `lignax.paths.validate_node_integrity`); `paths.escape_glob_path` alongside
+    re-exported `numerics`, `paths` (`split_unescaped_dots`, `key_path_to_str`), and `spec`
+    (`normalize_float_dtype_name`) submodules; frozen `v0.1.x` `to_dict()` / `PlanManifest` JSON byte-identity pinning;
+    opt-in `QArray` telemetry via `quantizer_health(..., include_qarray=True)`; and zero-upward-import
+    `_lignax_frozen_stat_node` role/plan fencing.
 
 ### Fixed
 

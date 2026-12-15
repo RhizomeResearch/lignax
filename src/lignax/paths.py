@@ -52,6 +52,21 @@ def is_atomic_node(node: Any) -> bool:
     return isinstance(node, ATOMIC_NODE_TYPES)
 
 
+def validate_node_integrity(node: Any, *, path: str = "") -> None:
+    """Validate Whole-Node Integrity on a Layer 2 atomic PyTree node."""
+    if type(path) is not str:
+        msg = f"path must be a str, got {type(path).__name__}"
+        raise TypeError(msg)
+    if not is_atomic_node(node):
+        msg = (
+            "validate_node_integrity requires a Lignax atomic PyTree node "
+            "(QArray, FakeQuantized, DynamicQuantizer, StaticQuantizer, or LearnedQuantizer), "
+            f"got {type(node).__name__}"
+        )
+        raise TypeError(msg)
+    node._check_integrity(path=path)
+
+
 def _is_direct_leaf(node: Any) -> bool:
     return (
         node is None
@@ -349,5 +364,6 @@ __all__ = [
     "map_tree_leaves",
     "match_glob",
     "split_unescaped_dots",
+    "validate_node_integrity",
     "validate_partition_axes_arg",
 ]

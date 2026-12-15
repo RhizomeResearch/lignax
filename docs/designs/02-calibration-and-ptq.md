@@ -1,7 +1,7 @@
 # Design 02: Calibration, PTQ Solvers, and Mixed-Precision Allocation
 
 - **Author:** clementpoiret
-- **Status:** Implemented (`v0.2.0`; Meristax Wave 3 `magr` and public-hook extensions pending)
+- **Status:** Implemented (`v0.2.0`)
 - **Date:** 2026-12-14
 
 ______________________________________________________________________
@@ -149,9 +149,10 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
   explicit `OIHW` Conv adapter, transient GSPMD TP column-to-row resharding, and `QArray.compute_dtype` preserving input
   `W.dtype`) with $O(d_{\text{in}}^2)$ active workspace, stateless `grid_brackets` + `soft_round` / `soft_round_init`,
   `Normative` closed-form `asymmetric_weight_target`, `Provisional` single-leaf `magr`, publicized path/dtype/integrity
-  hooks (`paths.format_key_path`, `normalize_float_dtype_name`, `validate_node_integrity`,
-  `StaticQuantizer.validate_scale_structure`), a lazy-provider `QuantPlan` PTQ applier returning JSON `PTQReport`, and
-  opt-in `QArray` inspection in `lignax.hygiene.quantizer_health`.
+  hooks (`paths.escape_glob_path`, `paths.split_unescaped_dots`, `paths.key_path_to_str`,
+  `spec.normalize_float_dtype_name`, `validate_node_integrity`, `StaticQuantizer.validate_scale_structure`), a
+  lazy-provider `QuantPlan` PTQ applier returning JSON `PTQReport`, and opt-in `QArray` inspection in
+  `lignax.hygiene.quantizer_health`.
 - **Zero-SciPy LP-hull single-budget and normalized `lignax[milp]` multi-budget allocation:** Ship versioned JSON
   `SensitivityTable` (`schema_version=1`, string `group_id` + `members`, `"keep_float"` baseline, multi-cost dict,
   separate group-union vs. sample-average merges), strictly additive scorers (`sse`, `hessian_trace`,
@@ -268,13 +269,13 @@ flowchart TD
     L1["Tiers 0-4: errors, rounding, formats, spec, presets, numerics (scales_from_range)"]
     L15["Tier 5: export_ops"]
     L2["Tiers 6-7: packing, qarray, quantizer (StaticQuantizer.validate_scale_structure)"]
-    L3A["Tier 8: paths (escape_glob_path, split_unescaped_dots, format_key_path, validate_node_integrity)"]
+    L3A["Tier 8: paths (escape_glob_path, split_unescaped_dots, key_path_to_str, validate_node_integrity)"]
     L3B["Tier 9: plan (stat-node skip), roles (_map_tree_with_roles, leaf_roles), hygiene (opt-in QArray quantizer_health)"]
     L3C["Tier 10: lifecycle"]
     CAL["Tier 11: calibrate (Histogram, minmax, percentile, mse, estimate_scales, CalibratedParams)"]
     PTQ["Tier 12: ptq (InputStats, damped_cholesky, factor_hessian, gptq, grid_brackets, soft_round, asymmetric_weight_target, magr, quantize_plan)"]
     ALLOC["Tier 13: allocate (SensitivityTable, scorers, allocate_lp_hull, allocate_milp, bisect_budget)"]
-    INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate + normalize_float_dtype_name + validate_node_integrity)"]
+    INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate + numerics / paths / spec + validate_node_integrity)"]
     MER["Meristax Design 05: streaming collectors, SmoothQuant, RepQ-ViT, AWQ, bias_correction, AdaRound/FIMA-Q, CLoQ"]
     AUX["Auxinax Designs 01-03: zero runtime/API changes (dev cap <0.3.0)"]
 
@@ -761,15 +762,14 @@ flowchart LR
     inverts $h(V_0) \approx (x - x_{\text{lo}}) / (x_{\text{hi}} - x_{\text{lo}})$ with zero `0/0` `NaN`s in forward
     values or VJP gradients at `x_hi == x_lo`.
   - `asymmetric_weight_target(weight: Array, cross_cov: Array, h_tilde_factor: HessianFactor, *, alpha: float = 1.0) -> Array`
-    (`Normative`, promoted once reference `GPTAQ`/`QEP` parity tests pass): takes unpermuted `weight` `(d_out, d_in)`,
-    cross-covariance `cross_cov` $G = \frac{1}{N} \tilde{X}^\top (X - \tilde{X})$ `(d_in, d_in)` computed externally
-    from paired float upstream activations $X$ and quantized-upstream activations $\tilde{X}$, and
-    `h_tilde_factor = factor_hessian(H_tilde)` ($\tilde{H} = \frac{1}{N} \tilde{X}^\top \tilde{X}$), covering both `QEP`
-    ($\alpha \in (0, 1)$, Arai et al. 2025) and `GPTAQ` ($\alpha = 1.0$, Li et al. ICML 2025). Validates
-    `0.0 <= alpha <= 1.0` and matching shapes, permutes `delta = (weight @ cross_cov.T)[:, perm]` into
-    `h_tilde_factor`'s permuted basis, solves `delta_scaled = delta @ U.T @ U` (`Precision.HIGHEST`), unpermutes
-    `shift = delta_scaled[:, inv_perm]`, zeroes original-order dead columns
-    (`shift = jnp.where(h_tilde_factor.dead_mask, 0.0, shift)`), and returns
+    (`Normative`): takes unpermuted `weight` `(d_out, d_in)`, cross-covariance `cross_cov`
+    $G = \frac{1}{N} \tilde{X}^\top (X - \tilde{X})$ `(d_in, d_in)` computed externally from paired float upstream
+    activations $X$ and quantized-upstream activations $\tilde{X}$, and `h_tilde_factor = factor_hessian(H_tilde)`
+    ($\tilde{H} = \frac{1}{N} \tilde{X}^\top \tilde{X}$), covering both `QEP` ($\alpha \in (0, 1)$, Arai et al. 2025)
+    and `GPTAQ` ($\alpha = 1.0$, Li et al. ICML 2025). Validates `0.0 <= alpha <= 1.0` and matching shapes, permutes
+    `delta = (weight @ cross_cov.T)[:, perm]` into `h_tilde_factor`'s permuted basis, solves
+    `delta_scaled = delta @ U.T @ U` (`Precision.HIGHEST`), unpermutes `shift = delta_scaled[:, inv_perm]`, zeroes
+    original-order dead columns (`shift = jnp.where(h_tilde_factor.dead_mask, 0.0, shift)`), and returns
     `jnp.where(h_tilde_factor.status.converged, w_f32 + alpha * shift, w_f32)` in `float32` (no-op fallback when
     Cholesky did not converge, avoiding wrong-units `U = I` weight explosion, and preserving sub-`bfloat16` pre-shift
     precision prior to `magr` or `gptq`; callers quantizing a `bfloat16` weight pass `compute_dtype=orig_weight.dtype`
@@ -780,14 +780,17 @@ flowchart LR
     Equinox dependency, zero cross-batch optimizer state; `lignax.ptq` remains free of iterative gradient optimizer
     loops). Validates `alpha >= 0.0`, `isinstance(num_iters, int)` with `num_iters >= 1`, and `ridge >= 0.0`;
     symmetrizes $H_{\text{reg}} = \frac{1}{2}(H + H^\top) + \text{ridge} \cdot I$; estimates
-    $\lambda_{\max}(H_{\text{reg}})$ via 15-step `float32` `Precision.HIGHEST` power iteration to bound step size
+    $\lambda_{\max}(H_{\text{reg}})$ via 15-step `float32` `Precision.HIGHEST` power iteration (from a non-uniform
+    deterministic unit seed floored by $\|H_{\text{reg}} v_{\text{top}}\|_2$ and
+    $\max(\operatorname{diag}(H_{\text{reg}}))$, avoiding zero-row-sum constant-vector nullspaces) to bound step size
     $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$; minimizes
     $\frac{1}{2}\operatorname{tr}((W - W_0) H_{\text{reg}} (W - W_0)^\top) + \alpha \|W\|_\infty$ via proximal gradient
-    descent with row-wise Moreau $\ell_1$-ball projection (sorted-threshold simplex projection, zero `searchsorted`);
-    and returns unmutated `weight` (in `weight.dtype`) if `alpha == 0.0` or any input/intermediate is non-finite,
-    otherwise returning the preprocessed weight in `weight.dtype` (preserving `float32` when composed after
-    `asymmetric_weight_target` and preserving `weight.dtype` standalone). Composes directly after
-    `asymmetric_weight_target` and before `gptq` / `quantize`.
+    descent in displacement coordinates $\Delta_t = W_t - W_0$ with telescoping water-filling Moreau $\ell_1$-ball
+    projection (zero `searchsorted`, zero float32 cancellation on sub-ULP steps or tied maxima, and transient GSPMD TP
+    column-to-row resharding matching `gptq`); and returns unmutated `weight` (in `weight.dtype`) if `alpha == 0.0` or
+    any input/intermediate is non-finite, otherwise returning the preprocessed weight in `weight.dtype` (preserving
+    `float32` when composed after `asymmetric_weight_target` and preserving `weight.dtype` standalone). Composes
+    directly after `asymmetric_weight_target` and before `gptq` / `quantize`.
 
 - **Lazy-Provider `QuantPlan` PTQ Applier (`quantize_plan`) and `PTQReport`:**
 
@@ -1161,9 +1164,9 @@ ______________________________________________________________________
     `child.shape[1] % tp_size == 0`, else `None`), validates `d_in` and `(d_in // G)` divisibility directly, and
     documents replicated-`H` and `jit` boundary contracts explicitly.
 - **`Provisional` API evolution and proximal step-size stability on `magr`:**
-  - *Risk:* Closed-form `asymmetric_weight_target` is promoted to `Normative` once `GPTAQ`/`QEP` parity tests pass, but
-    proximal $\ell_\infty$ weight preprocessing (`magr`) can diverge to `NaN` if the step size exceeds
-    $1 / \lambda_{\max}(H_{\text{reg}})$ and may refine ridge/iteration defaults across `0.2.x` validation.
+  - *Risk:* Closed-form `asymmetric_weight_target` is `Normative` (verified against `GPTAQ`/`QEP` closed-form
+    equations), whereas proximal $\ell_\infty$ weight preprocessing (`magr`) can diverge to `NaN` if the step size
+    exceeds $1 / \lambda_{\max}(H_{\text{reg}})$ and may refine ridge/iteration defaults across `0.2.x` validation.
   - *Mitigation:* `magr` is isolated outside `gptq` and explicitly tagged `Provisional`, bounds
     $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$ via 15-step `Precision.HIGHEST` power iteration, and
     falls back to unmutated `weight` on any non-finite input or intermediate, keeping the `Normative` `gptq` kernel and

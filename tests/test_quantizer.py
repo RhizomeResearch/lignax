@@ -28,6 +28,7 @@ from lignax.spec import (
     Tensor,
     fixed,
     learned,
+    per_channel_conv2d,
     per_channel_linear,
 )
 
@@ -622,3 +623,102 @@ class TestQuantizerNodes:
         assert float(lq_zero.base_scale) == pytest.approx(0.51 / 255.0)
         assert lq_zero.raw_zero_point is not None
         assert float(lq_zero.raw_zero_point) == pytest.approx(128.0 / 255.0)
+
+    def test_static_quantizer_validate_scale_structure_and_dynamic_integrity(
+        self,
+    ) -> None:
+        enc_tensor_sym = presets.a8_static_per_tensor.encoding
+        enc_tensor_asym = Encoding(
+            formats.get("uint8"), (ScaleLevel(Tensor(), "float32", False),)
+        )
+        enc_chan = presets.w4_per_channel.encoding
+        enc_conv_chan = Encoding(
+            formats.get("int8"),
+            (ScaleLevel(per_channel_conv2d(), "float32", True),),
+        )
+        enc_blk = presets.mxfp4.encoding
+        enc_2lvl = presets.nvfp4.encoding
+        enc_2lvl_2d = presets.nvfp4_2d.encoding
+
+        # Valid shapes (including asymmetric & 2-level manifest-only calls with zero_point=None, global_scale=None)
+        StaticQuantizer.validate_scale_structure(enc_tensor_sym, ())
+        StaticQuantizer.validate_scale_structure(enc_tensor_sym, (1, 1))
+        StaticQuantizer.validate_scale_structure(enc_tensor_asym, ())
+        StaticQuantizer.validate_scale_structure(
+            enc_tensor_asym, (), zero_point=jnp.uint8(128)
+        )
+        StaticQuantizer.validate_scale_structure(enc_chan, (8, 1))
+        StaticQuantizer.validate_scale_structure(enc_conv_chan, (16, 1, 1, 1))
+        StaticQuantizer.validate_scale_structure(enc_blk, (8, 2))
+        StaticQuantizer.validate_scale_structure(enc_2lvl, (8, 2))
+        StaticQuantizer.validate_scale_structure(enc_2lvl_2d, (4, 2))
+        StaticQuantizer.validate_scale_structure(
+            enc_2lvl, (8, 2), global_scale=jnp.ones((1, 1), dtype=jnp.float32)
+        )
+
+        # Fail-closed errors on invalid arguments and shape mismatches
+        with pytest.raises(ValueError, match="encoding must be an Encoding"):
+            StaticQuantizer.validate_scale_structure("bad", ())  # ty: ignore[invalid-argument-type]
+        for bad_shape in ([1, 1], (-1,), (True,)):
+            with pytest.raises(ValueError, match="scale_shape"):
+                StaticQuantizer.validate_scale_structure(enc_tensor_sym, bad_shape)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(TypeError, match="zero_point"):
+            StaticQuantizer.validate_scale_structure(
+                enc_tensor_asym,
+                (),
+                zero_point="bad",  # ty: ignore[invalid-argument-type]
+            )
+        with pytest.raises(TypeError, match="global_scale"):
+            StaticQuantizer.validate_scale_structure(
+                enc_2lvl,
+                (8, 2),
+                global_scale=1.0,  # ty: ignore[invalid-argument-type]
+            )
+        with pytest.raises(ValueError, match="zero_point must be None"):
+            StaticQuantizer.validate_scale_structure(
+                enc_tensor_sym, (), zero_point=jnp.int8(0)
+            )
+        with pytest.raises(ValueError, match="zero_point shape"):
+            StaticQuantizer.validate_scale_structure(
+                enc_tensor_asym, (1, 1), zero_point=jnp.zeros((2, 1), dtype=jnp.uint8)
+            )
+        with pytest.raises(ValueError, match="global_scale must be None"):
+            StaticQuantizer.validate_scale_structure(
+                enc_tensor_sym, (), global_scale=jnp.float32(1.0)
+            )
+        with pytest.raises(ValueError, match="singleton dimensions"):
+            StaticQuantizer.validate_scale_structure(
+                enc_2lvl, (8, 2), global_scale=jnp.ones((2, 1), dtype=jnp.float32)
+            )
+        with pytest.raises(ValueError, match="global_scale rank"):
+            StaticQuantizer.validate_scale_structure(
+                enc_2lvl,
+                (8, 2),
+                global_scale=jnp.ones((1, 1, 1), dtype=jnp.float32),
+            )
+        with pytest.raises(ValueError, match="singleton dimensions for Tensor"):
+            StaticQuantizer.validate_scale_structure(enc_tensor_sym, (4, 1))
+        with pytest.raises(ValueError, match="incompatible with Channel"):
+            StaticQuantizer.validate_scale_structure(enc_chan, (4, 2))
+        with pytest.raises(ValueError, match="incompatible with Channel"):
+            StaticQuantizer.validate_scale_structure(enc_conv_chan, (16, 2, 1, 1))
+        with pytest.raises(ValueError, match=">= 1 block along Block axis"):
+            StaticQuantizer.validate_scale_structure(enc_blk, (8, 0))
+        for zero_2d_shape in ((0, 2), (4, 0), (0, 0)):
+            with pytest.raises(ValueError, match=">= 1 block along Block2D axes"):
+                StaticQuantizer.validate_scale_structure(enc_2lvl_2d, zero_2d_shape)
+
+        # DynamicQuantizer._check_integrity & FakeQuantized wrapping broken DynamicQuantizer
+        dq_ok = DynamicQuantizer(presets.a8_dynamic_per_token)
+        dq_ok._check_integrity(path="act.q")
+        dq_broken = DynamicQuantizer(None)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(PartitionedNodeError) as exc_dq:
+            dq_broken._check_integrity(path="act.q")
+        assert exc_dq.value.path == "act.q" and exc_dq.value.missing_fields == ("spec",)
+
+        fq_broken_dq = FakeQuantized(
+            jnp.ones((4, 8), dtype=jnp.float32), dq_broken, "float32"
+        )
+        with pytest.raises(PartitionedNodeError) as exc_fq:
+            fq_broken_dq._check_integrity(path="lin.w")
+        assert exc_fq.value.path == "lin.w.quantizer"

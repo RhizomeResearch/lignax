@@ -55,6 +55,7 @@ from lignax.ptq import (
     gptq,
     gptq_conv,
     grid_brackets,
+    magr,
     quantize_plan,
     soft_round,
     soft_round_init,
@@ -645,6 +646,63 @@ class TestGPTQAndConvAndSharding:
             np.asarray(q_grp_sh.dequantize(jnp.float32)),
             np.asarray(q_grp_ref.dequantize(jnp.float32)),
             atol=1e-5,
+        )
+
+        # Transient column-to-row GSPMD TP resharding on magr (zero inner-loop collectives on row-sharded work buffer)
+        h_raw = InputStats.observe(x).hessian()
+        rep_sharding = NamedSharding(mesh_1d, P())
+        h_rep = jax.device_put(h_raw, rep_sharding)
+        m_ref = np.asarray(magr(w, h_raw, alpha=1e-3, num_iters=25).astype(jnp.float32))
+        for sharding, expected_spec in (
+            (NamedSharding(mesh_1d, P("tp", None)), P("tp", None)),
+            (NamedSharding(mesh_1d, P(None, "tp")), P(None, "tp")),
+            (NamedSharding(mesh_2d, P("fsdp", "tp")), P("fsdp", "tp")),
+        ):
+            w_sh = jax.device_put(w, sharding)
+            m_sh = magr(w_sh, h_rep, alpha=1e-3, num_iters=25)
+            assert m_sh.dtype == jnp.bfloat16
+            assert isinstance(m_sh.sharding, NamedSharding)
+            assert m_sh.sharding.spec == expected_spec
+            np.testing.assert_allclose(
+                np.asarray(m_sh.astype(jnp.float32)), m_ref, atol=2e-3, rtol=1e-2
+            )
+
+        m_indiv_ref = np.asarray(
+            magr(w_indiv_out, h_raw, alpha=1e-3, num_iters=15).astype(jnp.float32)
+        )
+        m_indiv_sh = magr(
+            jax.device_put(w_indiv_out, tp_col_sharding),
+            h_rep,
+            alpha=1e-3,
+            num_iters=15,
+        )
+        assert isinstance(m_indiv_sh.sharding, NamedSharding)
+        assert m_indiv_sh.sharding.spec == P(None, "tp")
+        np.testing.assert_allclose(
+            np.asarray(m_indiv_sh.astype(jnp.float32)),
+            m_indiv_ref,
+            atol=2e-3,
+            rtol=1e-2,
+        )
+
+        w_row_sh = jax.device_put(w, NamedSharding(mesh_1d, P("tp", None)))
+        row_hlo = (
+            ptq._magr_kernel.lower(
+                w_row_sh,
+                h_rep,
+                jnp.float32(1e-3),
+                jnp.float32(1e-4),
+                num_iters=15,
+            )
+            .compile()
+            .as_text()
+        )
+        assert "all-gather" not in row_hlo
+        assert "all-to-all" not in row_hlo
+        assert "collective-permute" not in row_hlo
+        ar_lines = [ln for ln in row_hlo.splitlines() if "all-reduce(" in ln]
+        assert ar_lines and all(
+            "pred[]" in ln and "f32[" not in ln and "bf16[" not in ln for ln in ar_lines
         )
 
 
@@ -1316,3 +1374,272 @@ class TestSoftRoundingGPTAQAndQuantizePlan:
                 {"lin": st},
                 method="gptq",
             )
+
+    def test_asymmetric_weight_target_qep_gptaq_closed_form_and_f32_dtype(
+        self,
+    ) -> None:
+        assert "asymmetric_weight_target" in ptq.__all__
+        k1, k2, k3 = jax.random.split(jax.random.key(1701), 3)
+        x_fp = jax.random.normal(k1, (128, 12), dtype=jnp.float32)
+        x_tilde = 0.85 * x_fp + 0.15 * jax.random.normal(
+            k2, (128, 12), dtype=jnp.float32
+        )
+        # Column 3 is dead in x_tilde
+        x_fp = x_fp.at[:, 3].set(0.0)
+        x_tilde = x_tilde.at[:, 3].set(0.0)
+
+        w_f32 = jax.random.normal(k3, (8, 12), dtype=jnp.float32)
+        w_bf16 = w_f32.astype(jnp.bfloat16)
+        w_f16 = w_f32.astype(jnp.float16)
+        n_rows = float(x_fp.shape[0])
+        h_tilde = InputStats.observe(x_tilde).hessian()
+        g_cov = (
+            jnp.matmul(
+                x_tilde.T,
+                x_fp - x_tilde,
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            / n_rows
+        )
+
+        # Independent float64 damped reference matrix (decoupled dead column 3)
+        h64 = np.asarray(h_tilde, dtype=np.float64)
+        h64 = 0.5 * (h64 + h64.T)
+        dead64 = np.diag(h64) <= 0.0
+        active64 = ~dead64
+        lam64 = 0.01 * float(np.mean(np.diag(h64)[active64]))
+        h64_damped = np.where(active64[:, None] & active64[None, :], h64, 0.0)
+        for idx_c in range(12):
+            h64_damped[idx_c, idx_c] = (
+                (h64[idx_c, idx_c] + lam64) if active64[idx_c] else 1.0
+            )
+        h64_inv = np.linalg.inv(h64_damped)
+
+        rev_perm = jnp.arange(11, -1, -1, dtype=jnp.int32)
+        x64 = np.asarray(x_fp, dtype=np.float64)
+        xt64 = np.asarray(x_tilde, dtype=np.float64)
+        w64 = np.asarray(w_f32, dtype=np.float64)
+        w_hat = w64 + 0.1
+
+        def _j_alpha(cand: np.ndarray, a: float) -> float:
+            resid = (cand - w64) @ xt64.T - a * (w64 @ (x64 - xt64).T)
+            act_diff = (cand - w64)[:, active64]
+            return float(
+                np.sum(resid * resid) / n_rows + lam64 * np.sum(act_diff * act_diff)
+            )
+
+        for hf in (
+            factor_hessian(h_tilde, percdamp=0.01, actorder=False),
+            factor_hessian(h_tilde, percdamp=0.01, actorder=True),
+            factor_hessian(h_tilde, percdamp=0.01, perm=rev_perm),
+        ):
+            for alpha in (0.0, 0.25, 0.5, 1.0):
+                w_eff = asymmetric_weight_target(w_f32, g_cov, hf, alpha=alpha)
+                assert w_eff.dtype == jnp.float32
+                shift_ref = (w64 @ np.asarray(g_cov, dtype=np.float64).T) @ h64_inv
+                shift_ref[:, dead64] = 0.0
+                w_ref = w64 + alpha * shift_ref
+                np.testing.assert_allclose(
+                    np.asarray(w_eff, dtype=np.float64),
+                    w_ref,
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # Completing-the-square identity (QEP / GPTAQ):
+                # J_alpha(W_hat) - J_alpha(W_eff) == Tr((W_hat - W_eff) H_tilde_damped (W_hat - W_eff)^T)
+                w_eff64 = np.asarray(w_eff, dtype=np.float64)
+                dw = w_hat - w_eff64
+                quad = float(
+                    np.trace(
+                        dw[:, active64]
+                        @ h64_damped[np.ix_(active64, active64)]
+                        @ dw[:, active64].T
+                    )
+                )
+                assert _j_alpha(w_hat, alpha) - _j_alpha(
+                    w_eff64, alpha
+                ) == pytest.approx(quad, rel=1e-4, abs=1e-5)
+
+        # Narrow float inputs (bfloat16 / float16) return float32 on both converged and unconverged factors
+        hf_ok = factor_hessian(h_tilde, percdamp=0.01, actorder=True)
+        hf_bad = factor_hessian(h_tilde.at[0, 0].set(jnp.nan))
+        for w_narrow in (w_bf16, w_f16):
+            out_ok = asymmetric_weight_target(w_narrow, g_cov, hf_ok, alpha=0.5)
+            out_bad = asymmetric_weight_target(w_narrow, g_cov, hf_bad, alpha=0.5)
+            assert out_ok.dtype == jnp.float32
+            assert out_bad.dtype == jnp.float32
+            np.testing.assert_array_equal(
+                np.asarray(out_bad), np.asarray(w_narrow.astype(jnp.float32))
+            )
+
+    def test_magr_kkt_optimality_nullspace_stability_composition_and_fallbacks(
+        self,
+    ) -> None:
+        assert "magr" in ptq.__all__
+        k1, k2 = jax.random.split(jax.random.key(1702), 2)
+        x = jax.random.normal(k1, (128, 12), dtype=jnp.float32)
+        st = InputStats.observe(x)
+        h = st.hessian()
+        # Spike one entry per row to exercise L-infinity peak reduction
+        w0 = (
+            jax.random.normal(k2, (6, 12), dtype=jnp.float32)
+            .at[:, 0]
+            .add(jnp.array([3.0, -3.5, 2.5, -2.0, 4.0, -3.0], dtype=jnp.float32))
+        )
+        alpha = 0.05
+        ridge = 1e-2
+
+        w_magr = magr(w0, st, alpha=alpha, num_iters=400, ridge=ridge)
+        assert w_magr.dtype == jnp.float32
+        assert w_magr.shape == w0.shape
+
+        # InputStats and raw (even slightly asymmetric) Hessian array agree
+        w_magr_arr = magr(w0, h, alpha=alpha, num_iters=400, ridge=ridge)
+        np.testing.assert_allclose(
+            np.asarray(w_magr), np.asarray(w_magr_arr), atol=1e-6
+        )
+
+        # Row-wise L-infinity norm strictly decreases on every spiked row and objective decreases
+        h_reg = 0.5 * (
+            np.asarray(h, dtype=np.float64) + np.asarray(h, dtype=np.float64).T
+        ) + ridge * np.eye(12)
+        w0_64 = np.asarray(w0, dtype=np.float64)
+        wm_64 = np.asarray(w_magr, dtype=np.float64)
+        linf_before = np.max(np.abs(w0_64), axis=-1)
+        linf_after = np.max(np.abs(wm_64), axis=-1)
+        assert np.all(linf_after < linf_before)
+
+        def _magr_obj(w_mat: np.ndarray) -> float:
+            diff = w_mat - w0_64
+            return float(
+                0.5 * np.trace(diff @ h_reg @ diff.T)
+                + alpha * np.sum(np.max(np.abs(w_mat), axis=-1))
+            )
+
+        assert _magr_obj(wm_64) < _magr_obj(w0_64)
+
+        # KKT stationarity check for min_W 0.5 Tr((W - W0) H_reg (W - W0)^T) + alpha sum_i ||W_i||_inf:
+        # g_i = -((W* - W0) H_reg)_i / alpha must satisfy ||g_i||_1 <= 1 and <g_i, W*_i> == ||W*_i||_inf
+        dual_g = -((wm_64 - w0_64) @ h_reg) / alpha
+        for row_i in range(w0.shape[0]):
+            assert np.sum(np.abs(dual_g[row_i])) == pytest.approx(1.0, abs=2e-3)
+            assert float(np.dot(dual_g[row_i], wm_64[row_i])) == pytest.approx(
+                float(linf_after[row_i]), rel=2e-3, abs=2e-3
+            )
+
+        # Centered / zero-row-sum Hessian (H @ 1 == 0): verifies power iteration does NOT collapse on constant seed
+        x_centered = x - jnp.mean(x, axis=-1, keepdims=True)
+        h_centered = InputStats.observe(x_centered).hessian()
+        np.testing.assert_allclose(
+            np.asarray(h_centered, dtype=np.float64) @ np.ones((12,), dtype=np.float64),
+            0.0,
+            atol=1e-5,
+        )
+        w_centered = magr(w0, h_centered, alpha=0.02, num_iters=200, ridge=1e-4)
+        assert bool(jnp.all(jnp.isfinite(w_centered)))
+        assert float(jnp.max(jnp.abs(w_centered))) < float(jnp.max(jnp.abs(w0)))
+
+        # Boundary cases: d_in=1, large alpha collapsing rows to 0 (row_l1 <= tau), and zero Hessian + ridge=0
+        w_1d_col = jnp.array([[3.0], [-0.2]], dtype=jnp.float32)
+        h_1x1 = jnp.array([[2.0]], dtype=jnp.float32)
+        w_1d_out = magr(w_1d_col, h_1x1, alpha=1.0, num_iters=200, ridge=0.0)
+        # Exact scalar optimum of 0.5 * 2 * (w - w0)^2 + 1.0 * |w|: soft-threshold(w0, 0.5) -> [2.5, 0.0]
+        np.testing.assert_allclose(
+            np.asarray(w_1d_out), np.array([[2.5], [0.0]]), atol=1e-3
+        )
+
+        w_zero_h = magr(
+            w0,
+            jnp.zeros((12, 12), dtype=jnp.float32),
+            alpha=1e-4,
+            num_iters=5,
+            ridge=0.0,
+        )
+        assert bool(jnp.all(jnp.isfinite(w_zero_h)))
+
+        # Sub-ULP proximal step accumulation at default alpha=1e-4 under ill-conditioned Hessian
+        # (tau = eta * alpha = 9.5e-8 < 0.5 * ulp(2.5)) and exact L1 radius on tied bfloat16 maxima
+        w_sub = jnp.array([[2.5, 0.5, 0.2, 0.1]], dtype=jnp.float32)
+        h_ill = jnp.diag(jnp.array([1.0, 1000.0, 10.0, 10.0], dtype=jnp.float32))
+        w_sub_out = magr(w_sub, h_ill, alpha=1e-4, num_iters=200, ridge=1e-4)
+        # Exact float64 200-step proximal descent reference
+        w_sub_ref = 2.5
+        eta_ref = 0.95 / 1000.0001
+        tau_ref = eta_ref * 1e-4
+        for _ in range(200):
+            w_sub_ref = (w_sub_ref - eta_ref * 1.0001 * (w_sub_ref - 2.5)) - tau_ref
+        assert float(w_sub[0, 0] - w_sub_out[0, 0]) > 1.5e-5
+        assert float(w_sub_out[0, 0]) == pytest.approx(w_sub_ref, abs=5e-7)
+
+        z_tied = jnp.array([[2.0] * 32 + [-2.0] * 16 + [0.1] * 16], dtype=jnp.float32)
+        collapse_t, proj_t = ptq._moreau_l1_ball_rows(z_tied, jnp.float32(2.0e-7))
+        assert not bool(collapse_t[0])
+        assert float(jnp.sum(jnp.abs(proj_t))) == pytest.approx(2.0e-7, rel=1e-5)
+
+        # Dtype preservation standalone (bfloat16, float16) and float32 composition after asymmetric_weight_target
+        for dt in (jnp.bfloat16, jnp.float16, jnp.float32):
+            w_dt = w0.astype(dt)
+            out_dt = magr(w_dt, h, alpha=1e-3, num_iters=20)
+            assert out_dt.dtype == dt
+
+        w_bf16 = w0.astype(jnp.bfloat16)
+        hf_c = factor_hessian(h, actorder=True)
+        w_pre = asymmetric_weight_target(
+            w_bf16, jnp.zeros((12, 12), dtype=jnp.float32), hf_c, alpha=0.5
+        )
+        assert w_pre.dtype == jnp.float32
+        w_pre_magr = magr(w_pre, h, alpha=1e-3, num_iters=30)
+        assert w_pre_magr.dtype == jnp.float32
+        q_composed = gptq(
+            w_pre_magr, hf_c, presets.w4_per_channel, compute_dtype=w_bf16.dtype
+        )
+        assert isinstance(q_composed, QArray) and q_composed.compute_dtype == "bfloat16"
+
+        # @jax.jit parity, alpha == 0.0 exact identity, and non-finite input fallbacks
+        w_jit = jax.jit(lambda wi, hi: magr(wi, hi, alpha=alpha, num_iters=50))(w0, h)
+        np.testing.assert_allclose(
+            np.asarray(w_jit),
+            np.asarray(magr(w0, h, alpha=alpha, num_iters=50)),
+            atol=1e-6,
+        )
+
+        w_alpha0 = magr(w_bf16, h, alpha=0.0, num_iters=50)
+        assert w_alpha0.dtype == jnp.bfloat16
+        np.testing.assert_array_equal(np.asarray(w_alpha0), np.asarray(w_bf16))
+
+        w_bad = w_bf16.at[0, 0].set(jnp.nan)
+        out_bad_w = jax.jit(lambda wi, hi: magr(wi, hi, alpha=1e-2, num_iters=10))(
+            w_bad, h
+        )
+        assert out_bad_w.dtype == jnp.bfloat16
+        assert bool(jnp.isnan(out_bad_w[0, 0]))
+        np.testing.assert_array_equal(np.asarray(out_bad_w[1:]), np.asarray(w_bf16[1:]))
+
+        h_bad = h.at[1, 1].set(jnp.inf)
+        out_bad_h = jax.jit(lambda wi, hi: magr(wi, hi, alpha=1e-2, num_iters=10))(
+            w_bf16, h_bad
+        )
+        assert out_bad_h.dtype == jnp.bfloat16
+        np.testing.assert_array_equal(np.asarray(out_bad_h), np.asarray(w_bf16))
+
+        # Fail-closed validation errors
+        with pytest.raises(TypeError, match="real floating dtype"):
+            magr(jnp.ones((4, 12), dtype=jnp.int32), h)
+        with pytest.raises(ValueError, match="2D"):
+            magr(jnp.ones((12,), dtype=jnp.float32), h)
+        with pytest.raises(ValueError, match="2D"):
+            magr(jnp.zeros((0, 12), dtype=jnp.float32), h)
+        with pytest.raises(TypeError, match="real floating dtype"):
+            magr(w0, jnp.ones((12, 12), dtype=jnp.int32))
+        with pytest.raises(ValueError, match="hessian shape"):
+            magr(w0, jnp.eye(8, dtype=jnp.float32))
+        for bad_alpha in (-1e-4, float("nan"), True):
+            with pytest.raises(ValueError, match="alpha"):
+                magr(w0, h, alpha=bad_alpha)
+        for bad_iters in (0, -5, True, 10.5):
+            with pytest.raises(ValueError, match="num_iters"):
+                magr(w0, h, num_iters=bad_iters)  # ty: ignore[invalid-argument-type]
+        for bad_ridge in (-1e-4, float("inf"), False):
+            with pytest.raises(ValueError, match="ridge"):
+                magr(w0, h, ridge=bad_ridge)

@@ -50,6 +50,8 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   - `CustomRangeEstimator` *(Protocol)* — Custom estimator implementing `estimate(x_f32, encoding, eps)`.
 - `QSpec(encoding, range, rounding="nearest", estimator=ste_clipped, eps=1e-7)` — Runtime quantization policy.
   - `.to_dict() -> dict` / `QSpec.from_dict(d) -> QSpec`.
+- `spec.normalize_float_dtype_name(dtype) -> str` — Validate and normalize a real floating dtype (`"float32"`,
+  `"bfloat16"`, `"float16"`, or `"float64"` when enabled) to its canonical name.
 
 ## Presets (`lignax.presets`)
 
@@ -111,6 +113,7 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `StaticQuantizer` — Frozen calibrated quantizer (`scale`, optional `zero_point`/`global_scale`, static `spec`).
   - `StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None) -> StaticQuantizer`
   - `StaticQuantizer.from_range(r_min, r_max, spec) -> StaticQuantizer`
+  - `StaticQuantizer.validate_scale_structure(encoding, scale_shape, zero_point=None, global_scale=None) -> None`
 - `LearnedQuantizer` — Trainable LSQ/LSQ+ quantizer (`base_scale`, `raw_scale`, optional `raw_zero_point`, static
   `spec`).
   - `LearnedQuantizer.init(spec, example) -> LearnedQuantizer`
@@ -118,6 +121,9 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   - `.scale(*, n_group=None) -> Array`, `.zero_point(*, n_group=None) -> Array | None`
 - `FakeQuantized(weight, quantizer, compute_dtype=...)` — QAT PyTree node pairing a latent master weight with a
   quantizer and compute dtype.
+- `validate_node_integrity(node, *, path="") -> None` *(also `lignax.paths.validate_node_integrity`)* — Validate
+  Whole-Node Integrity across `QArray`, `StaticQuantizer`, `DynamicQuantizer`, `LearnedQuantizer`, and `FakeQuantized`
+  (raising `PartitionedNodeError` on missing children and `TypeError` on non-atomic objects).
 
 ## Plans, Predicates, and Manifests
 
@@ -140,6 +146,8 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   leaf.
 - `paths.escape_glob_path(path) -> str` — Escape glob metacharacters (`*`, `?`, `[`) within each canonical path segment
   while keeping metacharacter-free paths unchanged for $O(1)$ `Or` lookup.
+- `paths.split_unescaped_dots(text) -> tuple[str, ...]` — Split a canonical dot-path only on unescaped `.` separators.
+- `paths.key_path_to_str(key_path) -> str` — Encode a JAX `KeyPath` tuple into Lignax's canonical escaped dot-path.
 
 ## Lifecycle and Templates
 
@@ -250,8 +258,11 @@ Loaded lazily via PEP 562 (`lignax.ptq` or `from lignax import ptq`).
   `ptq.soft_round(v_param, brackets, *, gamma=-0.1, zeta=1.1) -> Array`, and
   `ptq.soft_round_init(x, brackets, *, gamma=-0.1, zeta=1.1, eps=1e-6) -> Array` — Stateless rectified-sigmoid
   soft-rounding primitives with zero-`NaN` VJP guards.
-- `ptq.asymmetric_weight_target(weight, cross_cov, h_tilde_factor, *, alpha=1.0) -> Array` *(Provisional)* — Closed-form
-  asymmetric upstream-drift pre-shift ($W + \alpha (W G^\top) \tilde{H}_{\text{damped}}^{-1}$).
+- `ptq.asymmetric_weight_target(weight, cross_cov, h_tilde_factor, *, alpha=1.0) -> Array` — Closed-form float32
+  asymmetric upstream-drift pre-shift ($W + \alpha (W G^\top) \tilde{H}_{\text{damped}}^{-1}$) for `QEP`
+  ($\alpha \in (0, 1)$) and `GPTAQ` ($\alpha = 1.0$).
+- `ptq.magr(weight, hessian, *, alpha=1e-4, num_iters=200, ridge=1e-4) -> Array` *(Provisional)* — Single-leaf proximal
+  $\ell_\infty$ weight-magnitude preprocessor (Zhang et al., NeurIPS 2024).
 - `ptq.LeafPTQReport`, `ptq.PTQReport`, and
   `ptq.quantize_plan(model, plan_or_manifest, stats=None, *, stats_groups=None, method="gptq", conv_out_axis=None, on_missing_stats="error", allow_unused_stats=False, compute_dtype=None, on_leaf=None, **solver_kwargs) -> tuple[Any, PTQReport]`
   — Bounded-HBM group-factored PTQ plan applier with JSON-serializable provenance reports.

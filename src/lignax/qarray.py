@@ -60,6 +60,12 @@ class QArray(_NoDirectOpsMixin):
             missing.append("values")
         if self.scale is None:
             missing.append("scale")
+        if self.encoding is None:
+            missing.append("encoding")
+            raise PartitionedNodeError(path, "QArray", tuple(missing))
+        if not isinstance(self.encoding, Encoding):
+            msg = f"QArray.encoding must be an Encoding, got {type(self.encoding).__name__}"
+            raise TypeError(msg)
         if not self.encoding.scales[0].symmetric and self.zero_point is None:
             missing.append("zero_point")
         if len(self.encoding.scales) == 2 and self.global_scale is None:

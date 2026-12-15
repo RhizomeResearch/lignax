@@ -236,25 +236,27 @@ q_model, ptq_report = ptq.quantize_plan(
 print(ptq_report)  # JSON-serializable via ptq_report.to_json()
 ```
 
-Under GSPMD multi-GPU Tensor Parallelism, `gptq` executes row-sharded `P("tp", None)` weights with zero inner-loop
-collectives and automatically reshards eager column-sharded `P(None, "tp")` or 2D `P("fsdp", "tp")` weights transiently
-to row-sharded layout during the solve before restoring per-child divisible output shardings.
+Under GSPMD multi-GPU Tensor Parallelism, `gptq` and `magr` execute row-sharded `P("tp", None)` weights with zero
+inner-loop collectives and automatically reshard eager column-sharded `P(None, "tp")` or 2D `P("fsdp", "tp")` weights
+transiently to row-sharded layout during the solve before restoring output shardings.
 
-### Researcher Building Blocks: Soft-Rounding (`AdaRound`) and `GPTAQ`
+### Researcher Building Blocks: Soft-Rounding (`AdaRound`), `QEP` / `GPTAQ`, and `MagR`
 
-`lignax.ptq` exposes stateless primitives for external block-reconstruction loops (Nagel et al., ICML 2020) and
-asymmetric upstream-drift compensation (Li et al., ICML 2025 `GPTAQ`, *Provisional*):
+`lignax.ptq` exposes stateless primitives for external block-reconstruction loops (Nagel et al., ICML 2020), asymmetric
+upstream-drift compensation (Arai et al., 2025 `QEP`; Li et al., ICML 2025 `GPTAQ`), and single-leaf proximal
+$\ell_\infty$ weight-magnitude preprocessing (Zhang et al., NeurIPS 2024 `MagR`, *Provisional*):
 
 ```python
 # 1. Stateless rectified-sigmoid soft rounding (zero-NaN VJP at saturated outliers)
 brackets = ptq.grid_brackets(w_q, lignax.presets.w4_per_channel)
 v_param = ptq.soft_round_init(w_q, brackets)
-w_soft = ptq.soft_round(v_param, brackets)  # plug into an external Optax/Auxinax block loss
+w_soft = ptq.soft_round(v_param, brackets)  # plug into an external block-reconstruction loss
 
-# 2. Asymmetric pre-shift compensating upstream quantization drift (X_tilde vs float X)
+# 2. Asymmetric pre-shift (float32) + optional MagR preprocessing before GPTQ
 # G = (X_tilde^T @ (X - X_tilde)) / N, H_tilde = (X_tilde^T @ X_tilde) / N
 h_tilde_factor = ptq.factor_hessian(h_tilde, actorder=True)
-w_target = ptq.asymmetric_weight_target(w_q, cross_cov_g, h_tilde_factor)
+w_target = ptq.asymmetric_weight_target(w_q, cross_cov_g, h_tilde_factor, alpha=1.0)
+w_target = ptq.magr(w_target, h_tilde, alpha=1e-4)
 q_gptaq = ptq.gptq(
     w_target,
     h_tilde_factor,
