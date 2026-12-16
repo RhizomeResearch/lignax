@@ -173,6 +173,10 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
     eager GSPMD weights sharded along axis `-1` (`P(None, "tp")` or `P("fsdp", "tp")`), `gptq` transiently reshards the
     active layer to row-sharded `P(row_axes, None)` for zero-collective inner scans, then constrains both axes of every
     output `QArray` child individually by divisibility (`axis 0` by `row_mesh_size`, `axis 1` by `tp_size`).
+  - The compiled `gptq` kernel returns sub-byte codes and zero points in whole bytes (`_BYTE_DTYPES`), and `gptq`
+    converts them to `native_dtype` afterwards. On CUDA, XLA cannot compile a `lax.scan` that stacks slices ending
+    inside a byte (odd row counts at 4 bits), and before `jaxlib 0.12.1` it packs `int2` wrongly when it fuses the
+    conversion with a reduction (`jax.jit(lambda v: (jnp.rint(v).astype("int2"), v.sum()))`).
   - `grid_brackets` returns `(q_lo, q_hi)` as `float32` unscaled values in scaled grid space: `IntFormat` collapses both
     negative (`v + zp <= qmin -> (qmin, qmin)`) and positive saturated outliers; `FloatFormat` uses floor/negated-floor;
     `CodebookFormat` reuses register binary search clamped at `(levels[0], levels[0])` and `(levels[-1], levels[-1])` so

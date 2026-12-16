@@ -809,6 +809,22 @@ calibrate._register_simple_pytree(
 )
 
 
+# XLA cannot compile a ``lax.scan`` on CUDA if the slices it stacks end inside a byte, so
+# sub-byte codes leave the GPTQ kernel in these dtypes, which represent all their values.
+_BYTE_DTYPES: dict[str, str] = {
+    "int2": "int8",
+    "uint2": "uint8",
+    "int4": "int8",
+    "uint4": "uint8",
+    "float4_e2m1fn": "float8_e4m3fn",
+}
+
+
+def _to_whole_bytes(codes: Array) -> Array:
+    """Widen sub-byte codes so that every slice of them ends at a byte."""
+    return codes.astype(_BYTE_DTYPES.get(codes.dtype.name, codes.dtype))
+
+
 def _quantize_single_col(
     w_col: Array,
     s_col: Array,
@@ -817,7 +833,10 @@ def _quantize_single_col(
     fmt: formats.Format,
     is_valid_col: Array,
 ) -> tuple[Array, Array, Array]:
-    """Quantize one ``(d_out,)`` float32 column using Layer 1 primitives, counting pre-encode non-finites."""
+    """Quantize one ``(d_out,)`` float32 column using Layer 1 primitives, counting pre-encode non-finites.
+
+    The codes take whole bytes, because callers stack them in ``lax.scan``.
+    """
     if s_col.dtype == _E8M0_DTYPE:
         _is_min, s_hi, pre_mul, post_mul = numerics._decode_e8m0_scale_parts(s_col)
         v_col = (w_col * pre_mul) / s_hi
@@ -860,7 +879,7 @@ def _quantize_single_col(
     nonfinite_cnt = jnp.where(
         is_valid_col, jnp.sum(bad_elems.astype(jnp.int32)), jnp.int32(0)
     )
-    return codes_col, w_hat_col, nonfinite_cnt
+    return _to_whole_bytes(codes_col), w_hat_col, nonfinite_cnt
 
 
 def _damped_hessian_loss_from_u(
@@ -1086,7 +1105,8 @@ def _gptq_2d_kernel(
                 (w_blk_after_g, nf_after_g), (q_sub, err_sub) = jax.lax.scan(
                     _sub_col, (w_blk_g, nf_g), (ms, u_d_sub, u_r_sub)
                 )
-                return (w_blk_after_g, nf_after_g), (q_sub, err_sub, s_g, zp_g)
+                zp_out_g = None if zp_g is None else _to_whole_bytes(zp_g)
+                return (w_blk_after_g, nf_after_g), (q_sub, err_sub, s_g, zp_out_g)
 
             (_w_end, nf_blk_end), (q_grps, err_grps, s_grps, zp_grps) = jax.lax.scan(
                 _grp_step, (w_blk0, nf_acc), g_indices
@@ -1125,7 +1145,7 @@ def _gptq_2d_kernel(
 
     # Compute damped Hessian losses directly from U without storing raw H.
     w_hat_gptq = numerics.dequantize(
-        codes_out,
+        codes_out.astype(fmt.native_dtype),
         scale_out,
         zp_out,
         encoding=encoding,
@@ -1482,6 +1502,10 @@ def gptq(
         is_permuted=is_permuted,
         return_info=return_info,
     )
+    # Outside of the kernel: XLA can pack 2-bit codes wrongly on CUDA if it fuses this
+    # conversion with the computation of the losses.
+    codes_out = codes_out.astype(enc.format.native_dtype)
+    zp_out = None if zp_out is None else zp_out.astype(enc.format.native_dtype)
 
     if sharding_plan is not None:
         mesh, p0, p1, row_mesh_size, tp_size, _comp_p0, _comp_row_size = sharding_plan

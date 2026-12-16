@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
@@ -490,6 +491,40 @@ class TestGPTQAndConvAndSharding:
             )
         with pytest.raises(ValueError, match="divisible by Block.size"):
             gptq(w, stats, spec_blk_sym, dynamic_groups=True, block_size=4)
+
+    @pytest.mark.parametrize("dynamic_groups", [False, True])
+    @pytest.mark.parametrize(
+        "name", ["int2", "int4_narrow", "uint4", "nf4", "fp4_e2m1fn"]
+    )
+    def test_gptq_scans_stack_whole_bytes(
+        self, name: str, dynamic_groups: bool
+    ) -> None:
+        """CUDA cannot compile scans that stack slices ending inside a byte."""
+        fmt = formats.get(name)
+        symmetric = name != "uint4"
+        spec = QSpec(
+            Encoding(fmt, (ScaleLevel(Block(-1, 8), "float32", symmetric),)),
+            absmax if symmetric else spec_minmax,
+        )
+
+        def _scan_outputs(jaxpr: Any) -> list[Any]:
+            outputs = []
+            for eqn in jaxpr.eqns:
+                if eqn.primitive.name == "scan":
+                    outputs += [var for var in eqn.outvars if var.aval.ndim > 1]
+                for inner in jax.extend.core.jaxprs_in_params(eqn.params):
+                    outputs += _scan_outputs(inner)
+            return outputs
+
+        closed = jax.make_jaxpr(
+            lambda w, h: (
+                gptq(w, h, spec, block_size=16, dynamic_groups=dynamic_groups).values
+            )
+        )(jnp.ones((3, 32)), jnp.eye(32))
+        stacked = {var.aval.dtype.name for var in _scan_outputs(closed.jaxpr)}
+        assert stacked & {"int8", "uint8", "float8_e4m3fn"}
+        assert not stacked & {"int2", "int4", "uint4", "float4_e2m1fn"}
+        assert closed.jaxpr.outvars[0].aval.dtype == jnp.dtype(fmt.native_dtype)
 
     def test_gptq_conv_folding_equivalence_and_rejections(self) -> None:
         w_conv = jax.random.normal(jax.random.key(90), (8, 4, 3, 3), dtype=jnp.float32)
