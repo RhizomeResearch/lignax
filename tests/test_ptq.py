@@ -1283,8 +1283,9 @@ class TestSoftRoundingGPTAQAndQuantizePlan:
                     w_i, g_i, hf_i, alpha=0.5
                 )
             )(w, g_cov, hf_a)
+            # Compiled and eager triangular solves round differently in float32.
             np.testing.assert_allclose(
-                np.asarray(jit_shift), np.asarray(ref_shift), atol=1e-6
+                np.asarray(jit_shift), np.asarray(ref_shift), atol=1e-5
             )
 
         hf_true = factor_hessian(st.hessian(), actorder=True)
