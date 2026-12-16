@@ -66,8 +66,8 @@ BF16/FP32 float weights, it composes directly with `auxinax`'s `bf16+int8` split
 | `ShardAxes`                                                                                  | `lignax.compute`                                                     | `Normative`   | Canonical 4-role manual `shard_map` axis descriptor (`batch`, `lhs_free`, `rhs_free`, `contract`) with `data_parallel`, `column_parallel`, and `row_parallel` convenience constructors for `compute.linear`.                                                                                              |
 | `capabilities` / `Capabilities` / `explain_policy` / `PolicyExplanation` / `GemmExplanation` | `lignax.compute`                                                     | `Normative`   | Lazy, memoized hardware capability probe (pure host metadata plus per-lowering CUDA GEMM HLO probes via `jax.ensure_compile_time_eval`, never called on default `require_hardware=False` traces) and pure-Python static explainer accepting shapes, `Array`s, `ShapeDtypeStruct`s, or unpacked `QArray`s. |
 | `ComputeCompatibilityError`                                                                  | `lignax.errors`                                                      | `Normative`   | Structured `(LignaxError, ValueError)` subclass carrying `backend`, `gemm`, and `reason` attributes for fail-closed recipe/hardware incompatibility reporting.                                                                                                                                            |
-| `presets.{fp8_tensorwise, fp8_rowwise, mxfp8, nvfp4}`                                        | `lignax.compute.presets`                                             | `Normative`   | Published FP8, MXFP8, and NVIDIA NVFP4 (`arXiv:2509.25149`) training recipes targeting hardware-native kernels (FP8 on Ada/Hopper/Blackwell pending Open Question 2 rowwise fusion check; MXFP8 and NVFP4 on Blackwell).                                                                                  |
-| `presets.mxfp4`                                                                              | `lignax.compute.presets`                                             | `Provisional` | Experimental OCP MXFP4 training recipe (`QSpecQuantizer` over `lignax.presets.mxfp4` with E8M0-ceil, `rht=None`), `Provisional` pending Blackwell cuDNN coverage verification (Open Question 1).                                                                                                          |
+| `presets.{fp8_tensorwise, fp8_rowwise, mxfp8, nvfp4}`                                        | `lignax.compute.presets`                                             | `Normative`   | Published FP8, MXFP8, and NVIDIA NVFP4 (`arXiv:2509.25149`) training recipes targeting hardware-native kernels (FP8 on Ada/Hopper/Blackwell; MXFP8 and NVFP4 on Blackwell).                                                                                                                               |
+| `presets.mxfp4`                                                                              | `lignax.compute.presets`                                             | `Provisional` | Experimental OCP MXFP4 training recipe (`QSpecQuantizer` over `lignax.presets.mxfp4` with E8M0-ceil, `rht=None`), `Provisional`; native on Blackwell from `jax 0.12.1` (Technical Plan §5).                                                                                                               |
 | `presets.{nvfp4_four_over_six, nvfp4_quartet_ii}`                                            | `lignax.compute.presets`                                             | `Provisional` | Experimental Four-Over-Six (`arXiv:2512.02010`) and Quartet II `MS-EDEN` (`arXiv:2601.22813`) NVFP4 recipes built on `FourOverSixQuantizer`, `MsEdenQuantizer`, and `RHTConfig`.                                                                                                                          |
 | `AbsMax(e8m0_rounding=...)`                                                                  | `lignax.spec` / `numerics`                                           | `Normative`   | Shared Layer-1 Denormals-Are-Zero / Flush-To-Zero (DAZ/FTZ)-safe bitwise E8M0 `"floor"`/`"ceil"` rounding (defaulting storage to OCP MX v1.0 `"floor"`, compute presets to `"ceil"`), paired with internal Tier-1 Threefry-2x32-12 stochastic bit generation (`rounding._stochastic_bits_u32`).           |
 | `QuantizedLinear`, `_call_batched` wiring, `config.json["quantization"]["compute"]`          | `meristax` Design `06` (`06-low-precision-compute.md`, sibling repo) | Consumer      | Equinox linear compute wrapper, selective high-precision layer placement (embeddings, norms, attention, heads, sensitive blocks), checkpoint persistence, and the standalone delayed-scaling GPU benchmark.                                                                                               |
@@ -97,7 +97,7 @@ FP8 and block-scaled FP4/MXFP8 training and inference across `lignax` and `meris
    - Standard Vision Transformers (`DINOv2`, `DINOv3`, `SigLIP`, `SAM3`) use prime or odd token counts (`197`, `201`,
      `257`, `577`), so `wgrad`'s contracting axis $M = B \cdot T$ routinely fails `16`/`32`/`128` block, Hadamard, and
      hardware alignment divisibility; meanwhile Equinox's default nested `jax.vmap` collapses linear calls to 1D vectors
-     (`M = 1`), breaking block-scaled `wgrad` and degrading native Tensor Core GEMMs to GEMVs.
+     (`M = 1`), so `wgrad` becomes one outer product per token and loses its native FP8 or block-scaled GEMM.
    - Naively differentiating with respect to frozen `QArray`s raises a `TypeError` on integer codes (`int4`/`int8`) and
      silently returns `NaN` cotangents for `float8_e8m0fnu` scales (which have no zero codepoint: `0x00 = 2^-127`,
      `0xFF = NaN`), materializing a dequantized BF16 copy in VJP residuals wastes QLoRA HBM, and calling
@@ -218,16 +218,17 @@ FP8 and block-scaled FP4/MXFP8 training and inference across `lignax` and `meris
   \+ `jax.value_and_grad` on a fresh process with no manual `capabilities()` warm-up.
 - **Then:**
   - All three GEMMs (`fprop`, `grad_lhs` / `dgrad`, `grad_rhs` / `wgrad`) canonicalize to `(B_flat, Free, Contracting)`,
-    zero-padding `wgrad`'s non-divisible contracting axis `M = 1576` (`1584` for `xla_fp8`, `1600` for `scaled_matmul`,
-    exact on the unquantized inner product; free-axis `M = 1576` alignment behavior is verified under Open Question 2).
+    zero-padding `wgrad`'s non-divisible contracting axis `M = 1576` (`1584` for `xla_fp8`, `1600` for `scaled_matmul`;
+    a Meristax layer passes the `T = 197` tokens of one image, padded to `208` or `224`; exact on the unquantized inner
+    product), while free axes need no padding by the caller (Technical Plan §5).
   - Under `nvfp4`, `wgrad` applies BF16 Tensor Core `16x16` RHT with bit-identical sign vectors across contracting
     shards and applies Threefry-2x32-12 SR to `dY` in `dgrad`/`wgrad` (RTN on `X`/`W` per `arXiv:2509.25149`) with
     bounded per-layer temporary HBM; default `require_hardware=False` traces compile zero hardware probes, while
     `require_hardware=True` lazily probes only the active lowering via `jax.ensure_compile_time_eval()` without raising
     `RuntimeError` inside `@jax.jit`.
-  - Compiled HLO emits native FP8 (`cublasLt`, pending Open Question 2 for `fp8_rowwise`) or Blackwell `scaled_matmul`
-    custom calls on their target architectures with zero fallback to `"emulated"`, and VJP residuals keep 0-extra-byte
-    `W` references (FSDP-safe, while `fp8_tensorwise` halves activation residual HBM via `x_q`).
+  - Compiled HLO emits native FP8 (`cublasLt`) or Blackwell `scaled_matmul` custom calls on their target architectures
+    with zero fallback to `"emulated"`, and VJP residuals keep 0-extra-byte `W` references (FSDP-safe, while
+    `fp8_tensorwise` halves activation residual HBM via `x_q`).
   - 1-device vs. 4-device GSPMD gradients match within `rtol=1e-3, atol=1e-3` (with `AxisType.Explicit` wrapped via
     `jax.sharding.auto_axes`); 4-device manual `shard_map` matches 1-device on shard-exact deterministic recipes while
     preserving replica bit-identity, cross-rank RHT sign identity, and unbiased Monte Carlo expectation under
@@ -538,15 +539,15 @@ Microscaling presets derive their `QSpec`s via `dataclasses.replace` on
 (`rhs_fwd`), while `nvfp4_quartet_ii` applies `MsEdenQuantizer` + `RHTConfig(128)` to both operands of `grad_lhs` and
 `grad_rhs` per `arXiv:2601.22813`.
 
-| Preset (`lignax.compute.presets`)               | Tier          | `fprop` (`lhs_fwd`, `rhs_fwd`, `rht`)                                                                        | `grad_lhs` / `dgrad` (`dY`, `rhs_fwd`, `rht`)                                                                   | `grad_rhs` / `wgrad` (`dY`, `lhs_fwd`, `rht`)                                                              | Native Lowering                               |
-| :---------------------------------------------- | :------------ | :----------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- | :-------------------------------------------- |
-| `fp8_tensorwise` (`arXiv:2209.05433`)           | `Normative`   | `fp8_e4m3fn` `Tensor()` RTN, `fp8_e4m3fn` `Tensor()` RTN, `None`                                             | `fp8_e5m2` `Tensor()` RTN, `fp8_e4m3fn` `Tensor()` RTN, `None`                                                  | `fp8_e5m2` `Tensor()` RTN, `fp8_e4m3fn` `Tensor()` RTN, `None`                                             | `xla_fp8` (Ada/Hopper/Blackwell)              |
-| `fp8_rowwise` (TorchAO)                         | `Normative`   | `fp8_e4m3fn` `Channel((-1,))` RTN, `fp8_e4m3fn` `Channel((-1,))` RTN, `None`                                 | `fp8_e4m3fn` `Channel((-1,))` RTN, `fp8_e4m3fn` `Channel((-1,))` RTN, `None`                                    | `fp8_e4m3fn` `Channel((-1,))` RTN, `fp8_e4m3fn` `Channel((-1,))` RTN, `None`                               | `xla_fp8` (outer-axis FP32 epilogue; Open Q2) |
-| `mxfp8` (OCP MX / Transformer Engine / TorchAO) | `Normative`   | `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `fp8_e5m2` `Block(-1, 32)` E8M0-ceil RTN, `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `None`                    | `fp8_e5m2` `Block(-1, 32)` E8M0-ceil RTN, `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `scaled_matmul` (Blackwell)                   |
-| `nvfp4` (NVIDIA `arXiv:2509.25149`)             | `Normative`   | `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 RTN, `fp4_e2m1fn` `Block2D((-2, -1), (16, 16))` E4M3+FP32 RTN, `None` | `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 **SR**, `fp4_e2m1fn` `Block2D((-2, -1), (16, 16))` E4M3+FP32 RTN, `None` | `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 **SR**, `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 RTN, `RHTConfig(16)` | `scaled_matmul` (Blackwell)                   |
-| `mxfp4` (OCP MXFP4)                             | `Provisional` | `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil **SR**, `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil **SR**, `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `None`          | `scaled_matmul` (Blackwell; probe Open Q1)    |
-| `nvfp4_four_over_six` (`arXiv:2512.02010`)      | `Provisional` | `FourOverSixQuantizer` `Block(-1, 16)` RTN, `FourOverSixQuantizer` `Block2D((-2, -1), (16, 16))` RTN, `None` | `FourOverSixQuantizer` `Block(-1, 16)` **SR**, `FourOverSixQuantizer` `Block2D((-2, -1), (16, 16))` RTN, `None` | `FourOverSixQuantizer` `Block(-1, 16)` **SR**, `FourOverSixQuantizer` `Block(-1, 16)` RTN, `RHTConfig(16)` | `scaled_matmul` (Blackwell)                   |
-| `nvfp4_quartet_ii` (`arXiv:2601.22813`)         | `Provisional` | `FourOverSixQuantizer` `Block(-1, 16)` RTN, `FourOverSixQuantizer` `Block(-1, 16)` RTN, `None`               | `MsEdenQuantizer(16, 128)`, `MsEdenQuantizer(16, 128)`, `RHTConfig(128)`                                        | `MsEdenQuantizer(16, 128)`, `MsEdenQuantizer(16, 128)`, `RHTConfig(128)`                                   | `scaled_matmul` (Blackwell)                   |
+| Preset (`lignax.compute.presets`)               | Tier          | `fprop` (`lhs_fwd`, `rhs_fwd`, `rht`)                                                                        | `grad_lhs` / `dgrad` (`dY`, `rhs_fwd`, `rht`)                                                                   | `grad_rhs` / `wgrad` (`dY`, `lhs_fwd`, `rht`)                                                              | Native Lowering                            |
+| :---------------------------------------------- | :------------ | :----------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- | :----------------------------------------- |
+| `fp8_tensorwise` (`arXiv:2209.05433`)           | `Normative`   | `fp8_e4m3fn` `Tensor()` RTN, `fp8_e4m3fn` `Tensor()` RTN, `None`                                             | `fp8_e5m2` `Tensor()` RTN, `fp8_e4m3fn` `Tensor()` RTN, `None`                                                  | `fp8_e5m2` `Tensor()` RTN, `fp8_e4m3fn` `Tensor()` RTN, `None`                                             | `xla_fp8` (Ada/Hopper/Blackwell)           |
+| `fp8_rowwise` (TorchAO)                         | `Normative`   | `fp8_e4m3fn` `Channel((-1,))` RTN, `fp8_e4m3fn` `Channel((-1,))` RTN, `None`                                 | `fp8_e4m3fn` `Channel((-1,))` RTN, `fp8_e4m3fn` `Channel((-1,))` RTN, `None`                                    | `fp8_e4m3fn` `Channel((-1,))` RTN, `fp8_e4m3fn` `Channel((-1,))` RTN, `None`                               | `xla_fp8` (outer-axis FP32 epilogue)       |
+| `mxfp8` (OCP MX / Transformer Engine / TorchAO) | `Normative`   | `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `fp8_e5m2` `Block(-1, 32)` E8M0-ceil RTN, `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `None`                    | `fp8_e5m2` `Block(-1, 32)` E8M0-ceil RTN, `fp8_e4m3fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `scaled_matmul` (Blackwell)                |
+| `nvfp4` (NVIDIA `arXiv:2509.25149`)             | `Normative`   | `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 RTN, `fp4_e2m1fn` `Block2D((-2, -1), (16, 16))` E4M3+FP32 RTN, `None` | `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 **SR**, `fp4_e2m1fn` `Block2D((-2, -1), (16, 16))` E4M3+FP32 RTN, `None` | `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 **SR**, `fp4_e2m1fn` `Block(-1, 16)` E4M3+FP32 RTN, `RHTConfig(16)` | `scaled_matmul` (Blackwell)                |
+| `mxfp4` (OCP MXFP4)                             | `Provisional` | `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil **SR**, `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `None`               | `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil **SR**, `fp4_e2m1fn` `Block(-1, 32)` E8M0-ceil RTN, `None`          | `scaled_matmul` (Blackwell, `jax>=0.12.1`) |
+| `nvfp4_four_over_six` (`arXiv:2512.02010`)      | `Provisional` | `FourOverSixQuantizer` `Block(-1, 16)` RTN, `FourOverSixQuantizer` `Block2D((-2, -1), (16, 16))` RTN, `None` | `FourOverSixQuantizer` `Block(-1, 16)` **SR**, `FourOverSixQuantizer` `Block2D((-2, -1), (16, 16))` RTN, `None` | `FourOverSixQuantizer` `Block(-1, 16)` **SR**, `FourOverSixQuantizer` `Block(-1, 16)` RTN, `RHTConfig(16)` | `scaled_matmul` (Blackwell)                |
+| `nvfp4_quartet_ii` (`arXiv:2601.22813`)         | `Provisional` | `FourOverSixQuantizer` `Block(-1, 16)` RTN, `FourOverSixQuantizer` `Block(-1, 16)` RTN, `None`               | `MsEdenQuantizer(16, 128)`, `MsEdenQuantizer(16, 128)`, `RHTConfig(128)`                                        | `MsEdenQuantizer(16, 128)`, `MsEdenQuantizer(16, 128)`, `RHTConfig(128)`                                   | `scaled_matmul` (Blackwell)                |
 
 ### 4. Canonical GEMM Frame, Entry Points, and Contracting-Axis Padding
 
@@ -568,8 +569,8 @@ Caller Input: (lhs, rhs, dimension_numbers)
    - If K_flat % req_div != 0:
        if policy.pad_contracting: zero-pad K_flat on lhs_canon & rhs_canon to ceil(K_flat / req_div) * req_div
        else: raise ComputeCompatibilityError(backend, gemm, reason="contracting dim not divisible ...")
-   - Free axes (M_flat / N_flat) are NEVER padded (Block2D non-divisible free axes raise ComputeCompatibilityError;
-     hardware free-axis alignment requirements are verified in Open Question 2 and reported by explain_policy).
+   - Free axes (M_flat / N_flat) are NEVER padded here (Block2D non-divisible free axes raise ComputeCompatibilityError).
+     XLA pads them for the hardware kernel and slices the output back (see "Measured lowering" in §5).
    |
    v
 [3. Optional symmetric contracting-axis RHT]
@@ -649,9 +650,11 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
     GPU flags `False` in $O(1)$ without compiling HLO. On CUDA GPUs, probes compile inside
     `with jax.ensure_compile_time_eval():`—safe whether invoked eagerly or inside cold `@jax.jit`: a `(64, 64)` FP8
     `dot_general` (`sm_89+`, matching `"__cublas$lt$matmul$f8"`) and per-format `(1, 128, 128)` `scaled_matmul` calls
-    (`sm_100+`, exceeding cuDNN's `128×4` scale-factor tile minimum, matching cuDNN/cuBLAS block-scaled custom calls
-    without software dequantization fallback). Under `require_hardware=True`, each active/traced non-`HIGH_PRECISION`
-    pass runs only its single required probe.
+    (`sm_100+`, exceeding cuDNN's `128×4` scale-factor tile minimum, matching `"__cudnn$blockScaledDot"`; the software
+    fallback shows as a plain `"__cublas$lt$matmul"` on `float32`). The FP8 probe compiles with
+    `compiler_options={"xla_gpu_enable_triton_gemm": False}`: XLA times its kernels, and on `H100` and `B200` it
+    otherwise picks a Triton kernel for such small products, so the probe would report no native FP8. Under
+    `require_hardware=True`, each active/traced non-`HIGH_PRECISION` pass runs only its single required probe.
   - **Target-device resolution for `require_hardware=True`:** Ops resolve the target device in order: active operand
     device/sharding (`NamedSharding` concrete mesh devices or concrete `Array.devices()`) ->
     `jax.config.jax_default_device` -> `jax.devices()[0]` (failing closed with `ComputeCompatibilityError` if no
@@ -666,6 +669,63 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
   `GemmExplanation(gemm, canonical_lhs_shape, canonical_rhs_shape, contracting_pad, free_axis_aligned, lowering, hardware_native, error)`
   with `.to_dict()`, `lowering in {"xla_fp8", "scaled_matmul", "high_precision", "emulated", "skipped", "unsupported"}`,
   and `hardware_native: bool | None` (`None` when `capabilities is None`, guaranteeing zero probe compilation).
+
+#### Measured lowering
+
+The compiled HLO, the results and the times of small test programs were checked on `RTX 4080` (`sm_89`), `H100`
+(`sm_90`) and `B200` (`sm_100`) with `jax==0.11.2` and `0.12.1`, on `H100` and `B200` also with `0.11.1`, and on `B200`
+also with `0.12.0`. The programs quantize as `fp8_tensorwise`, `fp8_rowwise`, `mxfp8` and `mxfp4` do, but always round
+to nearest. `nvfp4` is simplified to 1D blocks on both operands, without RHT.
+
+- **`fp8_rowwise` lowers natively.** The outer-axis epilogue does not disturb the FP8 GEMM: products as large as those
+  of a ViT contain one `__cublas$lt$matmul$f8`, like `fp8_tensorwise`. The result differs from the exact product of the
+  same codes by at most `7.4e-4` (relative norm) on `RTX 4080` and `H100`, and `1e-7` on `B200`. Comparisons with
+  `emulated` on `sm_89` and `sm_90` therefore need a tolerance on the norm, not on each element.
+- **Free axes need no alignment by the caller.** XLA pads `M`, `N` and `K` to multiples of 16 for `cublasLt` and slices
+  the output back, so `M = 1576` runs as `1584`. For cuDNN block-scaled GEMMs it pads `M` and `N` to multiples of 128
+  (`1576` to `1664`). Results were correct for all 26 shapes tried with FP8 (`M` from 2 to 1600, and `N` and `K` that
+  are not multiples of 16) and all 17 with block scales.
+- **XLA's autotuner chooses the kernel.** On `H100` and `B200`, small FP8 products run in a Triton kernel instead of
+  `cublasLt`: mostly those with up to 16 rows, square ones up to `512 x 512`, and on `B200` some with `M = 1576` and `N`
+  near 1000. A test or probe must not expect `__cublas$lt$matmul$f8` there unless it compiles with
+  `xla_gpu_enable_triton_gemm=False`.
+- **Products with a one-row operand lose part of the FP8 rounding before `jax 0.12.1`.** With `M = 1` or `N = 1` XLA
+  emits no GEMM, and on `0.11.1`, `0.11.2` and `0.12.0` it removes the FP8 cast of the other operand (for `M = 1`, the
+  weight). The result then differs from the quantized product by about 3%. On `0.12.1` the rounding is kept.
+  `jax.lax.optimization_barrier` on the codes restores the rounding. At `M = 1576` the FP8 GEMM remains: on `H100` and
+  `B200` the compiled program does not change, and on `RTX 4080` `fp8_rowwise` took 6 to 10% longer (Open Question 2).
+- **`mxfp4` needs `jax>=0.12.1`.** On `B200`, `mxfp8` (also with its `fp8_e5m2` gradients) and `nvfp4` lower to
+  `__cudnn$blockScaledDot` on all four versions, `mxfp4` only on `0.12.1`. On the older ones it runs as a `float32` GEMM
+  without a warning, as all three formats do on `RTX 4080` and `H100`.
+- **Blackwell needs a recent cuBLAS.** With the `jax[cuda12]` wheels (cuBLAS 12.9), every program on `B200` logged that
+  cuBLAS before 13.2 can silently corrupt data when kernels run concurrently. No wrong result showed here. Use wheels
+  with cuBLAS 13.2 or later there; none were tested.
+
+Forward pass and both gradients of one linear layer (`B = 8`, `T = 197`, `768 -> 3072`, `bfloat16`) inside
+`jax.vmap(model)`, with contracting axes padded as in §4, on `jax==0.12.1`, as the fastest run in milliseconds:
+
+| Policy            | Calls to `compute.linear`                 |    `RTX 4080` |     `H100` | `B200` | Temporary memory (`B200`) |
+| :---------------- | :---------------------------------------- | ------------: | ---------: | -----: | ------------------------: |
+| none (`bfloat16`) | one matrix `(B * T, K)`                   |          0.29 |       0.13 |   0.10 |                    41 MiB |
+| `fp8_rowwise`     | one per token, `jax.vmap(layer)`          | out of memory |       11.2 |    7.5 |                  14.0 GiB |
+| `fp8_rowwise`     | one per image, `(T, K)` (`_call_batched`) |          0.40 |       0.27 |   0.19 |                   115 MiB |
+| `fp8_rowwise`     | one matrix `(B * T, K)`                   |          0.24 |       0.24 |   0.18 |                    51 MiB |
+| `mxfp8`           | one per token, `jax.vmap(layer)`          |    not native | not native |    9.2 |                  14.1 GiB |
+| `mxfp8`           | one per image, `(T, K)` (`_call_batched`) |    not native | not native |   0.22 |                   111 MiB |
+| `mxfp8`           | one matrix `(B * T, K)`                   |    not native | not native |   0.19 |                    52 MiB |
+
+- **Per token, the layer loses its native `wgrad`.** For FP8, XLA merges the vmapped `fprop` and `grad_lhs` into one
+  native GEMM each; for block scales it runs both as 1,576 GEMMs. The per-token `wgrad` is a sum of 1,576 outer
+  products, and contracting padding (1 to 16 for `xla_fp8`, 32 for `scaled_matmul`) turns it into 1,576 GEMMs whose
+  outputs take 14 GiB. With `Channel` scales it is not even rounded, because each row holds one element.
+- **Per image, all three GEMMs are native.** `wgrad` runs as a batch of `B` GEMMs, with `T = 197` padded to 208 for FP8
+  and to 224 for block scales, whose other two GEMMs also run as batches. One matrix for all images needs at most half
+  the memory and usually less time (clearly on `RTX 4080`, within the noise on `B200`), but a layer inside
+  `jax.vmap(model)` cannot form it.
+- **FP8 gives little or no speedup for a layer of this size.** Per image it is slower than `bfloat16` on all three GPUs.
+  An isolated `8192 x 8192 x 8192` `fp8_rowwise` product is faster on `RTX 4080` (10.5 ms to 7.0 ms) and `H100` (1.57 ms
+  to 1.20 ms); on `B200` the runs do not settle it. The fastest times varied by up to a factor of 3 between runs on
+  `B200` and 1.5 on `H100`, so small differences in the table mean nothing.
 
 ### 6. Unified `@jax.custom_vjp`, Residual Selection, Frozen `QArray`s, and Multi-GPU Sharding
 
@@ -801,9 +861,11 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
     `grad(grad(...))` are unsupported (JAX raises `TypeError` for forward mode and `NotImplementedError` for second
     order through `scaled_matmul`, but raises nothing for second order through `xla_fp8` and `emulated`).
   - Under `jax.vmap`: mapping only `lhs` over batch axis `0` with unmapped `rhs` produces a single vector per lane
-    (`M = 1`) unless callers batch first, and `jax.nn.scaled_matmul` raises `AssertionError` on `jax==0.11.1` when only
-    one operand is mapped; `meristax` Design `06` gives `QuantizedLinear` a `_call_batched` method, which
-    `_apply_linear` in `core/layers/_apply.py` calls so that `compute.linear` receives full `(B, T, K)` tensors.
+    (`M = 1`) unless callers batch first, which breaks `wgrad` ("Measured lowering" in §5). `meristax` Design `06` gives
+    `QuantizedLinear` a `_call_batched` method, which `_apply_linear` in `core/layers/_apply.py` calls, so that
+    `compute.linear` receives the `(T, K)` tokens of one image. Meristax models process one image, so a `jax.vmap` over
+    the images remains around this call: `Tensor()` scales are per image, and `jax.nn.scaled_matmul` raises
+    `AssertionError` on `jax==0.11.1`, because only one operand is mapped (Open Question 2).
   - Under `jax.checkpoint`: `@jax.custom_vjp` behaves as an opaque checkpoint boundary (compatible with
     `jax.checkpoint_policies.nothing_saveable` and `jax.ad_checkpoint.checkpoint_name(..., "resolved_weight")`; does not
     match `dots_saveable` without wrapping the layer).
@@ -855,9 +917,9 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
   `nvfp4_quartet_ii` (`arXiv:2601.22813`) while requiring separate QuEST RMS clipping and coarse 2× E8M0 EDEN scale
   workarounds; and `fp8_rowwise_gw_hp` invites combinatorial `*_gw_hp`/`*_dgrad_hp` preset proliferation.
 - **Reason for Rejection:** Hardware alignment and preset hygiene: keep built-in presets targeting native hardware
-  kernels (`fp8_tensorwise`, `fp8_rowwise` pending Open Q2, `mxfp8`, `nvfp4`, plus `Provisional` `mxfp4` pending Open
-  Q1, `nvfp4_four_over_six`, `nvfp4_quartet_ii`), provide `Policy.with_high_precision(grad_rhs=True)` for high-precision
-  `wgrad`, and verify DeepSeek-V3 `1x128 × 128x128` composition as a tested `emulated` documentation recipe.
+  kernels (`fp8_tensorwise`, `fp8_rowwise`, `mxfp8`, `nvfp4`, plus `Provisional` `mxfp4`, `nvfp4_four_over_six`,
+  `nvfp4_quartet_ii`), provide `Policy.with_high_precision(grad_rhs=True)` for high-precision `wgrad`, and verify
+  DeepSeek-V3 `1x128 × 128x128` composition as a tested `emulated` documentation recipe.
 
 ### Alternative 5: Embedding Three Backend Names (`emulated`, `xla_fp8`, `scaled_matmul`) on `Policy` or Adding Hidden `backend="auto"`
 
@@ -957,13 +1019,14 @@ ______________________________________________________________________
     alongside live float `params.w` would add `+0.5–1 B/param` across uncheckpointed layers and pin post-AllGather FSDP
     weights; `Block2D` `jnp.repeat` allocates a transient expanded scale tensor (`1/16` of weight elements) inside
     `scaled_matmul`; calling `compute.linear` inside unbatched `jax.vmap` (`M = 1`) inflates `pad_contracting` by
-    `16×–128×`; and `jax.random.bits` across equal-shaped layers can trigger $O(L)$ horizontal-fusion temporary HBM
+    `16×–128×` and turns `wgrad` into one GEMM per token, whose outputs needed 14 GiB for one ViT-B layer (Technical
+    Plan §5); and `jax.random.bits` across equal-shaped layers can trigger $O(L)$ horizontal-fusion temporary HBM
     spikes.
   - *Mitigation:* Callers bucket variable sequence lengths before `jax.jit`; trainable float weights keep 0-extra-byte
     `W` references in VJP residuals (FSDP-safe); operators wishing to avoid `Block2D`'s `1/16`-sized scale repeat can
     select 1D `Block(-1, 16)` (e.g., `nvfp4_quartet_ii`); `meristax` Design `06` routes `QuantizedLinear` through
-    `_call_batched` so `M = B * T`; internal Tier-1 `rounding._stochastic_bits_u32` uses shape-cached 12-round
-    Weyl-premixed Threefry-2x32-12 upfront (gated by `compiled.memory_analysis()` on RTX 4080 and H100); and
+    `_call_batched` so `M = T` for each image; internal Tier-1 `rounding._stochastic_bits_u32` uses shape-cached
+    12-round Weyl-premixed Threefry-2x32-12 upfront (gated by `compiled.memory_analysis()` on RTX 4080 and H100); and
     `explain_policy` surfaces exact padding inflation statically.
 - **Numerical saturation, `float8_e8m0fnu` autodiff, and `Provisional` recipe evolution:**
   - *Risk:* `MsEdenQuantizer` saturates decode-only E4M3 micro-scales at `448.0` if $\gamma > 448 / 256 = 1.75$ on a
@@ -982,21 +1045,17 @@ ______________________________________________________________________
 
 ## Open Questions
 
-- **Question 1 — Blackwell `B200` (`sm_100+`) `jax.nn.scaled_matmul` coverage for `mxfp4` and `AxisType.Explicit`
-  (`auto_axes`) across `jax==0.11.1` vs. `0.12.x`:** `jax.nn.scaled_matmul` executes `mxfp8`, `nvfp4`, and `mxfp4` on
-  CPU fallback (`AxisType.Auto` / manual `shard_map`), while JAX docstrings explicitly call out `mxfp8` and `nvfp4` for
-  NVIDIA Blackwell cuDNN and JAX `0.12.1` CPU host lacks a Shardy custom-call rule for `scaled_matmul` inside
-  `auto_axes`. Confirm during Blackwell `B200` bring-up whether (a) `mxfp4` lowers to a native cuDNN block-scaled kernel
-  on both `jax==0.11.1` and `0.12.1` (reporting exact per-format status in `capabilities()`), and (b)
-  `jax.nn.scaled_matmul` inside `jax.sharding.auto_axes` succeeds on the CUDA GPU runtime under `AxisType.Explicit`.
-- **Question 2 — XLA `cublasLt` / cuDNN lowering and free-axis alignment for `fp8_rowwise` and `scaled_matmul` on Ada
-  (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100+`):** Verify via compiled HLO text on `RTX 4080` and `H100`
-  whether outer-axis FP32 `Channel((-1,))` epilogue scaling around `lax.dot_general(fp8, fp8)` stays fused as
-  `__cublas$lt$matmul$f8`, and confirm exact free-axis alignment multiples (e.g., whether `M = 1576` `% 16 == 8`
-  requires `M % 16 == 0` on `fprop`/`dgrad` for `cublasLt` or Blackwell cuDNN). *Contingency:* `explain_policy` reports
-  confirmed free-axis alignment requirements, and if `M % 16 == 0` is required on `fprop`/`dgrad`, `meristax` Design
-  `06` `_call_batched` pads/unpads token counts at the Equinox layer boundary so `lignax.compute` never silently
-  pads/slices output tensors.
+- **Question 1 — `AxisType.Explicit` (`auto_axes`) on Blackwell `B200` (`sm_100+`) across `jax==0.11.1` vs. `0.12.x`:**
+  JAX `0.12.1` on a CPU host lacks a Shardy custom-call rule for `jax.nn.scaled_matmul` inside `jax.sharding.auto_axes`.
+  Confirm whether it succeeds on the CUDA GPU runtime under `AxisType.Explicit`.
+- **Question 2 — `jax` before `0.12.1` on `backend="native"`:** Two measured problems (Technical Plan §5) are absent
+  from `jax 0.12.1`. `xla_fp8` products with a one-row operand lose the FP8 rounding of the other operand before
+  `0.12.1`, against the rule that native and emulated results agree. And `jax.nn.scaled_matmul` raises `AssertionError`
+  on `0.11.1` when a `jax.vmap` maps only the activations, as it does around every Meristax model. *Options:* (a) apply
+  `jax.lax.optimization_barrier` to the codes of `xla_fp8` operands and require `jax>=0.11.2` for `scaled_matmul`; (b)
+  require `jax>=0.12.1` for `backend="native"`. *Recommendation:* (a), because Meristax stays on `jax 0.11.2` until
+  `jax2onnx` supports a newer version. It replaces the rule that hot GEMM operands carry no barrier, for `xla_fp8` only
+  (Core Mechanics, Technical Plan §5, Risks).
 
 ______________________________________________________________________
 
@@ -1217,12 +1276,10 @@ contracts, pinning every remaining signature, constant, and edge-case rule.
   - Implement `capabilities(device=None)` with lazy per-lowering probe memoization keyed by
     `(platform, device_kind, compute_capability, jax_version, xla_flags)` with `_probe_fn(kind, device) -> bool` and
     `_clear_capabilities_cache()` test seams, target-device resolution, and HLO matchers (`"__cublas$lt$matmul$f8"` for
-    `xla_fp8`; cuDNN/cuBLAS block-scaled custom-call matcher with no software dequantization fallback for
-    `scaled_matmul`, exact Blackwell token pinned in Phase 4).
+    `xla_fp8`, compiled without Triton GEMMs; `"__cudnn$blockScaledDot"` for `scaled_matmul`).
   - Implement
     `explain_policy(policy, lhs, rhs, dimension_numbers=(((-1,), (-1,)), ((), ())), *, backend="native", capabilities=None)`
-    (Technical Plan §5; `free_axis_aligned` checks `Block2D` free-axis divisibility and `hw_free_align`, defaulting to
-    `1` pending Open Question 2).
+    (Technical Plan §5; `free_axis_aligned` checks `Block2D` free-axis divisibility, the only free-axis requirement).
 - **`src/lignax/compute/_backends.py` (Create, Sub-tier 2):**
   - Implement `_NativeQuantizeContext` and `_EmulatedQuantizeContext` (`is_native`, `quantize` with
     `_canonicalize_zero_f32` for non-floating formats, `decode` with unconditional
@@ -1312,16 +1369,11 @@ contracts, pinning every remaining signature, constant, and edge-case rule.
   4-GPU NVLink), and Blackwell (`sm_100+`, `B200`) hardware lowering, multi-layer SR HBM bounds, multi-GPU parity, and
   minimum-dependency compatibility (`jax==0.11.1, ml-dtypes==0.5.0` vs. the latest locked `jax` version).
 - **Open Question Resolution Rules (Executed During Phase 4):**
-  - *Open Question 1 (`mxfp4` cuDNN & CUDA `AxisType.Explicit` `auto_axes` on Blackwell `B200`):* Pin the exact
-    Blackwell cuDNN custom-call target token in `_capabilities.py`. If `mxfp4` does not lower natively on Blackwell
-    cuDNN on either `jax==0.11.1` or `0.12.x`, keep `mxfp4` `Provisional` and report
-    `native_scaled_matmul_mxfp4 = False` (so `require_hardware=True` fails closed). If `scaled_matmul` inside
-    `auto_axes` fails on CUDA, fail closed with `ComputeCompatibilityError` on `AxisType.Explicit` `scaled_matmul` and
-    document `AxisType.Auto` / manual `shard_map`.
-  - *Open Question 2 (`fp8_rowwise` fusion & `M = 1576` free-axis alignment on Ada/Hopper/Blackwell):* If `fp8_rowwise`
-    outer-axis epilogue scaling breaks `__cublas$lt$matmul$f8` fusion on `sm_89`/`sm_90`, adjust the epilogue or mark
-    `fp8_rowwise` `Provisional` before release. If `cublasLt` or cuDNN requires `M % 16 == 0` on `fprop`/`grad_lhs`, set
-    `hw_free_align = 16` in `explain_policy` and coordinate token padding in `meristax` Design `06` `_call_batched`.
+  - *Open Question 1 (CUDA `AxisType.Explicit` `auto_axes` on Blackwell `B200`):* If `scaled_matmul` inside `auto_axes`
+    fails on CUDA, fail closed with `ComputeCompatibilityError` on `AxisType.Explicit` `scaled_matmul` and document
+    `AxisType.Auto` / manual `shard_map`.
+  - *Open Question 2 (`jax` before `0.12.1` on the native backend):* Record the choice in Technical Plan §5 and cover
+    one-row operands and image-level `jax.vmap` on the oldest supported `jax` in `tests/test_compute_gpu.py`.
 - **Phase 4 Exit Gate:** GPU qualification checks pass on target tiers and Open Questions 1 & 2 decisions are recorded.
 
 ### Phase 5: Documentation, EGM Guides, Spec Sync, & Release Prep
@@ -1405,9 +1457,9 @@ documents (plain filenames only, never linked from tracked files per `AGENTS.md`
 - **GPU Hardware Qualification (Ada `RTX 4080`, Hopper `H100`, & Blackwell `B200`):**
   - On NixOS remote CUDA hosts (per `AGENTS.md`), prefix non-interactive `pytest` runs with
     `env LD_LIBRARY_PATH=/run/opengl-driver/lib PYTHONDONTWRITEBYTECODE=1 UV_PROJECT_ENVIRONMENT=$HOME/.cache/lignax-gpu-venv uv run --locked pytest -o cache_dir=$HOME/.cache/pytest-lignax tests/test_compute_gpu.py`.
-  - **Ada `RTX 4080` (`sm_89`):** Verify `xla_fp8` HLO `__cublas$lt$matmul$f8` emission for `fp8_tensorwise` (and test
-    `fp8_rowwise` / `M = 1576` per Open Question 2), BF16 Tensor Core RHT lowering, `require_hardware=True` fail-closed
-    rejection of `mxfp8`/`nvfp4`, and unrolled shared-input `nvfp4` `value_and_grad` (`x: (1576, 768)`, `L` distinct
+  - **Ada `RTX 4080` (`sm_89`):** Verify `xla_fp8` HLO `__cublas$lt$matmul$f8` emission for `fp8_tensorwise` and
+    `fp8_rowwise` at `M = 1576`, BF16 Tensor Core RHT lowering, `require_hardware=True` fail-closed rejection of
+    `mxfp8`/`nvfp4`, and unrolled shared-input `nvfp4` `value_and_grad` (`x: (1576, 768)`, `L` distinct
     `w_i: (3072, 768)`, `bfloat16`) `temp_size_in_bytes(L=16) <= 2.0 * temp_size_in_bytes(L=1)`. Also verify that
     `jax.grad` through a `lax.scan` over stacked frozen `int4` and asymmetric `uint4` `QArray`s with odd dimensions
     compiles, and that emulated `int2`, `int4`, and `fp4_e2m1fn` codes equal the CPU codes when the same program also
@@ -1416,8 +1468,8 @@ documents (plain filenames only, never linked from tracked files per `AGENTS.md`
     2D `shard_map` (`ShardAxes`) parity, `require_hardware=True` fail-closed rejection of `mxfp8`/`nvfp4`, and the same
     unrolled shared-input `nvfp4` `value_and_grad` `temp_size_in_bytes(L=16) <= 2.0 * temp_size_in_bytes(L=1)` gate.
   - **Blackwell `B200` (`sm_100+`):** Verify native cuDNN `scaled_matmul` HLO custom calls across `mxfp8`, `nvfp4`,
-    `nvfp4_four_over_six`, `nvfp4_quartet_ii`, and resolve `mxfp4` / CUDA `AxisType.Explicit` `auto_axes` on
-    `jax==0.11.1` and `0.12.x` per Open Question 1, confirming bit-exact operand/scale agreement and
+    `nvfp4_four_over_six`, `nvfp4_quartet_ii`, and `mxfp4` (from `jax==0.12.1`), and resolve CUDA `AxisType.Explicit`
+    `auto_axes` on `jax==0.11.1` and `0.12.x` per Open Question 1, confirming bit-exact operand/scale agreement and
     `rtol=1e-3, atol=1e-3` output agreement against `backend="emulated"` on RHT-free passes.
 
 ______________________________________________________________________
