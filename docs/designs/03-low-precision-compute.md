@@ -732,12 +732,15 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
     `Tensor`/`Channel` `scale` stays unpadded, and added `Block`/`Block2D` scale blocks are padded with `1.0`
     (`float8_e4m3fn`/`float32`) or `0x00` (`float8_e8m0fnu`).
   - *RHT & positional-role-symmetric backward handling:* Online RHT on any pass consuming a frozen `QArray` raises
-    `ComputeCompatibilityError`. When differentiating with respect to the floating peer operand (`grad_lhs` when `rhs`
-    is a `QArray`, or identically `grad_rhs` when `lhs` is a `QArray`): transposition-invariant `QArray`s (`Tensor` or
-    square `Block2D`) transpose `values` and `scale` across `(Free, Contracting)` without dequantizing; non-invariant
-    `QArray`s (`Block(-1, b)`, `Channel`) raise `ComputeCompatibilityError` under `qarray_bwd="error"`, or dequantize
-    via `numerics.dequantize` and run that backward GEMM in `preferred_element_type` (both `dY` and peer in high
-    precision) under `qarray_bwd="dequantize_hp"`.
+    `ComputeCompatibilityError`. RHT signs are drawn per call from `k_rht`, while a frozen `QArray` holds codes in the
+    one basis it was quantized in, so the two bases would not match. Callers that want a rotated frozen weight apply a
+    fixed, sign-free $H_d$ themselves: they quantize $W H_d$ once, record the rotation in their own layer, and pass
+    $x H_d$ with `rht=None`. When differentiating with respect to the floating peer operand (`grad_lhs` when `rhs` is a
+    `QArray`, or identically `grad_rhs` when `lhs` is a `QArray`): transposition-invariant `QArray`s (`Tensor` or square
+    `Block2D`) transpose `values` and `scale` across `(Free, Contracting)` without dequantizing; non-invariant `QArray`s
+    (`Block(-1, b)`, `Channel`) raise `ComputeCompatibilityError` under `qarray_bwd="error"`, or dequantize via
+    `numerics.dequantize` and run that backward GEMM in `preferred_element_type` (both `dY` and peer in high precision)
+    under `qarray_bwd="dequantize_hp"`.
   - *Zero `export_ops` leakage:* Every internal `QArray` dequantization calls `numerics.dequantize` directly, never
     `QArray.dequantize()`, preserving isolation under `export_ops.lowering_context(mode="qdq" | "plain_onnx")`.
 - **FSDP-safe VJP residual policy:** Frozen `QArray`s are retained compactly in `res` (never dequantized to BF16). For
