@@ -152,9 +152,9 @@ FP8 and block-scaled FP4/MXFP8 training and inference across `lignax` and `meris
     `Policy`; route `"native"` statically per GEMM to XLA FP8 (`xla_fp8`) or Blackwell block-scaled (`scaled_matmul`),
     raising `ComputeCompatibilityError` on unacceleratable recipes.
   - Expose clamped native RTN casts (`ctx.quantize`) and unconditional decode-only `optimization_barrier` widening
-    (`ctx.decode`) through `QuantizeContext` (leaving hot GEMM operands completely unbarriered), keep `capabilities()`
-    strictly off default `require_hardware=False` traces (zero probes under `jax.eval_shape` and cross-platform
-    `jax.export`), and run per-lowering HLO probes lazily under `jax.ensure_compile_time_eval()` when
+    (`ctx.decode`) through `QuantizeContext` (leaving hot GEMM operands unbarriered, except one-row `xla_fp8` products),
+    keep `capabilities()` strictly off default `require_hardware=False` traces (zero probes under `jax.eval_shape` and
+    cross-platform `jax.export`), and run per-lowering HLO probes lazily under `jax.ensure_compile_time_eval()` when
     `require_hardware=True` or `capabilities()` is invoked.
 - **Unified shared lower-tier primitives and composable researcher seams:**
   - Update [01-core-spine.md](./01-core-spine.md) and [02-calibration-and-ptq.md](./02-calibration-and-ptq.md) in place
@@ -435,7 +435,8 @@ fingerprinting (`plan_fingerprint`).
       `jax.lax.optimization_barrier(codes).astype(jnp.float32)` so XLA's `simplify-fp-conversions` pass never elides
       `quantize -> decode` round-trips (`nvfp4` `s_block` widening, `FourOverSixQuantizer` RTN probes, `MsEdenQuantizer`
       step 2->3); on `backend="emulated"` or non-`FloatFormat`s, calls `fmt_obj.decode(codes)`. Hot GEMM operands
-      (`fp8_*`, `mxfp8`, `mxfp4`, and `nvfp4` FP4 `values`) never call `ctx.decode` (zero barriers on hot GEMM paths).
+      (`fp8_*`, `mxfp8`, `mxfp4`, and `nvfp4` FP4 `values`) never call `ctx.decode`. Only the `xla_fp8` executor puts a
+      barrier on them, for one-row products (Technical Plan §5).
   - Any built-in or custom researcher quantizer implements the structural `OperandQuantizer` `Protocol`:
     - `encoding: Encoding`
     - `requires_key: bool`
@@ -633,9 +634,18 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
   `FloatFormat` decode edge (`ctx.decode` and narrow float `scale` widening in `numerics._reshape_params_for_view` under
   `native_float_rtn=True`) unconditionally emits `jax.lax.optimization_barrier(codes).astype(jnp.float32)` (mirroring
   `auxinax`'s `_widen_scale_f32`). Because hot GEMM operands (`fp8_*`, `mxfp8`, `mxfp4`, and `nvfp4` FP4 `values`) never
-  call `ctx.decode`, hot GEMM paths carry zero barriers while `1/16`-sized `s_block` widening and
-  `FourOverSixQuantizer`/`MsEdenQuantizer` probes stay protected on every XLA build without running runtime cast-elision
-  canaries during tracing.
+  call `ctx.decode`, hot GEMM paths carry no barrier, except one-row `xla_fp8` products, while `1/16`-sized `s_block`
+  widening and `FourOverSixQuantizer`/`MsEdenQuantizer` probes stay protected on every XLA build without running runtime
+  cast-elision canaries during tracing.
+- **Barrier on one-row `xla_fp8` products:** For each of the three GEMMs, the `xla_fp8` executor applies
+  `jax.lax.optimization_barrier` to the codes of both operands when the canonical `M` or `N` is `1`, and only then.
+  Without it, `jax` before `0.12.1` drops the FP8 rounding of the other operand ("Measured lowering" below). The sizes
+  are static, so the condition is plain Python and needs no check of the `jax` version. Larger products keep the
+  rounding on every measured version, and a barrier there costs time on `RTX 4080`.
+- **`scaled_matmul` requires `jax>=0.11.2`:** On `0.11.1`, `jax.nn.scaled_matmul` raises `AssertionError` when a
+  `jax.vmap` maps only the activations, as it does around every Meristax model. The `scaled_matmul` executor raises
+  `ComputeCompatibilityError` there and names the required version. The `jax>=0.11.1` minimum of the package is
+  unchanged.
 - **`capabilities(device=None) -> Capabilities`:** Frozen host-only diagnostic dataclass with `.to_dict()`, reporting
   pure host metadata (`platform`, `device_kind`, `compute_capability` such as `(8, 9)`, `(9, 0)`, `(10, 0)`, or `None`
   on non-CUDA, `jax_version`, `ml_dtypes_version`) plus four probed hardware GEMM flags (`native_fp8: bool`,
@@ -692,8 +702,11 @@ to nearest. `nvfp4` is simplified to 1D blocks on both operands, without RHT.
 - **Products with a one-row operand lose part of the FP8 rounding before `jax 0.12.1`.** With `M = 1` or `N = 1` XLA
   emits no GEMM, and on `0.11.1`, `0.11.2` and `0.12.0` it removes the FP8 cast of the other operand (for `M = 1`, the
   weight). The result then differs from the quantized product by about 3%. On `0.12.1` the rounding is kept.
-  `jax.lax.optimization_barrier` on the codes restores the rounding. At `M = 1576` the FP8 GEMM remains: on `H100` and
-  `B200` the compiled program does not change, and on `RTX 4080` `fp8_rowwise` took 6 to 10% longer (Open Question 2).
+  `jax.lax.optimization_barrier` on the codes restores the rounding, also on `0.12.1`, where it is not needed. No
+  measured product with `M > 1` and `N > 1` loses the rounding, for `K` down to `1`. At `M = 1576` a barrier does not
+  change the compiled program on `H100` and `B200`, but `fp8_rowwise` took 6 to 10% longer on `RTX 4080`. The barrier
+  therefore depends on the shape. Under a `jax.vmap` over single tokens, the products with a barrier still compile to
+  one FP8 GEMM, as fast as without it (`RTX 4080`, `0.11.2` and `0.12.1`).
 - **`mxfp4` needs `jax>=0.12.1`.** On `B200`, `mxfp8` (also with its `fp8_e5m2` gradients) and `nvfp4` lower to
   `__cudnn$blockScaledDot` on all four versions, `mxfp4` only on `0.12.1`. On the older ones it runs as a `float32` GEMM
   without a warning, as all three formats do on `RTX 4080` and `H100`.
@@ -865,7 +878,7 @@ Forward pass and both gradients of one linear layer (`B = 8`, `T = 197`, `768 ->
     `QuantizedLinear` a `_call_batched` method, which `_apply_linear` in `core/layers/_apply.py` calls, so that
     `compute.linear` receives the `(T, K)` tokens of one image. Meristax models process one image, so a `jax.vmap` over
     the images remains around this call: `Tensor()` scales are per image, and `jax.nn.scaled_matmul` raises
-    `AssertionError` on `jax==0.11.1`, because only one operand is mapped (Open Question 2).
+    `AssertionError` on `jax==0.11.1`, because only one operand is mapped (§5).
   - Under `jax.checkpoint`: `@jax.custom_vjp` behaves as an opaque checkpoint boundary (compatible with
     `jax.checkpoint_policies.nothing_saveable` and `jax.ad_checkpoint.checkpoint_name(..., "resolved_weight")`; does not
     match `dots_saveable` without wrapping the layer).
@@ -1007,7 +1020,7 @@ ______________________________________________________________________
     `jax.ensure_compile_time_eval()`, never invoked on default `require_hardware=False` traces);
     `QuantizeContext.decode` (and `numerics._reshape_params_for_view` under `native_float_rtn=True`) unconditionally
     guard every `"native"` `FloatFormat` decode edge with `jax.lax.optimization_barrier(codes).astype(jnp.float32)`
-    while keeping hot GEMM operands unbarriered.
+    while keeping hot GEMM operands unbarriered, except one-row `xla_fp8` products (Technical Plan §5).
 - **Sub-byte codes on CUDA:**
   - *Risk:* XLA cannot compile a `lax.scan` on CUDA that stacks sub-byte slices ending inside a byte (VJP residuals with
     an odd number of 4-bit codes or zero points), and before `jaxlib 0.12.1` it packs wrong `int2` codes when it fuses
@@ -1045,17 +1058,9 @@ ______________________________________________________________________
 
 ## Open Questions
 
-- **Question 1 — `AxisType.Explicit` (`auto_axes`) on Blackwell `B200` (`sm_100+`) across `jax==0.11.1` vs. `0.12.x`:**
+- **Question 1 — `AxisType.Explicit` (`auto_axes`) on Blackwell `B200` (`sm_100+`) across `jax==0.11.2` vs. `0.12.x`:**
   JAX `0.12.1` on a CPU host lacks a Shardy custom-call rule for `jax.nn.scaled_matmul` inside `jax.sharding.auto_axes`.
   Confirm whether it succeeds on the CUDA GPU runtime under `AxisType.Explicit`.
-- **Question 2 — `jax` before `0.12.1` on `backend="native"`:** Two measured problems (Technical Plan §5) are absent
-  from `jax 0.12.1`. `xla_fp8` products with a one-row operand lose the FP8 rounding of the other operand before
-  `0.12.1`, against the rule that native and emulated results agree. And `jax.nn.scaled_matmul` raises `AssertionError`
-  on `0.11.1` when a `jax.vmap` maps only the activations, as it does around every Meristax model. *Options:* (a) apply
-  `jax.lax.optimization_barrier` to the codes of `xla_fp8` operands and require `jax>=0.11.2` for `scaled_matmul`; (b)
-  require `jax>=0.12.1` for `backend="native"`. *Recommendation:* (a), because Meristax stays on `jax 0.11.2` until
-  `jax2onnx` supports a newer version. It replaces the rule that hot GEMM operands carry no barrier, for `xla_fp8` only
-  (Core Mechanics, Technical Plan §5, Risks).
 
 ______________________________________________________________________
 
@@ -1066,9 +1071,10 @@ ______________________________________________________________________
     Design 02 or `scipy` imports.
   - Native RTN quantization paths (including `QSpecQuantizer`, `FourOverSixQuantizer`, and `MsEdenQuantizer`) must emit
     clamped native casts (`FloatFormat.encode`) rather than Design 01's `uint32` integer-ALU emulation path, leaving hot
-    GEMM operands unbarriered while unconditionally guarding `"native"` `FloatFormat` decode edges (`ctx.decode` and
-    narrow float `scale` widening) with `jax.lax.optimization_barrier(codes).astype(jnp.float32)`. Default
-    `require_hardware=False` traces (`jax.eval_shape`, `jax.export`) must invoke zero hardware probes.
+    GEMM operands unbarriered, except one-row `xla_fp8` products, while unconditionally guarding `"native"`
+    `FloatFormat` decode edges (`ctx.decode` and narrow float `scale` widening) with
+    `jax.lax.optimization_barrier(codes).astype(jnp.float32)`. Default `require_hardware=False` traces
+    (`jax.eval_shape`, `jax.export`) must invoke zero hardware probes.
   - VJP residuals must never hold dequantized BF16/FP32 weight copies alongside frozen `QArray`s and must never allocate
     extra quantized weight buffers alongside live trainable float `params.w` (verified via `jax.make_jaxpr` and
     `compiled.memory_analysis()`).
@@ -1294,15 +1300,17 @@ contracts, pinning every remaining signature, constant, and edge-case rule.
     `backend="native"`, restrict quantized-domain `pad_contracting` to symmetric `FloatFormat` `QArray`s (requiring
     `K_flat % q_block_size == 0`).
   - Implement active-pass `require_hardware=True` enforcement (rejecting `backend="emulated", require_hardware=True`
-    with `ValueError`), `xla_fp8` (unconditional `jnp.swapaxes(s_rhs, -2, -1)`), `scaled_matmul` (`Block2D`
-    `jnp.repeat`, `jax.nn.scaled_matmul(..., preferred_element_type=jnp.float32)`, and squeezed FP32 `global_scale`
-    epilogue), `emulated` (FP32 `Precision.HIGHEST` via `numerics.dequantize`), and `high_precision` executors.
+    with `ValueError`), `xla_fp8` (unconditional `jnp.swapaxes(s_rhs, -2, -1)`, barrier on both operands' codes if
+    `M == 1` or `N == 1`), `scaled_matmul` (`Block2D` `jnp.repeat`,
+    `jax.nn.scaled_matmul(..., preferred_element_type=jnp.float32)`, and squeezed FP32 `global_scale` epilogue),
+    `emulated` (FP32 `Precision.HIGHEST` via `numerics.dequantize`), and `high_precision` executors.
 - **Phase 2 Tests (`tests/test_compute.py` [Create], reusing `tests/conftest.py` helpers `assert_aux_data_allowed`,
   `assert_bitwise_equal`, `partition_tree_with_none`, `combine_tree_with_none`):**
   - Cover `Policy`/`GemmSpec` validation, strict JSON/fingerprint, custom `OperandQuantizer` `TypeError`, `ShardAxes`
     constructors and disjointness, 9-way PRNG folding, `classify_gemm_operands`, `capabilities()` / `_probe_fn` /
     `explain_policy` (shapes, `Array`s, `QArray`s, `capabilities=None` zero-probe guarantee), `QuantizeContext`
-    decode-only barrier placement and `IntFormat` RTN safety, `FourOverSixQuantizer`/`MsEdenQuantizer` `1e-30..1e30`
+    decode-only barrier placement and `IntFormat` RTN safety, the barriers of `xla_fp8` products with `M = 1` or `N = 1`
+    and their absence for larger ones (`jax.make_jaxpr`), `FourOverSixQuantizer`/`MsEdenQuantizer` `1e-30..1e30`
     scale-invariance (`0.0` lower tail and `448.0` saturation), Sylvester RHT orthogonality, `pad_contracting`, and all
     backend executors.
 - **Phase 2 Exit Gate:**
@@ -1367,14 +1375,14 @@ contracts, pinning every remaining signature, constant, and edge-case rule.
 
 - **`tests/test_compute_gpu.py` (Create, skipped when no CUDA GPU is present):** Verify Ada (`sm_89`), Hopper (`sm_90`,
   4-GPU NVLink), and Blackwell (`sm_100+`, `B200`) hardware lowering, multi-layer SR HBM bounds, multi-GPU parity, and
-  minimum-dependency compatibility (`jax==0.11.1, ml-dtypes==0.5.0` vs. the latest locked `jax` version).
+  minimum-dependency compatibility (`jax==0.11.1, ml-dtypes==0.5.0` vs. the latest locked `jax` version). On
+  `jax==0.11.2` and the latest locked version, `xla_fp8` products with `M = 1` and with `N = 1` must match `emulated`,
+  and a `jax.vmap` over single tokens must compile to one FP8 GEMM.
 - **Open Question Resolution Rules (Executed During Phase 4):**
   - *Open Question 1 (CUDA `AxisType.Explicit` `auto_axes` on Blackwell `B200`):* If `scaled_matmul` inside `auto_axes`
     fails on CUDA, fail closed with `ComputeCompatibilityError` on `AxisType.Explicit` `scaled_matmul` and document
     `AxisType.Auto` / manual `shard_map`.
-  - *Open Question 2 (`jax` before `0.12.1` on the native backend):* Record the choice in Technical Plan §5 and cover
-    one-row operands and image-level `jax.vmap` on the oldest supported `jax` in `tests/test_compute_gpu.py`.
-- **Phase 4 Exit Gate:** GPU qualification checks pass on target tiers and Open Questions 1 & 2 decisions are recorded.
+- **Phase 4 Exit Gate:** GPU qualification checks pass on target tiers and the Open Question 1 decision is recorded.
 
 ### Phase 5: Documentation, EGM Guides, Spec Sync, & Release Prep
 
@@ -1469,7 +1477,7 @@ documents (plain filenames only, never linked from tracked files per `AGENTS.md`
     unrolled shared-input `nvfp4` `value_and_grad` `temp_size_in_bytes(L=16) <= 2.0 * temp_size_in_bytes(L=1)` gate.
   - **Blackwell `B200` (`sm_100+`):** Verify native cuDNN `scaled_matmul` HLO custom calls across `mxfp8`, `nvfp4`,
     `nvfp4_four_over_six`, `nvfp4_quartet_ii`, and `mxfp4` (from `jax==0.12.1`), and resolve CUDA `AxisType.Explicit`
-    `auto_axes` on `jax==0.11.1` and `0.12.x` per Open Question 1, confirming bit-exact operand/scale agreement and
+    `auto_axes` on `jax==0.11.2` and `0.12.x` per Open Question 1, confirming bit-exact operand/scale agreement and
     `rtol=1e-3, atol=1e-3` output agreement against `backend="emulated"` on RHT-free passes.
 
 ______________________________________________________________________
