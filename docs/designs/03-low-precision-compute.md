@@ -98,15 +98,16 @@ FP8 and block-scaled FP4/MXFP8 training and inference across `lignax` and `meris
      `257`, `577`), so `wgrad`'s contracting axis $M = B \cdot T$ routinely fails `16`/`32`/`128` block, Hadamard, and
      hardware alignment divisibility; meanwhile Equinox's default nested `jax.vmap` collapses linear calls to 1D vectors
      (`M = 1`), breaking block-scaled `wgrad` and degrading native Tensor Core GEMMs to GEMVs.
-   - Naively passing frozen `QArray`s through `@jax.custom_vjp` crashes JAX autodiff on integer codes (`int4`/`int8`)
-     and `float8_e8m0fnu` scales (which have no zero codepoint: `0x00 = 2^-127`, `0xFF = NaN`), materializing a
-     dequantized BF16 copy in VJP residuals wastes QLoRA HBM, and calling `QArray.dequantize()` inside compute ops leaks
-     Design 01's `export_ops` `ContextVar` (which intercepts `QArray.dequantize()` to emit ONNX Q/DQ custom primitives).
+   - Naively differentiating with respect to frozen `QArray`s raises a `TypeError` on integer codes (`int4`/`int8`) and
+     silently returns `NaN` cotangents for `float8_e8m0fnu` scales (which have no zero codepoint: `0x00 = 2^-127`,
+     `0xFF = NaN`), materializing a dequantized BF16 copy in VJP residuals wastes QLoRA HBM, and calling
+     `QArray.dequantize()` inside compute ops leaks Design 01's `export_ops` `ContextVar` (which intercepts
+     `QArray.dequantize()` to emit ONNX Q/DQ custom primitives).
 1. **Shared Layer-1 scaling math has gaps and numerical hazards for low-precision training:**
    - Design 01's `numerics._quantize_e8m0_scale` implements only OCP MX v1.0 `"floor"` rounding, which clips top-octave
      values in $(q_{\max} \cdot 2^k, 2^{\lfloor \log_2(q_{\max}) \rfloor + 1 + k})$ across chained forward/backward
      GEMMs; meanwhile `calibrate.py`'s `_e8m0_candidate_amaxes` relies on a `"floor"`-specific `1.0001` scale-to-amax
-     inversion that produces incorrect thresholds under `"ceil"` rounding.
+     inversion that returns wrong scale codes under `"ceil"` rounding when `qmax` is a power of two (`int2`, `nf4`).
    - Adaptive Four-Over-Six NVFP4 scaling (`arXiv:2512.02010`) overflows `float8_e4m3fn` (`672 > 448`) on peak blocks
      under current NVFP4 `s_global = amax_g / (6 * 448)`, breaks SR unbiasedness if stochastic draws enter candidate-4
      vs. candidate-6 `argmin`, overflows/underflows float32 MSE if unnormalized, and would duplicate native vs. emulated
@@ -121,8 +122,8 @@ FP8 and block-scaled FP4/MXFP8 training and inference across `lignax` and `meris
      MSE/$\gamma$ probes) on affected JAX/XLA builds.
    - `formats.py` currently invokes `jax.random.bits(key, x.shape)` twice per `FloatFormat` stochastic draw; repeated
      `jax.random.bits` across equal-shaped layers can trigger XLA GPU `iota_2x32_shape` CSE and `HorizontalInputFusion`
-     multi-GB temporary HBM spikes (observed on H100 in `auxinax` Spec 03), and `jax.random.bits` lacks `out_sharding`
-     propagation under `AxisType.Explicit` meshes.
+     multi-GB temporary HBM spikes (observed on H100 in `auxinax` Spec 03), and Lignax calls `jax.random.bits` without
+     `out_sharding`, so the bits are unsharded at the source under `AxisType.Explicit` meshes.
    - Under 2D `shard_map` (e.g., `X: P("dp", "tp")`, `W: P(None, "tp")`), a single flat `partition_axes` tuple (or a
      3-field `fprop`-only tuple) either correlates SR noise across shards, diverges replicas across rotated backward
      GEMMs, or gives `lhs` and `rhs` mismatched RHT sign vectors
@@ -152,9 +153,9 @@ FP8 and block-scaled FP4/MXFP8 training and inference across `lignax` and `meris
     raising `ComputeCompatibilityError` on unacceleratable recipes.
   - Expose clamped native RTN casts (`ctx.quantize`) and unconditional decode-only `optimization_barrier` widening
     (`ctx.decode`) through `QuantizeContext` (leaving hot GEMM operands completely unbarriered), keep `capabilities()`
-    strictly off default `require_hardware=False` traces (`jax.eval_shape` and cross-platform `jax.export` safe), and
-    run per-lowering HLO probes lazily under `jax.ensure_compile_time_eval()` when `require_hardware=True` or
-    `capabilities()` is invoked.
+    strictly off default `require_hardware=False` traces (zero probes under `jax.eval_shape` and cross-platform
+    `jax.export`), and run per-lowering HLO probes lazily under `jax.ensure_compile_time_eval()` when
+    `require_hardware=True` or `capabilities()` is invoked.
 - **Unified shared lower-tier primitives and composable researcher seams:**
   - Update [01-core-spine.md](./01-core-spine.md) and [02-calibration-and-ptq.md](./02-calibration-and-ptq.md) in place
     to add `ComputeCompatibilityError`, internal Tier-1 Threefry-2x32-12 stochastic bit generation
@@ -630,8 +631,8 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
   Design 01's `uint32` integer-ALU emulation path so XLA emits hardware `cvt.rn.satfinite` instructions. Every
   `FloatFormat` decode edge (`ctx.decode` and narrow float `scale` widening in `numerics._reshape_params_for_view` under
   `native_float_rtn=True`) unconditionally emits `jax.lax.optimization_barrier(codes).astype(jnp.float32)` (mirroring
-  `auxinax`'s `_widen_bf16_exact`). Because hot GEMM operands (`fp8_*`, `mxfp8`, `mxfp4`, and `nvfp4` FP4 `values`)
-  never call `ctx.decode`, hot GEMM paths carry zero barriers while `1/16`-sized `s_block` widening and
+  `auxinax`'s `_widen_scale_f32`). Because hot GEMM operands (`fp8_*`, `mxfp8`, `mxfp4`, and `nvfp4` FP4 `values`) never
+  call `ctx.decode`, hot GEMM paths carry zero barriers while `1/16`-sized `s_block` widening and
   `FourOverSixQuantizer`/`MsEdenQuantizer` probes stay protected on every XLA build without running runtime cast-elision
   canaries during tracing.
 - **`capabilities(device=None) -> Capabilities`:** Frozen host-only diagnostic dataclass with `.to_dict()`, reporting
@@ -640,9 +641,12 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
   `native_scaled_matmul_mxfp8: bool`, `native_scaled_matmul_nvfp4: bool`, `native_scaled_matmul_mxfp4: bool`).
   - **Lazy per-lowering probe mechanics & `jax.ensure_compile_time_eval`:** `capabilities()` is never invoked at import
     time or during default `require_hardware=False` tracing (keeping `jax.eval_shape` and cross-platform `jax.export`
-    100% probe-free). Probes are memoized per `(platform, device_kind, compute_capability, jax_version, xla_flags)` with
-    internal `_probe_fn(kind, device) -> bool` and `_clear_capabilities_cache()` test seams. Non-CUDA platforms report
-    all four GPU flags `False` in $O(1)$ without compiling HLO. On CUDA GPUs, probes compile inside
+    100% probe-free; exporting a `scaled_matmul` pass for CUDA also requires
+    `disabled_checks=[jax.export.DisabledSafetyCheck.custom_call("__op$block_scaled_dot")]`, because JAX gives this
+    custom call no compatibility guarantee). Probes are memoized per
+    `(platform, device_kind, compute_capability, jax_version, xla_flags)` with internal
+    `_probe_fn(kind, device) -> bool` and `_clear_capabilities_cache()` test seams. Non-CUDA platforms report all four
+    GPU flags `False` in $O(1)$ without compiling HLO. On CUDA GPUs, probes compile inside
     `with jax.ensure_compile_time_eval():`—safe whether invoked eagerly or inside cold `@jax.jit`: a `(64, 64)` FP8
     `dot_general` (`sm_89+`, matching `"__cublas$lt$matmul$f8"`) and per-format `(1, 128, 128)` `scaled_matmul` calls
     (`sm_100+`, exceeding cuDNN's `128×4` scale-factor tile minimum, matching cuDNN/cuBLAS block-scaled custom calls
@@ -748,7 +752,10 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
   `nvfp4_2d`). In `grad_rhs`, cached `x_q` reuses the same pre-quantized `QArray` execution path as
   transposition-invariant frozen `QArray` `lhs` (`numerics.dequantize(..., out_dtype=jnp.float32)` before transpose and
   float zero-padding on `backend="emulated"`; quantized-domain `pad_contracting` zero-padding and safe unit-scale
-  padding for square `Block2D` along contracting `-1` on `backend="native"`).
+  padding for square `Block2D` along contracting `-1` on `backend="native"`). A sub-byte residual leaf (`values` or
+  `zero_point`) whose bits do not fill whole bytes is stored in the whole-byte dtype that `gptq` uses (`int4 -> int8`,
+  `float4_e2m1fn -> float8_e4m3fn`) and narrowed again in `_bwd`, because `lax.scan` stacks residuals and XLA cannot
+  compile such a scan on CUDA.
 - **Two-domain PRNG splitting, `AxisType.Explicit`, & 4-role `ShardAxes`:**
   - Derive 9 disjoint domain-tagged subkeys per call
     (`{fprop: 0, grad_lhs: 1, grad_rhs: 2} × {lhs_sr: 0, rhs_sr: 1, rht: 2}`) using deterministic `jax.random.fold_in`
@@ -788,10 +795,12 @@ Execution `backend` is strictly separated from `Policy` and takes two explicit v
       reduced outer scales use GSPMD.
 - **Autodiff, `vmap`, and `jax.checkpoint` boundaries:**
   - Supports reverse-mode AD (`grad`, `value_and_grad`, `vjp`) only; forward-mode `jvp`/`jacfwd` and second-order
-    `grad(grad(...))` are unsupported (JAX raises `NotImplementedError` / `TypeError`).
+    `grad(grad(...))` are unsupported (JAX raises `TypeError` for forward mode and `NotImplementedError` for second
+    order through `scaled_matmul`, but raises nothing for second order through `xla_fp8` and `emulated`).
   - Under `jax.vmap`: mapping only `lhs` over batch axis `0` with unmapped `rhs` produces a single vector per lane
-    (`M = 1`) unless callers batch first; `meristax` Design `06` routes `QuantizedLinear` through `_call_batched` in
-    `core/layers/_apply.py` so `compute.linear` receives full `(B, T, K)` tensors.
+    (`M = 1`) unless callers batch first, and `jax.nn.scaled_matmul` raises `AssertionError` on `jax==0.11.1` when only
+    one operand is mapped; `meristax` Design `06` gives `QuantizedLinear` a `_call_batched` method, which
+    `_apply_linear` in `core/layers/_apply.py` calls so that `compute.linear` receives full `(B, T, K)` tensors.
   - Under `jax.checkpoint`: `@jax.custom_vjp` behaves as an opaque checkpoint boundary (compatible with
     `jax.checkpoint_policies.nothing_saveable` and `jax.ad_checkpoint.checkpoint_name(..., "resolved_weight")`; does not
     match `dots_saveable` without wrapping the layer).
@@ -934,6 +943,12 @@ ______________________________________________________________________
     `QuantizeContext.decode` (and `numerics._reshape_params_for_view` under `native_float_rtn=True`) unconditionally
     guard every `"native"` `FloatFormat` decode edge with `jax.lax.optimization_barrier(codes).astype(jnp.float32)`
     while keeping hot GEMM operands unbarriered.
+- **Sub-byte codes on CUDA:**
+  - *Risk:* XLA cannot compile a `lax.scan` on CUDA that stacks sub-byte slices ending inside a byte (VJP residuals with
+    an odd number of 4-bit codes or zero points), and before `jaxlib 0.12.1` it packs wrong `int2` codes when it fuses
+    the conversion with a reduction (`backend="emulated"` with 2-bit formats). Tests on a CPU show neither.
+  - *Mitigation:* Residuals take whole bytes (Technical Plan §6); block-scaled presets always fill whole bytes, and no
+    preset uses a 2-bit format; `tests/test_compute_gpu.py` compares emulated 2-bit and 4-bit operands with the CPU.
 - **Scalability, XLA compile time, and HBM growth (`vmap`, FSDP, `Block2D`, multi-layer SR):**
   - *Risk:* Variable input sequence lengths compile separate XLA executables per `(M, N, K)` shape; caching `w_q`
     alongside live float `params.w` would add `+0.5–1 B/param` across uncheckpointed layers and pin post-AllGather FSDP
@@ -951,8 +966,9 @@ ______________________________________________________________________
   - *Risk:* `MsEdenQuantizer` saturates decode-only E4M3 micro-scales at `448.0` if $\gamma > 448 / 256 = 1.75$ on a
     peak block (and may emit `0.0` on tiny subnormals to preserve unbiasedness); NVFP4 RTN-rounded E4M3 micro-scales can
     round down by up to `6.25%` and clip block maxima under SR; differentiating directly with respect to a
-    `float8_e8m0fnu`-scaled `QArray` fails in JAX because `float8_e8m0fnu` lacks a zero codepoint; and `Provisional`
-    presets (`mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`) may refine defaults across `0.x` releases.
+    `float8_e8m0fnu`-scaled `QArray` silently returns `NaN` (`0xFF`) scale cotangents because `float8_e8m0fnu` lacks a
+    zero codepoint; and `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`) may refine defaults
+    across `0.x` releases.
   - *Mitigation:* `MsEdenQuantizer` normalizes chunks before computing $\gamma$ and `GemmSpec` enforces matched
     `RHTConfig` pairing; callers partition frozen `QArray`s out of differentiated arguments using
     `lignax.trainable_mask` / `lignax.partition` before `jax.grad` (while compute ops isolate `QArray` leaves with
@@ -1049,8 +1065,8 @@ ______________________________________________________________________
   - [Design 02: Calibration, PTQ Solvers, and Mixed-Precision Allocation](./02-calibration-and-ptq.md)
   - [Lignax Design Sitemap](./SITEMAP.md)
   - [Core Engineering Guide (`src/lignax/EGM.md`)](../../src/lignax/EGM.md)
-  - Companion consumer specs in sibling repositories: `meristax` (`docs/designs/06-low-precision-compute.md`) and
-    `auxinax` (`docs/designs/03-low-precision-storage-and-codecs.md`).
+  - Companion consumer specs in sibling repositories: `meristax` (`docs/designs/06-low-precision-compute.md`, planned)
+    and `auxinax` (`docs/designs/03-low-precision-storage-and-codecs.md`).
 - **Literature & Reference Implementations:**
   - Micikevicius et al., *FP8 Formats for Deep Learning* (`arXiv:2209.05433`).
   - Rouhani et al., *OCP Microscaling Formats (MX) Specification v1.0* (`arXiv:2310.10537`).
@@ -1260,7 +1276,8 @@ contracts, pinning every remaining signature, constant, and edge-case rule.
   - `src/lignax/__init__.py`: add `compute` to `if TYPE_CHECKING:` (lines 9–10), import `ComputeCompatibilityError`, add
     both to `__all__` (`__dir__()` derives dynamically from `__all__`), and add `"compute"` to `_LAZY_SUBMODULES` (line
     228).
-  - `pyproject.toml`: modify line 57 from `wheel-exclude = ["EGM.md"]` to `wheel-exclude = ["**/EGM.md"]`.
+  - `pyproject.toml`: no packaging change (`wheel-exclude = ["EGM.md"]` on line 57 already matches
+    `src/lignax/compute/EGM.md`).
   - `.gitlab-ci.yml`: add `'lignax.compute'` to `banned` (line 31).
 - **Phase 3 Tests (`tests/test_export_ops.py` [Modify], `tests/test_compute.py` [Extend]):**
   - `tests/test_export_ops.py`: walk both `src/lignax/*.py` and `src/lignax/compute/*.py` in
@@ -1317,9 +1334,10 @@ contracts, pinning every remaining signature, constant, and edge-case rule.
   author approval per `AGENTS.md`):**
   - Sync `01-core-spine.md` (`AbsMax.e8m0_rounding`, `ComputeCompatibilityError`, internal Tier-1 Threefry-2x32-12 and
     `v0.3.0` stochastic PRNG stream note, Tier-3 `_strict_json_*`, Layer 4.2 promotion to `Normative`, cleaning stale
-    `12-tier` / Layer 4.2 `Provisional` tags and replacing stale `jax.nn.scaled_dot_general` (line 138) with
-    `jax.nn.scaled_matmul`), `02-calibration-and-ptq.md` (direct E8M0 code sweep in `calibrate.mse`, `e8m0_rounding`
-    threading, shared `_strict_json_*`), and `SITEMAP.md`.
+    `12-tier` / Layer 4.2 `Provisional` tags, the "planned sibling specs" notes, and the cast-elision canary in Future
+    Improvements, and replacing stale `jax.nn.scaled_dot_general` (line 138) with `jax.nn.scaled_matmul`),
+    `02-calibration-and-ptq.md` (direct E8M0 code sweep in `calibrate.mse`, `e8m0_rounding` threading, shared
+    `_strict_json_*`), and `SITEMAP.md`.
 - **Release Prep (`pyproject.toml`, `uv.lock`, `tests/test_hygiene.py`, `CHANGELOG.md` [Modify]):** Bump
   `version = "0.3.0"` in `pyproject.toml:3`, refresh `uv.lock` via `uv lock --offline` (zero dependency upgrades so
   `uv run --locked` passes), update `assert lignax.__version__ == "0.3.0"` in `tests/test_hygiene.py:583`, and record
@@ -1387,7 +1405,10 @@ documents (plain filenames only, never linked from tracked files per `AGENTS.md`
   - **Ada `RTX 4080` (`sm_89`):** Verify `xla_fp8` HLO `__cublas$lt$matmul$f8` emission for `fp8_tensorwise` (and test
     `fp8_rowwise` / `M = 1576` per Open Question 2), BF16 Tensor Core RHT lowering, `require_hardware=True` fail-closed
     rejection of `mxfp8`/`nvfp4`, and unrolled shared-input `nvfp4` `value_and_grad` (`x: (1576, 768)`, `L` distinct
-    `w_i: (3072, 768)`, `bfloat16`) `temp_size_in_bytes(L=16) <= 2.0 * temp_size_in_bytes(L=1)`.
+    `w_i: (3072, 768)`, `bfloat16`) `temp_size_in_bytes(L=16) <= 2.0 * temp_size_in_bytes(L=1)`. Also verify that
+    `jax.grad` through a `lax.scan` over stacked frozen `int4` and asymmetric `uint4` `QArray`s with odd dimensions
+    compiles, and that emulated `int2`, `int4`, and `fp4_e2m1fn` codes equal the CPU codes when the same program also
+    returns a reduction.
   - **Hopper `H100` (`sm_90`, 4-GPU NVLink):** Verify 4-GPU NVLink GSPMD (`AxisType.Auto` and `AxisType.Explicit`) and
     2D `shard_map` (`ShardAxes`) parity, `require_hardware=True` fail-closed rejection of `mxfp8`/`nvfp4`, and the same
     unrolled shared-input `nvfp4` `value_and_grad` `temp_size_in_bytes(L=16) <= 2.0 * temp_size_in_bytes(L=1)` gate.
