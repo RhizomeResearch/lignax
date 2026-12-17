@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
+import jax.export
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.sharding import AxisType, Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 from jax.typing import DTypeLike
 from tests.conftest import (
     assert_aux_data_allowed,
@@ -19,10 +22,12 @@ from tests.conftest import (
     assert_bitwise_equal as _assert_f32_bitwise_equal,
 )
 
-from lignax import formats, presets
+from lignax import formats, numerics, presets
+from lignax.errors import ComputeCompatibilityError, LignaxError
 from lignax.formats import Format
 from lignax.numerics import (
     dequantize,
+    estimate_absmax,
     fake_quant,
     quantize_raw,
     representable_range,
@@ -35,11 +40,13 @@ from lignax.rounding import (
     _ste_box_bound,
     _ste_decoupled,
     _ste_lower_bound,
+    _stochastic_bits_u32,
     round_to,
     ste_clipped,
     ste_identity,
 )
 from lignax.spec import (
+    AbsMax,
     Block,
     Channel,
     Encoding,
@@ -56,6 +63,60 @@ from lignax.spec import (
     per_token,
     storage_bits,
 )
+
+
+def _ref_threefry_2x32_12(
+    key_words_u32: np.ndarray, shape: tuple[int, ...]
+) -> np.ndarray:
+    """Standalone pure-NumPy 12-round Weyl-premixed Threefry-2x32-12 reference."""
+    if 0 in shape:
+        return np.zeros(shape, dtype=np.uint32)
+    mask = np.uint32(0xFFFFFFFF)
+    k0 = np.uint32(int(key_words_u32[0]) ^ 0x9E3779B9)
+    k1 = np.uint32(int(key_words_u32[1]) ^ 0xBB67AE85)
+    k2 = np.uint32(int(k0) ^ int(k1) ^ 0x1BD11BDA)
+    ks = (k0, k1, k2)
+    rots = (13, 15, 26, 6, 17, 29, 16, 24)
+    if len(shape) == 0:
+        x0 = np.asarray(k0, dtype=np.uint32)
+        x1 = np.asarray(k1, dtype=np.uint32)
+    else:
+        left_axes: list[int] = []
+        right_axes: list[int] = []
+        left_prod = 1
+        right_prod = 1
+        for ax_i, dim in enumerate(shape):
+            if left_prod <= right_prod:
+                left_axes.append(ax_i)
+                left_prod *= dim
+            else:
+                right_axes.append(ax_i)
+                right_prod *= dim
+        grids = np.indices(shape, dtype=np.uint32)
+        with np.errstate(over="ignore"):
+            x0 = (grids[left_axes[0]] + k0).astype(np.uint32)
+            for ax_i in left_axes[1:]:
+                x0 = (x0 * np.uint32(shape[ax_i] & 0xFFFFFFFF) + grids[ax_i]).astype(
+                    np.uint32
+                )
+            if right_axes:
+                x1 = (grids[right_axes[0]] + k1).astype(np.uint32)
+                for ax_i in right_axes[1:]:
+                    x1 = (
+                        x1 * np.uint32(shape[ax_i] & 0xFFFFFFFF) + grids[ax_i]
+                    ).astype(np.uint32)
+            else:
+                x1 = np.full(shape, k1, dtype=np.uint32)
+    with np.errstate(over="ignore"):
+        for r in range(12):
+            x0 = (x0 + x1).astype(np.uint32)
+            rot = np.uint32(rots[r & 7])
+            x1 = (((x1 << rot) | (x1 >> np.uint32(32 - int(rot)))) & mask) ^ x0
+            if (r + 1) % 4 == 0:
+                inj = (r + 1) // 4
+                x0 = (x0 + ks[inj % 3]).astype(np.uint32)
+                x1 = (x1 + ks[(inj + 1) % 3] + np.uint32(inj)).astype(np.uint32)
+    return x0
 
 
 def _custom_scale_equivariant_estimator(
@@ -107,7 +168,11 @@ def test_codebook_codes_preserve_rounding_ties_and_nan(rounding):
     elif rounding == "floor":
         expected = [0, 0, 0, 1, 2, 3, 4, 4, 2]
     else:
-        draws = np.asarray(jax.random.uniform(key, x.shape))
+        assert key is not None
+        bits = _ref_threefry_2x32_12(
+            np.asarray(jax.random.key_data(key), dtype=np.uint32), x.shape
+        )
+        draws = (bits >> np.uint32(9)).astype(np.float32) * np.float32(2.0**-23)
         expected = [
             0,
             0,
@@ -1246,3 +1311,253 @@ class TestMicroscalingAndSpecValidation:
         np.testing.assert_array_equal(
             np.asarray(clamped_nv_zero), np.array([[True, True]])
         )
+
+
+class TestComputeFoundationsPhase1:
+    def test_compute_compatibility_error_contract(self) -> None:
+        err = ComputeCompatibilityError("native", "grad_rhs", "unsupported format")
+        assert isinstance(err, LignaxError)
+        assert isinstance(err, ValueError)
+        assert err.backend == "native"
+        assert err.gemm == "grad_rhs"
+        assert err.reason == "unsupported format"
+        assert "backend='native'" in str(err)
+        assert "gemm='grad_rhs'" in str(err)
+        assert "unsupported format" in str(err)
+
+    def test_stochastic_bits_u32_reference_vmap_sharding_and_guards(self) -> None:
+        key = jax.random.key(123)
+        raw_words = np.asarray(jax.random.key_data(key), dtype=np.uint32)
+        for shape in ((), (7,), (4, 8), (2, 3, 5), (0, 4)):
+            got = np.asarray(_stochastic_bits_u32(key, shape))
+            expected = _ref_threefry_2x32_12(raw_words, shape)
+            np.testing.assert_array_equal(got, expected)
+
+        # 4-word RBG key and legacy uint32 (2,) / (4,) keys
+        rbg_key = jax.random.key(7, impl="rbg")
+        rbg_raw = np.asarray(jax.random.key_data(rbg_key), dtype=np.uint32)
+        rbg_folded = np.bitwise_xor(rbg_raw[:2], rbg_raw[2:])
+        np.testing.assert_array_equal(
+            np.asarray(_stochastic_bits_u32(rbg_key, (3, 4))),
+            _ref_threefry_2x32_12(rbg_folded, (3, 4)),
+        )
+        legacy2 = jnp.asarray(raw_words, dtype=jnp.uint32)
+        np.testing.assert_array_equal(
+            np.asarray(_stochastic_bits_u32(legacy2, (3, 4))),
+            _ref_threefry_2x32_12(raw_words, (3, 4)),
+        )
+        legacy4 = jnp.asarray(rbg_raw, dtype=jnp.uint32)
+        np.testing.assert_array_equal(
+            np.asarray(_stochastic_bits_u32(legacy4, (3, 4))),
+            _ref_threefry_2x32_12(rbg_folded, (3, 4)),
+        )
+
+        # vmap over batched keys matches elementwise unbatched calls bit-for-bit
+        batched_keys = jax.random.split(key, 5)
+        vmapped = jax.vmap(lambda k: _stochastic_bits_u32(k, (4, 6)))(batched_keys)
+        expected_vmap = np.stack(
+            [
+                np.asarray(_stochastic_bits_u32(batched_keys[i], (4, 6)))
+                for i in range(5)
+            ],
+            axis=0,
+        )
+        np.testing.assert_array_equal(np.asarray(vmapped), expected_vmap)
+
+        # AxisType.Auto vs AxisType.Explicit bit-identity and out_sharding preservation
+        devices = jax.devices()
+        if len(devices) >= 4:
+            mesh_auto = Mesh(
+                np.array(devices[:4]).reshape(2, 2),
+                ("dp", "tp"),
+                axis_types=(AxisType.Auto, AxisType.Auto),
+            )
+            mesh_exp = Mesh(
+                np.array(devices[:4]).reshape(2, 2),
+                ("dp", "tp"),
+                axis_types=(AxisType.Explicit, AxisType.Explicit),
+            )
+            x_host = jnp.ones((8, 16), dtype=jnp.float32)
+            with jax.set_mesh(mesh_auto):
+                sh_auto = NamedSharding(mesh_auto, P("dp", "tp"))
+                x_auto = jax.device_put(x_host, sh_auto)
+                bits_auto = jax.jit(
+                    lambda x: _stochastic_bits_u32(key, x.shape, like=x)
+                )(x_auto)
+            with jax.set_mesh(mesh_exp):
+                sh_exp = NamedSharding(mesh_exp, P("dp", "tp"))
+                x_exp = jax.device_put(x_host, sh_exp)
+                bits_exp = jax.jit(
+                    lambda x: _stochastic_bits_u32(key, x.shape, like=x)
+                )(x_exp)
+                assert bits_exp.sharding == sh_exp
+            np.testing.assert_array_equal(np.asarray(bits_auto), np.asarray(bits_exp))
+            np.testing.assert_array_equal(
+                np.asarray(bits_exp), _ref_threefry_2x32_12(raw_words, (8, 16))
+            )
+
+        # Fail-closed validation on invalid/symbolic shapes and malformed/batched keys
+        sym_b = jax.export.symbolic_shape("B, 8")[0]
+        for bad_shape in ((sym_b, 8), (-1, 4), (True, 4), [4, 4]):
+            with pytest.raises(ValueError, match="shape"):
+                _stochastic_bits_u32(key, bad_shape)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValueError, match="0D PRNG key"):
+            _stochastic_bits_u32(batched_keys, (4,))
+        with pytest.raises(ValueError, match="PRNG key"):
+            _stochastic_bits_u32(jnp.zeros((3,), dtype=jnp.uint32), (4,))
+        with pytest.raises(ValueError, match="dtype"):
+            _stochastic_bits_u32(jnp.zeros((2,), dtype=jnp.float32), (4,))
+
+    def test_e8m0_ceil_boundaries_qspec_and_fallback(self) -> None:
+        # Verify AbsMax(e8m0_rounding=...) validation & JSON round-trip
+        assert absmax == AbsMax("floor")
+        with pytest.raises(ValueError, match="e8m0_rounding"):
+            AbsMax(e8m0_rounding="nearest")  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValueError, match="float8_e8m0fnu"):
+            QSpec(presets.w8_per_channel.encoding, AbsMax("ceil"))
+
+        mxfp8_ceil = replace(presets.mxfp8, range=AbsMax("ceil"))
+        d_floor = presets.mxfp8.to_dict()
+        assert d_floor["range"] == {"kind": "absmax"}
+        d_ceil = mxfp8_ceil.to_dict()
+        assert d_ceil["range"] == {"kind": "absmax", "e8m0_rounding": "ceil"}
+        assert QSpec.from_dict(d_ceil) == mxfp8_ceil
+        d_explicit_floor = {
+            **d_floor,
+            "range": {"kind": "absmax", "e8m0_rounding": "floor"},
+        }
+        assert QSpec.from_dict(d_explicit_floor).range is absmax
+        with pytest.raises(ValueError, match="absmax range descriptor"):
+            QSpec.from_dict({**d_floor, "range": {"kind": "absmax", "extra": 1}})
+
+        # Pure-uint32 ceil boundaries across formats (subnormals down to 2^-149, qmax +- 1 ULP)
+        for qmax in (1.0, 6.0, 448.0, 57344.0):
+            below = np.nextafter(np.float32(qmax), np.float32(0.0))
+            above = np.nextafter(np.float32(qmax), np.float32(np.inf))
+            half_exact = np.float32(qmax) * np.float32(0.5)
+            half_above = np.nextafter(half_exact, np.float32(np.inf))
+            sub_min = np.uint32(1).view(np.float32)  # 2^-149
+            sub_max = np.uint32(0x007FFFFF).view(np.float32)  # (2^23 - 1) * 2^-149
+            sub_exact = np.float32(qmax) * np.float32(2.0**-127)
+            amax_arr = jnp.asarray(
+                [
+                    0.0,
+                    sub_min,
+                    sub_max,
+                    sub_exact,
+                    half_exact,
+                    half_above,
+                    below,
+                    np.float32(qmax),
+                    above,
+                    np.inf,
+                    np.nan,
+                ],
+                dtype=jnp.float32,
+            )
+            scales_c, clamped_c = numerics._quantize_e8m0_scale_with_clamp(
+                amax_arr, qmax, rounding="ceil"
+            )
+            codes_u8 = np.asarray(jax.lax.bitcast_convert_type(scales_c, jnp.uint8))
+            assert codes_u8[0] == 0  # 0.0 -> 0x00
+            assert not bool(clamped_c[0])
+            assert codes_u8[1] == 0  # 2^-149 -> 0x00 (clamped)
+            assert bool(clamped_c[1])
+            assert codes_u8[3] == 0  # qmax * 2^-127 -> exact 2^-127 (unclamped)
+            assert not bool(clamped_c[3])
+            assert codes_u8[4] == 126  # 0.5 * qmax -> 2^-1
+            assert codes_u8[5] == 127  # nextafter(0.5 * qmax, inf) -> 2^0
+            assert codes_u8[6] == 127  # nextafter(qmax, 0) -> 2^0
+            assert codes_u8[7] == 127  # qmax -> 2^0
+            assert codes_u8[8] == 128  # nextafter(qmax, inf) -> 2^1
+            assert codes_u8[9] == 254 and bool(clamped_c[9])  # +Inf -> 0xFE
+            assert codes_u8[10] == 255 and not bool(clamped_c[10])  # NaN -> 0xFF
+
+        # zero_fallback_scale under floor vs ceil (power-of-two vs non-power-of-two)
+        s_f, _, _, _, _ = scales_from_range(
+            jnp.zeros((1,), dtype=jnp.float32),
+            jnp.zeros((1,), dtype=jnp.float32),
+            presets.mxfp8.encoding,
+            zero_fallback_scale=0.75,
+            e8m0_rounding="floor",
+        )
+        s_c, _, _, _, _ = scales_from_range(
+            jnp.zeros((1,), dtype=jnp.float32),
+            jnp.zeros((1,), dtype=jnp.float32),
+            presets.mxfp8.encoding,
+            zero_fallback_scale=0.75,
+            e8m0_rounding="ceil",
+        )
+        s_c_pow2, _, _, _, _ = scales_from_range(
+            jnp.zeros((1,), dtype=jnp.float32),
+            jnp.zeros((1,), dtype=jnp.float32),
+            presets.mxfp8.encoding,
+            zero_fallback_scale=0.5,
+            e8m0_rounding="ceil",
+        )
+        assert float(s_f.astype(jnp.float32)[0]) == 0.5
+        assert float(s_c.astype(jnp.float32)[0]) == 1.0
+        assert float(s_c_pow2.astype(jnp.float32)[0]) == 0.5
+
+        with pytest.raises(ValueError, match="float8_e8m0fnu"):
+            estimate_absmax(
+                jnp.ones((4, 8), dtype=jnp.float32),
+                presets.w8_per_channel.encoding,
+                1e-7,
+                e8m0_rounding="ceil",
+            )
+        with pytest.raises(ValueError, match="Invalid e8m0_rounding"):
+            scales_from_range(
+                jnp.zeros((1,), dtype=jnp.float32),
+                jnp.ones((1,), dtype=jnp.float32),
+                presets.mxfp8.encoding,
+                e8m0_rounding="bad",  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_quantize_raw_native_float_rtn_bit_identity_and_decode_barrier(
+        self,
+    ) -> None:
+        rng = np.random.default_rng(7)
+        x = jnp.asarray(rng.normal(0.0, 2.5, size=(16, 32)), dtype=jnp.float32)
+        fp8_e5_spec = QSpec(
+            Encoding(
+                formats.get("fp8_e5m2"),
+                (ScaleLevel(Tensor(), "float32", True),),
+            ),
+            absmax,
+        )
+        for sp in (
+            presets.mxfp8,
+            replace(presets.mxfp8, range=AbsMax("ceil")),
+            presets.mxfp4,
+            presets.nvfp4,
+            presets.nvfp4_2d,
+            fp8_e5_spec,
+        ):
+            c_ref, s_ref, zp_ref, gs_ref = quantize_raw(x, sp)
+            c_nat, s_nat, zp_nat, gs_nat = numerics._quantize_raw(
+                x, sp, native_float_rtn=True
+            )
+            _assert_f32_bitwise_equal(c_nat, c_ref)
+            _assert_f32_bitwise_equal(s_nat, s_ref)
+            assert zp_nat is None and zp_ref is None
+            if gs_ref is None:
+                assert gs_nat is None
+            else:
+                assert gs_nat is not None
+                _assert_f32_bitwise_equal(gs_nat, gs_ref)
+
+        # Verify decode-only optimization_barrier on narrow float scale widening (nvfp4)
+        jaxpr_nat = jax.make_jaxpr(
+            lambda v: numerics._quantize_raw(v, presets.nvfp4, native_float_rtn=True)
+        )(x)
+        jaxpr_emu = jax.make_jaxpr(lambda v: quantize_raw(v, presets.nvfp4))(x)
+        nat_prims = [e.primitive.name for e in jaxpr_nat.jaxpr.eqns]
+        emu_prims = [e.primitive.name for e in jaxpr_emu.jaxpr.eqns]
+        assert "optimization_barrier" in nat_prims
+        assert "optimization_barrier" not in emu_prims
+        # Returned codes and scale are NOT produced by optimization_barrier
+        out_vars = set(jaxpr_nat.jaxpr.outvars)
+        for eqn in jaxpr_nat.jaxpr.eqns:
+            if eqn.primitive.name == "optimization_barrier":
+                assert out_vars.isdisjoint(eqn.outvars)

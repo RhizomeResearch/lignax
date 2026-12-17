@@ -22,6 +22,7 @@ from lignax.rounding import (
     _ste_lower_bound,
 )
 from lignax.spec import (
+    AbsMax,
     Block,
     Block2D,
     Channel,
@@ -342,6 +343,9 @@ class StaticQuantizer:
             denom = fmt.qmax if lvl.symmetric else (fmt.qmax - fmt.qmin)
             zero_fb = spec.range.zero_init_scale / denom
 
+        e8m0_rounding = (
+            spec.range.e8m0_rounding if isinstance(spec.range, AbsMax) else "floor"
+        )
         scale, zp_raw, _gs, _eps_c, _sc_c = numerics.scales_from_range(
             r_min_f32,
             r_max_f32,
@@ -349,6 +353,7 @@ class StaticQuantizer:
             eps=spec.eps,
             zero_fallback_scale=zero_fb,
             centered_zero_point=False,
+            e8m0_rounding=e8m0_rounding,
         )
         zp = None if zp_raw is None else jax.lax.stop_gradient(zp_raw)
 

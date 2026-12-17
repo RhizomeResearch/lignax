@@ -1277,3 +1277,11 @@ class TestHostPackingAndCodeValidation:
             lambda: validate_codes_host(vals_i8_n, formats.get("int8_narrow"))
         )
         assert val_i8_peak <= const_overhead
+
+    def test_qarray_op_error_hint_mentions_compute(self) -> None:
+        qa = quantize(jnp.ones((4, 8), dtype=jnp.float32), presets.w8_per_channel)
+        with pytest.raises(TypeError) as exc_info:
+            _ = qa + 1.0
+        msg = str(exc_info.value)
+        assert "lignax.compute.linear" in msg
+        assert "lignax.compute.dot_general" in msg

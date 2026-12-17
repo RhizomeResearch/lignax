@@ -26,7 +26,6 @@ from lignax.plan import (
     Rule,
     _require_nonempty_str,
 )
-from lignax.ptq import _strict_json_dumps, _strict_json_loads
 from lignax.qarray import QArray
 from lignax.quantizer import FakeQuantized
 from lignax.rounding import _check_real_floating
@@ -34,6 +33,8 @@ from lignax.spec import (
     Encoding,
     QSpec,
     _require_exact_keys,
+    _strict_json_dumps,
+    _strict_json_loads,
     normalize_float_dtype_name,
     storage_bits,
 )

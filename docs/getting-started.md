@@ -1,9 +1,10 @@
 # Getting Started
 
-Lignax is a pure-JAX quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero runtime dependencies on Equinox,
-Flax, Optax, ONNX, ONNX Runtime, or TensorRT. It provides the core numerical primitives, PyTree containers, declarative
-plans, and lifecycle transforms needed for quantization-aware training (QAT), quantized weight storage, checkpoint
-serialization, and ONNX export lowering.
+Lignax is a pure-JAX quantization and low-precision compute library (`jax>=0.11.2`, `ml-dtypes>=0.5.0`) with zero
+runtime dependencies on Equinox, Flax, Optax, ONNX, ONNX Runtime, or TensorRT. It provides the core numerical
+primitives, PyTree containers, declarative plans, lifecycle transforms, calibration/PTQ/allocation tools, and native
+FP8/MXFP8/NVFP4 compute primitives (`lignax.compute`) needed across QAT, PTQ, quantized storage, and low-precision
+training.
 
 ## Installation
 
@@ -119,10 +120,10 @@ raw_weights = lignax.strip(qat_model)
 | `presets.w4_per_channel` | `int4_narrow` | `Channel((-1,))`                           | `float32`                   | `learned()` | Normative   |
 | `presets.w8_per_channel` | `int8_narrow` | `Channel((-1,))`                           | `float32`                   | `absmax`    | Normative   |
 | `presets.a8_per_tensor`  | `int8`        | `Tensor()`                                 | `float32`                   | `absmax`    | Normative   |
-| `presets.mxfp4`          | `fp4_e2m1fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Provisional |
-| `presets.mxfp8`          | `fp8_e4m3fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Provisional |
-| `presets.nvfp4`          | `fp4_e2m1fn`  | `Block(-1, 16)` + `Tensor()`               | `float8_e4m3fn` + `float32` | `absmax`    | Provisional |
-| `presets.nvfp4_2d`       | `fp4_e2m1fn`  | `Block2D((-2, -1), (16, 16))` + `Tensor()` | `float8_e4m3fn` + `float32` | `absmax`    | Provisional |
+| `presets.mxfp4`          | `fp4_e2m1fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Normative   |
+| `presets.mxfp8`          | `fp8_e4m3fn`  | `Block(-1, 32)`                            | `float8_e8m0fnu`            | `absmax`    | Normative   |
+| `presets.nvfp4`          | `fp4_e2m1fn`  | `Block(-1, 16)` + `Tensor()`               | `float8_e4m3fn` + `float32` | `absmax`    | Normative   |
+| `presets.nvfp4_2d`       | `fp4_e2m1fn`  | `Block2D((-2, -1), (16, 16))` + `Tensor()` | `float8_e4m3fn` + `float32` | `absmax`    | Normative   |
 | `presets.nf4`            | `nf4`         | `Block(-1, 64)`                            | `float32`                   | `absmax`    | Provisional |
 
 Use `presets.make_nf4(block_size=64, *, two_level_scale=False)` to customize the NF4 block size or enable two-level
@@ -131,6 +132,8 @@ Use `presets.make_nf4(block_size=64, *, two_level_scale=False)` to customize the
 
 ## Next Steps
 
+- [Low-Precision Compute](./low-precision-compute.md) — Native FP8, MXFP8, and NVFP4 training and frozen-`QArray`
+  inference (`lignax.compute`), `vmap` batch coalescing, research FP4 recipes, and multi-GPU GSPMD/`shard_map`.
 - [Formats, Encodings, and Specs](./formats-and-specs.md) — Custom formats, granularities, rounding, and numerical
   guarantees.
 - [Plans, Lifecycle, and QAT](./plans-and-qat.md) — Rules, manifests, optimizer masks, hygiene, telemetry, and

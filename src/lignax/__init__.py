@@ -7,10 +7,11 @@ import importlib.metadata
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from lignax import allocate, calibrate, ptq
+    from lignax import allocate, calibrate, compute, ptq
 
 from lignax import export_ops, formats, numerics, packing, paths, presets, spec
 from lignax.errors import (
+    ComputeCompatibilityError,
     LignaxError,
     PartitionedNodeError,
     PlanCompatibilityError,
@@ -131,6 +132,7 @@ __all__ = [
     "Block2D",
     "Channel",
     "CodebookFormat",
+    "ComputeCompatibilityError",
     "CustomRangeEstimator",
     "DynamicQuantizer",
     "Encoding",
@@ -173,6 +175,7 @@ __all__ = [
     "clip_latent",
     "combine",
     "compile_plan",
+    "compute",
     "convert",
     "converted_template",
     "decay_mask",
@@ -225,7 +228,9 @@ __all__ = [
     "with_compute_dtype",
 ]
 
-_LAZY_SUBMODULES: frozenset[str] = frozenset({"allocate", "calibrate", "ptq"})
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"allocate", "calibrate", "compute", "ptq"}
+)
 
 
 def __getattr__(name: str) -> Any:

@@ -1605,3 +1605,17 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         verify_plan_compatibility(
             abstract_model, manifest, checkpoint_manifest=loaded_manifest
         )
+
+        # Shared Tier-3 strict JSON helpers reject NaN/Infinity and non-str payloads
+        from lignax.spec import _strict_json_dumps, _strict_json_loads
+
+        assert _strict_json_loads(_strict_json_dumps({"b": 1, "a": 2})) == {
+            "a": 2,
+            "b": 1,
+        }
+        with pytest.raises(ValueError, match="Out of range float"):
+            _strict_json_dumps({"x": float("nan")})
+        with pytest.raises(ValueError, match="Non-finite JSON constant"):
+            _strict_json_loads('{"x": NaN}')
+        with pytest.raises(TypeError, match="JSON payload must be a str"):
+            _strict_json_loads(b"{}")  # ty: ignore[invalid-argument-type]

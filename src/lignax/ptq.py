@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -45,6 +44,8 @@ from lignax.spec import (
     ScaleLevel,
     Tensor,
     _require_exact_keys,
+    _strict_json_dumps,
+    _strict_json_loads,
     fixed,
     normalize_float_dtype_name,
     validate_aux_data_object,
@@ -60,22 +61,6 @@ MissingStatsPolicy = Literal["error", "rtn"]
 _VALID_PTQ_METHODS: frozenset[str] = frozenset({"rtn", "mse", "gptq"})
 _VALID_MISSING_POLICIES: frozenset[str] = frozenset({"error", "rtn"})
 _UNSET: Any = object()
-
-
-def _reject_nonfinite_json_constant(token: str) -> Any:
-    msg = f"Non-finite JSON constant {token!r} is not allowed"
-    raise ValueError(msg)
-
-
-def _strict_json_loads(payload: str) -> Any:
-    if type(payload) is not str:
-        msg = f"JSON payload must be a str, got {type(payload).__name__}"
-        raise TypeError(msg)
-    return json.loads(payload, parse_constant=_reject_nonfinite_json_constant)
-
-
-def _strict_json_dumps(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _reraise_with_context(exc: Exception, msg: str) -> NoReturn:

@@ -1,7 +1,7 @@
 # Lignax
 
-A pure-JAX quantization library (`jax>=0.11.1`, `ml-dtypes>=0.5.0`) with zero dependencies on Equinox, Flax, Optax,
-ONNX, ONNX Runtime, or TensorRT.
+A pure-JAX quantization and low-precision compute library (`jax>=0.11.2`, `ml-dtypes>=0.5.0`) with zero dependencies on
+Equinox, Flax, Optax, ONNX, ONNX Runtime, or TensorRT.
 
 The name *Lignax* is a botanical analogy (*lignin* + the `-ax` suffix for JAX): just as lignin hardens soft plant tissue
 into a compact, rigid structure, quantization hardens floating-point weights into compact low-precision formats. It
@@ -42,12 +42,20 @@ plan = lignax.QuantPlan(
 qat_model = lignax.prepare(model, plan, compute_dtype="bfloat16")
 resolved = lignax.resolve(qat_model)  # fake-quantized bfloat16 weights
 q_model = lignax.convert(qat_model)  # frozen native int4 QArray weights
+
+# Native low-precision FP8 / MXFP8 / NVFP4 matrix multiplication (lazy subpackage)
+x = jax.random.normal(jax.random.key(1), (8, 32), dtype=jnp.bfloat16)
+w = jax.random.normal(jax.random.key(2), (16, 32), dtype=jnp.bfloat16)
+y = lignax.compute.linear(x, w, policy=lignax.compute.presets.fp8_rowwise, backend="native")
 ```
 
 ## Documentation
 
 - [Getting Started](./docs/getting-started.md) — Installation, core concepts, end-to-end QAT walkthrough, and built-in
   presets.
+- [Low-Precision Compute](./docs/low-precision-compute.md) — Native FP8, MXFP8, and NVFP4 (`lignax.compute`) training
+  and frozen-`QArray` inference, `vmap` batch coalescing, research FP4 recipes (`FourOverSix`, `Quartet II` `MS-EDEN`),
+  and multi-GPU GSPMD/`shard_map`.
 - [Formats, Encodings, and Specs](./docs/formats-and-specs.md) — Element formats, negative-from-right granularities,
   `Encoding`, `QSpec`, rounding, and numerical guarantees.
 - [Plans, Lifecycle, and QAT](./docs/plans-and-qat.md) — `QuantPlan` rules, `explain`, `PlanManifest`, quantizer nodes,

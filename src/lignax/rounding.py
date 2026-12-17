@@ -6,6 +6,7 @@ import functools
 from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
+import jax.core
 import jax.numpy as jnp
 
 if TYPE_CHECKING:
@@ -38,10 +39,177 @@ def _validate_rounding(rounding: str, key: Array | None) -> None:
         raise ValueError(msg)
 
 
-def _uniform_f32_01(key: Array, shape: tuple[int, ...]) -> Array:
+_THREEFRY2X32_ROUNDS = 12
+_THREEFRY2X32_ROTS: tuple[int, ...] = (13, 15, 26, 6, 17, 29, 16, 24)
+_THREEFRY2X32_PARITY = 0x1BD11BDA
+_THREEFRY2X32_WEYL0 = 0x9E3779B9
+_THREEFRY2X32_WEYL1 = 0xBB67AE85
+
+
+def _key_to_words(key: Array) -> Array:
+    """Extract 2-word ``uint32`` state from a single PRNG key."""
+    if not hasattr(key, "dtype") or not hasattr(key, "shape"):
+        msg = f"Expected a JAX PRNG key array, got {type(key).__name__}"
+        raise ValueError(msg)
+    is_typed = bool(jax.dtypes.issubdtype(key.dtype, jax.dtypes.prng_key))
+    if is_typed:
+        if key.ndim != 0:
+            msg = f"Expected a single 0D PRNG key, got shape {key.shape!r}"
+            raise ValueError(msg)
+        raw = jax.random.key_data(key)
+    else:
+        if not jnp.issubdtype(key.dtype, jnp.integer):
+            msg = f"Unsupported PRNG key dtype {key.dtype!r}"
+            raise ValueError(msg)
+        raw = jnp.asarray(key, dtype=jnp.uint32)
+    if raw.shape == (2,):
+        return raw
+    if raw.shape == (4,):
+        return jax.lax.bitwise_xor(raw[:2], raw[2:])
+    if is_typed:
+        return jax.random.bits(key, (2,), dtype=jnp.uint32)
+    msg = f"Expected a single PRNG key with shape (2,) or (4,), got shape {raw.shape!r}"
+    raise ValueError(msg)
+
+
+def _rotl32(x: Array, bits: int) -> Array:
+    return jax.lax.bitwise_or(
+        jax.lax.shift_left(x, jnp.uint32(bits)),
+        jax.lax.shift_right_logical(x, jnp.uint32(32 - bits)),
+    )
+
+
+def _explicit_iota_sharding(like: Any, shape: tuple[int, ...]) -> Any:
+    """Return ``like``'s explicit NamedSharding when active and shape-matched."""
+    if like is None or not jax.sharding.get_abstract_mesh().explicit_axes:
+        return None
+    if tuple(getattr(like, "shape", ())) != shape:
+        return None
+    sharding = (
+        jax.typeof(like).sharding
+        if isinstance(like, (jax.Array, jax.core.Tracer))
+        else getattr(like, "sharding", None)
+    )
+    if (
+        isinstance(sharding, jax.sharding.NamedSharding)
+        and getattr(sharding, "spec", None) is not None
+        and len(sharding.spec) <= len(shape)
+    ):
+        return sharding
+    return None
+
+
+def _threefry_u32_impl(
+    key_words: Array,
+    shape: tuple[int, ...],
+    out_sharding: Any = None,
+) -> Array:
+    """Elementwise 12-round Weyl-premixed Threefry-2x32-12 ``uint32`` generator.
+
+    Avoids ``jax.random.bits``'s ``iota_2x32_shape`` CSE / horizontal-fusion HBM spikes
+    across equal-shaped layers while preserving 1-device, Auto, Explicit, and vmap parity.
+    """
+    if 0 in shape:
+        return jnp.zeros(shape, dtype=jnp.uint32, out_sharding=out_sharding)
+
+    k0 = jax.lax.bitwise_xor(key_words[0], jnp.uint32(_THREEFRY2X32_WEYL0))
+    k1 = jax.lax.bitwise_xor(key_words[1], jnp.uint32(_THREEFRY2X32_WEYL1))
+    k2 = jax.lax.bitwise_xor(
+        jax.lax.bitwise_xor(k0, k1), jnp.uint32(_THREEFRY2X32_PARITY)
+    )
+    ks = (k0, k1, k2)
+
+    def _bcast(word: Array) -> Array:
+        if len(shape) == 0:
+            return word
+        return jax.lax.broadcast_in_dim(word, shape, (), out_sharding=out_sharding)
+
+    def _fold_iota_axes(axes: list[int], k_word: Array) -> Array:
+        if not axes:
+            return _bcast(k_word)
+        acc = jax.lax.add(
+            jax.lax.broadcasted_iota(
+                jnp.uint32, shape, axes[0], out_sharding=out_sharding
+            ),
+            _bcast(k_word),
+        )
+        for ax_i in axes[1:]:
+            acc = jax.lax.add(
+                jax.lax.mul(acc, _bcast(jnp.uint32(shape[ax_i] & 0xFFFFFFFF))),
+                jax.lax.broadcasted_iota(
+                    jnp.uint32, shape, ax_i, out_sharding=out_sharding
+                ),
+            )
+        return acc
+
+    if len(shape) == 0:
+        x0, x1 = k0, k1
+    else:
+        left_axes: list[int] = []
+        right_axes: list[int] = []
+        left_prod = 1
+        right_prod = 1
+        for ax_i, dim in enumerate(shape):
+            if left_prod <= right_prod:
+                left_axes.append(ax_i)
+                left_prod *= dim
+            else:
+                right_axes.append(ax_i)
+                right_prod *= dim
+
+        x0 = _fold_iota_axes(left_axes, k0)
+        x1 = _fold_iota_axes(right_axes, k1)
+
+    for round_idx in range(_THREEFRY2X32_ROUNDS):
+        x0 = jax.lax.add(x0, x1)
+        x1 = jax.lax.bitwise_xor(_rotl32(x1, _THREEFRY2X32_ROTS[round_idx & 7]), x0)
+        if (round_idx + 1) % 4 == 0:
+            inj = (round_idx + 1) // 4
+            x0 = jax.lax.add(x0, _bcast(ks[inj % 3]))
+            x1 = jax.lax.add(
+                x1,
+                _bcast(jax.lax.add(ks[(inj + 1) % 3], jnp.uint32(inj))),
+            )
+    return x0
+
+
+_threefry_u32_jit = jax.jit(_threefry_u32_impl, static_argnums=(1, 2))
+
+
+def _stochastic_bits_u32(
+    key: Array, shape: tuple[int, ...], *, like: Any = None
+) -> Array:
+    """Return elementwise ``uint32`` Threefry-2x32-12 bits via a shape-cached JIT kernel."""
+    if type(shape) is not tuple or any(type(d) is not int or d < 0 for d in shape):
+        msg = f"shape must be a tuple of non-negative concrete ints, got {shape!r}"
+        raise ValueError(msg)
+    key_words = _key_to_words(key)
+    out_sharding = _explicit_iota_sharding(like, shape)
+    return _threefry_u32_jit(key_words, shape, out_sharding)
+
+
+def _uniform_f32_from_bits(bits_u32: Array) -> Array:
+    """Convert ``uint32`` bits to uniform float32 values in ``[0, 1)`` using 23-bit mantissa."""
+    return (bits_u32 >> jnp.uint32(9)).astype(jnp.float32) * jnp.float32(2.0**-23)
+
+
+def _uniform_f32_01(key: Array, shape: tuple[int, ...], *, like: Any = None) -> Array:
     """Sample uniform float32 values in [0, 1) using 23-bit mantissa precision without float64 promotion."""
-    bits = jax.random.bits(key, shape, dtype=jnp.uint32)
-    return (bits >> jnp.uint32(9)).astype(jnp.float32) * jnp.float32(2.0**-23)
+    return _uniform_f32_from_bits(_stochastic_bits_u32(key, shape, like=like))
+
+
+def _round_stochastic_from_bits(x: Array, bits_u32: Array) -> Array:
+    """Stochastically round floating ``x`` using pre-generated ``uint32`` bits."""
+    u = _uniform_f32_from_bits(bits_u32)
+    finite = jnp.isfinite(x)
+    x_safe = jnp.where(finite, x, jnp.zeros_like(x))
+    lo = jnp.floor(x_safe)
+    if x.dtype == jnp.float64:
+        frac = (x_safe - lo).astype(jnp.float32)
+    else:
+        frac = x_safe.astype(jnp.float32) - lo.astype(jnp.float32)
+    res = lo + (u < frac).astype(x.dtype)
+    return jnp.where(finite, res, x)
 
 
 def _canonicalize_zero_f32(q: Array) -> Array:
@@ -57,16 +225,8 @@ def round_to(x: Array, mode: str, *, key: Array | None = None) -> Array:
     if mode == "floor":
         return jnp.floor(x)
     assert key is not None
-    u = _uniform_f32_01(key, x.shape)
-    finite = jnp.isfinite(x)
-    x_safe = jnp.where(finite, x, jnp.zeros_like(x))
-    lo = jnp.floor(x_safe)
-    if x.dtype == jnp.float64:
-        frac = (x_safe - lo).astype(jnp.float32)
-    else:
-        frac = x_safe.astype(jnp.float32) - lo.astype(jnp.float32)
-    res = lo + (u < frac).astype(x.dtype)
-    return jnp.where(finite, res, x)
+    bits = _stochastic_bits_u32(key, x.shape, like=x)
+    return _round_stochastic_from_bits(x, bits)
 
 
 def _hard_clip(v: Array, lo: Array | float, hi: Array | float) -> Array:

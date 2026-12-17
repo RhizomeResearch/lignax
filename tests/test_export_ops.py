@@ -50,21 +50,61 @@ _IMPORT_TIERS: dict[str, int] = {
     "hygiene": 9,
     "lifecycle": 10,
     "calibrate": 11,
+    "compute": 11,
     "ptq": 12,
     "allocate": 13,
     "__init__": 14,
 }
+_DESIGN02_MODULES: frozenset[str] = frozenset({"calibrate", "ptq", "allocate"})
+_COMPUTE_SUB_TIERS: dict[str, int] = {
+    "_policy": 0,
+    "_capabilities": 1,
+    "_backends": 2,
+    "_prim": 3,
+    "_ops": 4,
+    "presets": 5,
+    "__init__": 6,
+}
 
 
-def _collect_runtime_lignax_imports(source_path: Path) -> set[str]:
-    """Parse runtime lignax.* imports from a module, pruning `if TYPE_CHECKING:` blocks."""
+def _collect_runtime_lignax_imports(
+    source_path: Path, *, subpackage: str | None = None
+) -> tuple[set[str], set[str]]:
+    """Parse runtime lignax.* imports from a module, pruning `if TYPE_CHECKING:` blocks.
+
+    Returns ``(top_level_deps, subpackage_deps)``.
+    """
     tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    imported: set[str] = set()
+    top_deps: set[str] = set()
+    sub_deps: set[str] = set()
 
     def _is_type_checking_guard(test: ast.expr) -> bool:
         if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
             return True
         return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+
+    def _record_abs_module(
+        mod_name: str, imported_names: list[str] | None = None
+    ) -> None:
+        if mod_name == "lignax":
+            if imported_names is None:
+                top_deps.add("__init__")
+            else:
+                top_deps.update(imported_names)
+            return
+        if not mod_name.startswith("lignax."):
+            return
+        parts = mod_name.split(".")
+        if subpackage is not None and len(parts) >= 2 and parts[1] == subpackage:
+            if len(parts) == 2:
+                if imported_names is None:
+                    sub_deps.add("__init__")
+                else:
+                    sub_deps.update(imported_names)
+            else:
+                sub_deps.add(parts[2])
+            return
+        top_deps.add(parts[1])
 
     def _visit(node: ast.AST) -> None:
         if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
@@ -73,27 +113,31 @@ def _collect_runtime_lignax_imports(source_path: Path) -> set[str]:
             return
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "lignax":
-                    imported.add("__init__")
-                elif alias.name.startswith("lignax."):
-                    imported.add(alias.name.split(".")[1])
+                _record_abs_module(alias.name)
         elif isinstance(node, ast.ImportFrom):
+            names = [alias.name for alias in node.names]
             if node.level >= 1:
-                if node.module is None:
-                    for alias in node.names:
-                        imported.add(alias.name)
+                if subpackage is not None and node.level == 1:
+                    if node.module is None:
+                        sub_deps.update(names)
+                    else:
+                        sub_deps.add(node.module.split(".")[0])
+                elif subpackage is not None and node.level == 2:
+                    if node.module is None:
+                        top_deps.update(names)
+                    else:
+                        top_deps.add(node.module.split(".")[0])
+                elif node.module is None:
+                    top_deps.update(names)
                 else:
-                    imported.add(node.module.split(".")[0])
-            elif node.module == "lignax":
-                for alias in node.names:
-                    imported.add(alias.name)
-            elif node.module is not None and node.module.startswith("lignax."):
-                imported.add(node.module.split(".")[1])
+                    top_deps.add(node.module.split(".")[0])
+            elif node.module is not None:
+                _record_abs_module(node.module, imported_names=names)
         for child in ast.iter_child_nodes(node):
             _visit(child)
 
     _visit(tree)
-    return imported
+    return top_deps, sub_deps
 
 
 class TestExportOpsSeam:
@@ -511,7 +555,7 @@ class TestExportOpsSeam:
                 f"Unexpected module {mod_name!r} in src/lignax/"
             )
             mod_tier = _IMPORT_TIERS[mod_name]
-            deps = _collect_runtime_lignax_imports(path)
+            deps, _ = _collect_runtime_lignax_imports(path)
             for dep in deps:
                 assert dep in _IMPORT_TIERS, (
                     f"{mod_name} imports unknown lignax module {dep!r}"
@@ -521,18 +565,57 @@ class TestExportOpsSeam:
                     f"Import DAG violation: {mod_name} (tier {mod_tier}) imports {dep} (tier {dep_tier}); "
                     "higher tiers may only import strictly lower tiers"
                 )
+            if mod_name in _DESIGN02_MODULES:
+                assert deps.isdisjoint({"compute"}), (
+                    f"Design 02 module {mod_name!r} must stay disjoint from lignax.compute"
+                )
+
+        # Walk Tier-11 src/lignax/compute/ internal 7-sub-tier DAG (0..6)
+        compute_dir = src_dir / "compute"
+        compute_files = sorted(compute_dir.glob("*.py"))
+        assert compute_files
+        assert {p.stem for p in compute_files} == set(_COMPUTE_SUB_TIERS.keys())
+        for path in compute_files:
+            sub_name = path.stem
+            sub_tier = _COMPUTE_SUB_TIERS[sub_name]
+            top_deps, sub_deps = _collect_runtime_lignax_imports(
+                path, subpackage="compute"
+            )
+            assert top_deps.isdisjoint(_DESIGN02_MODULES | {"__init__", "compute"}), (
+                f"lignax.compute.{sub_name} illegally imports {top_deps & (_DESIGN02_MODULES | {'__init__', 'compute'})}"
+            )
+            for dep in top_deps:
+                assert dep in _IMPORT_TIERS, (
+                    f"lignax.compute.{sub_name} imports unknown top-level module {dep!r}"
+                )
+                assert _IMPORT_TIERS[dep] < _IMPORT_TIERS["compute"], (
+                    f"lignax.compute.{sub_name} (tier 11) imports {dep} (tier {_IMPORT_TIERS[dep]})"
+                )
+            for sdep in sub_deps:
+                assert sdep in _COMPUTE_SUB_TIERS, (
+                    f"lignax.compute.{sub_name} imports unknown compute module {sdep!r}"
+                )
+                assert _COMPUTE_SUB_TIERS[sdep] < sub_tier, (
+                    f"Compute sub-tier DAG violation: {sub_name} (sub-tier {sub_tier}) "
+                    f"imports {sdep} (sub-tier {_COMPUTE_SUB_TIERS[sdep]})"
+                )
 
     def test_lazy_submodules_and_scipy_import_isolation(self) -> None:
         code = (
             "import sys, lignax\n"
             "banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt', "
-            "'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate'}\n"
+            "'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate', 'lignax.compute'}\n"
             "assert not (banned & set(sys.modules)), banned & set(sys.modules)\n"
+            "import lignax.compute\n"
+            "d02_banned = {'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate'}\n"
+            "assert not (d02_banned & set(sys.modules)), d02_banned & set(sys.modules)\n"
+            "assert not any(m == 'scipy' or m.startswith('scipy.') for m in sys.modules)\n"
             "import lignax.allocate\n"
             "assert not any(m == 'scipy' or m.startswith('scipy.') for m in sys.modules)\n"
             "assert lignax.minmax is lignax.spec.minmax\n"
             "assert callable(lignax.calibrate.minmax)\n"
             "assert callable(lignax.ptq.gptq)\n"
+            "assert callable(lignax.compute.linear)\n"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],

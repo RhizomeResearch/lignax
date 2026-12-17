@@ -13,7 +13,7 @@ Design 02 (`docs/designs/02-calibration-and-ptq.md`, indexed in [SITEMAP.md](./S
 calibration, and mixed-precision bit allocation while keeping Design 01's frozen `Format`, `Encoding`, `QSpec`,
 `QArray`, and `PlanManifest` schemas unchanged.
 
-The runtime dependency boundary stays strict: `import lignax` requires only `jax>=0.11.1` and `ml-dtypes>=0.5.0`, with
+The runtime dependency boundary stays strict: `import lignax` requires only `jax>=0.11.2` and `ml-dtypes>=0.5.0`, with
 zero imports of Equinox, Flax, Optax, ONNX, ONNX Runtime, TensorRT, or eager SciPy. Multi-budget exact integer
 programming (`scipy.optimize.milp`) sits behind an optional `lignax[milp]` extra imported strictly inside the solver
 function body.
@@ -130,7 +130,7 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
 
 ## Goals
 
-- **Zero base-dependency regression and zero Design 01 schema churn:** Keep `import lignax` strictly on `jax>=0.11.1`
+- **Zero base-dependency regression and zero Design 01 schema churn:** Keep `import lignax` strictly on `jax>=0.11.2`
   and `ml-dtypes>=0.5.0` (zero eager `scipy`, Equinox, Flax, Optax, or ONNX imports), expose Design 02 behind three lazy
   submodules (`lignax.calibrate`, `lignax.ptq`, `lignax.allocate`) placed strictly above Tier 10 (`lifecycle.py`) in the
   AST-verified import DAG, and leave Design 01's `Format` required protocol, `Encoding`, `QSpec`, `QArray` (no
@@ -272,10 +272,10 @@ flowchart TD
     L3A["Tier 8: paths (escape_glob_path, split_unescaped_dots, key_path_to_str, validate_node_integrity)"]
     L3B["Tier 9: plan (stat-node skip), roles (_map_tree_with_roles, leaf_roles), hygiene (opt-in QArray quantizer_health)"]
     L3C["Tier 10: lifecycle"]
-    CAL["Tier 11: calibrate (Histogram, minmax, percentile, mse, estimate_scales, CalibratedParams)"]
+    CAL["Tier 11: calibrate (Histogram, minmax, percentile, mse, estimate_scales, CalibratedParams) | compute/ (Design 03, disjoint)"]
     PTQ["Tier 12: ptq (InputStats, damped_cholesky, factor_hessian, gptq, grid_brackets, soft_round, asymmetric_weight_target, magr, quantize_plan)"]
     ALLOC["Tier 13: allocate (SensitivityTable, scorers, allocate_lp_hull, allocate_milp, bisect_budget)"]
-    INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate + numerics / paths / spec + validate_node_integrity)"]
+    INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate / compute + numerics / paths / spec + validate_node_integrity)"]
     MER["Meristax Design 05: streaming collectors, SmoothQuant, RepQ-ViT, AWQ, bias_correction, AdaRound/FIMA-Q, CLoQ"]
     AUX["Auxinax Designs 01-03: zero runtime/API changes (dev cap <0.3.0)"]
 
@@ -289,8 +289,9 @@ flowchart TD
 
 - **Target release, dependency bounds (`v0.2.0`), and dual-environment CI:** Design 02 ships as `lignax v0.2.0` strictly
   after `lignax v0.1.2` is published to PyPI (preserving `v0.1.2` as a rollback baseline for `meristax` Designs
-  `03`–`04` and `auxinax` Designs `01`–`02`). Base `[project.dependencies]` stays `["jax>=0.11.1", "ml-dtypes>=0.5.0"]`.
-  Multi-budget exact allocation adds `[project.optional-dependencies] milp = ["scipy>=1.14.1"]` and adds `"scipy.**"` to
+  `03`–`04` and `auxinax` Designs `01`–`02`). Base `[project.dependencies]` moved to
+  `["jax>=0.11.2", "ml-dtypes>=0.5.0"]` in `v0.3.0`. Multi-budget exact allocation adds
+  `[project.optional-dependencies] milp = ["scipy>=1.14.1"]` and adds `"scipy.**"` to
   `[tool.ty.analysis].allowed-unresolved-imports`. `scipy.optimize` (`milp`, `LinearConstraint`, `Bounds`) is imported
   strictly inside `allocate_milp(...)`; when `scipy` is absent, `allocate_milp` raises an `ImportError` recommending
   `pip install 'lignax[milp]'` or `allocate_lp_hull`. CI runs `uv run --locked coverage run --parallel-mode -m pytest`
@@ -301,10 +302,10 @@ flowchart TD
   lands, `meristax` Design `05` updates its dependency to `lignax>=0.2.0,<0.3.0` and `auxinax` widens its dev cap to
   `<0.3.0`.
 - **15-tier acyclic runtime import DAG:** `_IMPORT_TIERS` in [tests/test_export_ops.py](../../tests/test_export_ops.py)
-  extends from 12 tiers to 15 tiers: `calibrate` at Tier `11`, `ptq` at Tier `12`, `allocate` at Tier `13`, and
-  `__init__` shifted to Tier `14`. Layers 1–3 (Tiers `0`–`10`) never import Design 02 modules. An isolated-subprocess
-  import test asserts `import lignax` loads none of `lignax.calibrate`, `lignax.ptq`, `lignax.allocate`, `scipy`,
-  `equinox`, `flax`, `optax`, or `onnx`.
+  enforces 15 tiers: `calibrate` and Design 03's `compute/` subpackage sit as mutually disjoint siblings at Tier `11`,
+  `ptq` at Tier `12`, `allocate` at Tier `13`, and `__init__` at Tier `14`. Layers 1–3 (Tiers `0`–`10`) never import
+  Design 02 or `compute/` modules. An isolated-subprocess import test asserts `import lignax` loads none of
+  `lignax.calibrate`, `lignax.ptq`, `lignax.allocate`, `lignax.compute`, `scipy`, `equinox`, `flax`, `optax`, or `onnx`.
 - **PEP 562 lazy submodule loading:** [src/lignax/\_\_init\_\_.py](../../src/lignax/__init__.py) defines
   `__getattr__(name: str)` and `__dir__()` loading `"calibrate"`, `"ptq"`, and `"allocate"` via
   `importlib.import_module` on first access, paired with `if TYPE_CHECKING:` imports and `"calibrate"`, `"ptq"`,
@@ -327,10 +328,10 @@ flowchart TD
     [src/lignax/EGM.md](../../src/lignax/EGM.md#pytree-node-invariants)).
   - Pure-Python JSON/provenance records (`SensitivityTable`, `GroupSensitivity`, `CandidateScore`, `AllocationResult`,
     `AllocationReport`, `LeafPTQReport`, `PTQReport`) are `@dataclass(frozen=True)` with value equality (`eq=True`),
-    strict `to_dict`/`from_dict`/`to_json`/`from_json` (`allow_nan=False` on `json.dumps` and strict `parse_constant`
-    rejection of `NaN`/`Infinity` on `json.loads`, converting non-finite/unconverged/infeasible numeric fields to `None`
-    / JSON `null`, plus exact-key validation), canonical SHA-256 `.fingerprint()`, and concise `__str__` summaries
-    matching `PlanReport.__str__`.
+    strict `to_dict`/`from_dict`/`to_json`/`from_json` (sharing Tier-3 `spec._strict_json_dumps`/`_strict_json_loads`,
+    with `allow_nan=False` and `parse_constant` rejecting `NaN`/`Infinity`, converting non-finite/unconverged/infeasible
+    numeric fields to `None` / JSON `null`, plus exact-key validation), canonical SHA-256 `.fingerprint()`, and concise
+    `__str__` summaries matching `PlanReport.__str__`.
   - **Concrete-vs-`jax.jit` validation boundary:** Host orchestrators and deserializers (`quantize_plan`,
     `Histogram.merge_host`, `InputStats.merge_host`, `SensitivityTable`, `allocate_*`) raise fail-closed Python
     `ValueError`s directly. JIT-traceable device primitives (`Histogram.observe`, `calibrate.{minmax, percentile, mse}`,
@@ -353,13 +354,15 @@ flowchart TD
       zero_fallback_scale: float | None = None,
       centered_zero_point: bool = False,
       global_amax: Array | None = None,
+      e8m0_rounding: Literal["floor", "ceil"] = "floor",
   ) -> tuple[Array, Array | None, Array | None, Array, Array]:
       ...
   ```
 
   - Returns `(scale, zero_point, global_scale, eps_clamped, scale_clamped)`, where `eps_clamped` and `scale_clamped` are
     elementwise `bool_` arrays matching `scale.shape`, and `zero_point` has dtype `encoding.format.native_dtype` (or
-    `None` when symmetric or non-`IntFormat`). Handles single-level `float32`, `float8_e8m0fnu` (`_quantize_e8m0_scale`,
+    `None` when symmetric or non-`IntFormat`). Handles single-level `float32`, `float8_e8m0fnu`
+    (`_quantize_e8m0_scale_with_clamp(..., rounding=e8m0_rounding)`, rejecting `"ceil"` on non-E8M0 encodings and
     flagging `scale_clamped` when clamping to `[2^-127, 2^127]`), `float8_e4m3fn` (`_quantize_e4m3_scale`, flagging
     `scale_clamped` when clamping to `[2^-9, 448.0]`), asymmetric zero-inclusive `IntFormat` zero points, and two-level
     `nvfp4` / `make_nf4(two_level_scale=True)` (computing FP32 `global_scale` from `global_amax`—shaped broadcastable to
@@ -539,7 +542,8 @@ flowchart TD
       ...
   ```
 
-  - Computes dynamic scales directly from `encoding` (`estimate_absmax` when symmetric else zero-inclusive
+  - Computes dynamic scales directly from `encoding` (`estimate_absmax` when symmetric—automatically threading
+    `AbsMax.e8m0_rounding` when a `QSpec` is supplied, defaulting to `"floor"` for raw `Encoding`—else zero-inclusive
     `estimate_minmax`, or invoking `spec.range.estimate` for `(scale, zp, gs)` when a `CustomRangeEstimator` is provided
     while computing `r_min`/`r_max` from `x` for `CalibratedParams` and `RangeDiagnostics(method="estimate")`),
     bypassing `numerics._estimate_dynamic`'s `ValueError` on `Fixed` and `Learned`. Resolves `eps` to `spec.eps` when
@@ -563,14 +567,15 @@ flowchart TD
       `p_norm > 0.0`, and forces `"nearest"` rounding during offline `mse` evaluation (rejecting
       `rounding == "stochastic"` with `ValueError`, since `mse` accepts no PRNG `key`).
     - Evaluates deterministic static candidate grids inside a constant-memory `jax.lax.scan`, snapping every trial scale
-      through `numerics.scales_from_range` across `float32`, `float8_e8m0fnu` (static `M_e8m0 = 16` exponent grid),
-      `float8_e4m3fn`, two-level `nvfp4`/`nf4` (fixed outer `global_scale` with independent per-block inner sweeps), and
-      asymmetric 2-pass coordinate sweeps, evaluating `|x - fake_quant(x)|^p_norm` on the array or density-weighted bin
-      midpoints (candidate grid schedules are detailed in
-      [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)).
+      through `numerics.scales_from_range` across `float32`, `float8_e8m0fnu` (direct 16-code E8M0 sweep via
+      `scale_override`, exact under both `"floor"` and `"ceil"`), `float8_e4m3fn`, two-level `nvfp4`/`nf4` (fixed outer
+      `global_scale` with independent per-block inner sweeps), and asymmetric 2-pass coordinate sweeps, evaluating
+      `|x - fake_quant(x)|^p_norm` on the array or density-weighted bin midpoints (candidate grid schedules are detailed
+      in [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)).
   - **Defaults and fail-closed guards:** All three solvers resolve `eps` to `spec.eps` (when given a `QSpec` and
-    `eps is None`) or `1e-7`, and fail closed (`ValueError`) on concrete `sample_count == 0`, `nonfinite_count > 0`,
-    `bounds_mismatch == True`, or `r_min > r_max`.
+    `eps is None`) or `1e-7`, thread `AbsMax.e8m0_rounding` automatically from `QSpec` (`"floor"` for raw `Encoding`),
+    and fail closed (`ValueError`) on concrete `sample_count == 0`, `nonfinite_count > 0`, `bounds_mismatch == True`, or
+    `r_min > r_max`.
   - **`CalibratedParams` container and target bridges:** Device PyTree (`_lignax_frozen_stat_node = True`) holding
     dynamic children `(scale, optional zero_point, optional global_scale, r_min, r_max, diagnostics: RangeDiagnostics)`
     with optional `zero_point`/`global_scale` children gated strictly on static `Encoding` (matching `QArray` /
@@ -1205,9 +1210,10 @@ ______________________________________________________________________
     `mip_rel_gap=1e-4`.
 - **Untrusted Input Safety and Numerical Observability:**
   - All JSON deserializers (`SensitivityTable.from_json`/`from_dict`, `PTQReport.from_dict`,
-    `AllocationReport.from_dict`) validate exact key sets, `schema_version == 1`, `allow_nan=False` on serialization
-    plus strict `parse_constant` rejection of `NaN`/`Infinity` on `json.loads`, finite non-negative damages and costs,
-    uniqueness/disjointness, and `_MAX_MANIFEST_ENTRIES = 100,000` total entry limits.
+    `AllocationReport.from_dict`) validate exact key sets, `schema_version == 1`, share Tier-3
+    `spec._strict_json_dumps`/`_strict_json_loads` (`allow_nan=False` and `parse_constant` rejecting `NaN`/`Infinity`),
+    and enforce finite non-negative damages and costs, uniqueness/disjointness, and `_MAX_MANIFEST_ENTRIES = 100,000`
+    total entry limits.
   - All PTQ solvers emit `QArray`s through `QArray.from_parts(..., packed=False)` compliant with
     `packing.validate_codes_host`, count pre-encode `nonfinite_output_count` inside the scan *before* `Format.encode`
     can replace `NaN` with `0`, and expose post-conversion `QArray` scale/saturation health via

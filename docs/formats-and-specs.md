@@ -64,13 +64,13 @@ Lignax expresses every granularity using **negative-from-right reduced axes** an
 Because axes are indexed from the right, prepending batch, `vmap`, or stacked `lax.scan` layer dimensions never alters
 which axes are reduced—each stacked layer keeps independent scales automatically.
 
-| Granularity               | Parameters                        | Reduced Axes                                        | Example Input Shape                            | Scale Shape   |
-| ------------------------- | --------------------------------- | --------------------------------------------------- | ---------------------------------------------- | ------------- |
-| `Tensor`                  | `reduce_axes=None`                | All axes (or explicit negative axes)                | `(64, 128)`                                    | `(1, 1)`      |
-| `Channel`                 | `reduce_axes=(...)`               | Specified negative axes                             | `(64, 128)` with `(-1,)`                       | `(64, 1)`     |
-| `Channel` (stacked)       | `reduce_axes=(-1,)`               | Last axis only                                      | `(12, 64, 128)`                                | `(12, 64, 1)` |
-| `Block`                   | `axis`, `size`, `reduce_axes=()`  | Block lanes along `axis` (+ optional `reduce_axes`) | `(64, 128)` with `Block(-1, 32)`               | `(64, 4)`     |
-| `Block2D` *(Provisional)* | `axes=(-2, -1)`, `sizes=(16, 16)` | 2D tile lanes along both `axes`                     | `(64, 128)` with `Block2D((-2, -1), (16, 16))` | `(4, 8)`      |
+| Granularity         | Parameters                        | Reduced Axes                                        | Example Input Shape                            | Scale Shape   |
+| ------------------- | --------------------------------- | --------------------------------------------------- | ---------------------------------------------- | ------------- |
+| `Tensor`            | `reduce_axes=None`                | All axes (or explicit negative axes)                | `(64, 128)`                                    | `(1, 1)`      |
+| `Channel`           | `reduce_axes=(...)`               | Specified negative axes                             | `(64, 128)` with `(-1,)`                       | `(64, 1)`     |
+| `Channel` (stacked) | `reduce_axes=(-1,)`               | Last axis only                                      | `(12, 64, 128)`                                | `(12, 64, 1)` |
+| `Block`             | `axis`, `size`, `reduce_axes=()`  | Block lanes along `axis` (+ optional `reduce_axes`) | `(64, 128)` with `Block(-1, 32)`               | `(64, 4)`     |
+| `Block2D`           | `axes=(-2, -1)`, `sizes=(16, 16)` | 2D tile lanes along both `axes`                     | `(64, 128)` with `Block2D((-2, -1), (16, 16))` | `(4, 8)`      |
 
 Convenience constructors:
 
@@ -99,11 +99,11 @@ enc = lignax.Encoding(
 Validation rules enforced on construction:
 
 - `scales` is a tuple of 1 or 2 `ScaleLevel`s.
-- Valid `scale_dtype` values are `"float32"` (`Normative`), plus `"float8_e8m0fnu"` and `"float8_e4m3fn"`
-  (`Provisional`).
+- Valid `scale_dtype` values are `"float32"`, `"float8_e8m0fnu"`, and `"float8_e4m3fn"` (all `Normative` as of
+  `v0.3.0`).
 - Asymmetric scaling (`symmetric=False`) requires `format.supports_zero_point` and `scale_dtype="float32"`.
 - Unsigned `IntFormat` (`uint*`) requires `symmetric=False`.
-- Two-level `Encoding` (`Provisional`, e.g. NVFP4) requires:
+- Two-level `Encoding` (`Normative`, e.g. NVFP4) requires:
   - `scales[0]`: `Block` or `Block2D` granularity, `scale_dtype="float8_e4m3fn"`, `symmetric=True`
   - `scales[1]`: `ScaleLevel(Tensor(), "float32", True)`
 
@@ -142,7 +142,9 @@ spec = lignax.QSpec(
 
 ### Range Estimators
 
-- `lignax.absmax` (`AbsMax()`) — Dynamic symmetric max-abs scale (`symmetric=True` only).
+- `lignax.absmax` (`AbsMax(e8m0_rounding="floor")`) — Dynamic symmetric max-abs scale (`symmetric=True` only).
+  `e8m0_rounding` accepts `"floor"` (OCP MX v1.0 default; omitted from `QSpec.to_dict()` JSON) or `"ceil"` (valid only
+  when `scale_dtype="float8_e8m0fnu"`, used by `lignax.compute.presets.{mxfp8, mxfp4}` to avoid top-octave clipping).
 - `lignax.minmax` (`MinMax()`) — Dynamic asymmetric zero-inclusive min/max scale and zero point (`symmetric=False`
   only).
 - `lignax.fixed` (`Fixed()`) — Externally calibrated scales provided via `StaticQuantizer` or explicit `scale=`
@@ -197,6 +199,6 @@ Key numerical guarantees:
    (`XLA_FLAGS=--xla_cpu_enable_fast_math=false`).
 1. **Integer-ALU FP8/FP4 emulation:** `FloatFormat.quantize_elements` emulates mini-float rounding with `uint32`
    IEEE-754 bit manipulation so XLA's `simplify-fp-conversions` pass cannot elide narrow float casts inside `jit`.
-1. **Subnormal-safe E8M0 scales:** `float8_e8m0fnu` code `0x00` ($2^{-127}$) is decoded via normal float32 exponent
-   factoring so XLA CPU worker threads with Denormals-Are-Zero (`DAZ=1, FTZ=1`) never flush the smallest E8M0 scale to
-   zero.
+1. **Subnormal-safe E8M0 scales:** `float8_e8m0fnu` extraction (`"floor"` and `"ceil"`) operates purely on `uint32` bits
+   and code `0x00` ($2^{-127}$) decodes via normal float32 exponent factoring so XLA CPU worker threads with
+   Denormals-Are-Zero (`DAZ=1, FTZ=1`) never flush subnormal scales to zero.

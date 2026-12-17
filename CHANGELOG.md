@@ -4,6 +4,50 @@ All notable changes to Lignax are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Lignax adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- **Pure-JAX low-precision compute subsystem (`lignax.compute`, PEP 562 lazy subpackage):**
+  - Canonical `(B_flat, Free, Contracting)` 3-GEMM engine (`compute.linear`, `compute.dot_general`, and strict 2-operand
+    `compute.einsum`) with deterministic two-backend dispatch (`backend="native" | "emulated"`, zero silent fallback)
+    routing natively to XLA FP8 (`cublasLt`) and Blackwell block-scaled GEMMs (`jax.nn.scaled_matmul` -> cuDNN).
+  - Hardware-agnostic, `validate_aux_data_object`-safe, strict-JSON-serializable (`schema_version=1`, `.fingerprint()`)
+    3-GEMM descriptors: `Policy` (`.requires_key`, `.with_high_precision`, keyword-only `pad_contracting` and
+    `qarray_bwd="error" | "dequantize_hp"`), `GemmSpec`, `HIGH_PRECISION` / `HighPrecisionPass`, `RHTConfig` (local
+    power-of-2 contracting-axis Sylvester Random Hadamard Transform with bit-exact `±1` sign folding), and 4-role
+    `ShardAxes` (`data_parallel`, `column_parallel`, `row_parallel`).
+  - Extensible `OperandQuantizer` protocol and `QuantizeContext` (clamped native RTN fast path + unconditional
+    decode-only `optimization_barrier` cast-elision protection), backing `QSpecQuantizer` and *Provisional*
+    `FourOverSixQuantizer` (`arXiv:2512.02010`) and `MsEdenQuantizer` (`Quartet II`, `arXiv:2601.22813`).
+  - Built-in `lignax.compute.presets`: *Normative* `fp8_tensorwise`, `fp8_rowwise`, `mxfp8`, `nvfp4`
+    (`arXiv:2509.25149`), and *Provisional* `mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`.
+  - Unified reverse-mode `@jax.custom_jvp` + batch-coalescing primitives (`vmap_axes="coalesce" | "independent"`):
+    coalesces unmapped-`rhs` `grad(vmap(checkpoint(f)))` into single hardware GEMMs with per-example `(B, 1, 1)` outer
+    scales and zero `(B, N, K)` FP32 `wgrad` buffers, preserves exact per-example `vmap(grad(f))` gradients, skips
+    unperturbed backward passes via `SymbolicZero` tangents (zero `float8_e8m0fnu`/`int4` cotangent errors for frozen
+    `QArray`s), widens sub-byte residuals to whole bytes for CUDA `lax.scan`, and supports `AxisType.Explicit` meshes
+    via `out_sharding=` / `jax.sharding.auto_axes`.
+  - Lazy, memoized `capabilities()` probes (running safely inside `@jax.jit` via `jax.ensure_compile_time_eval()`, never
+    invoked on default `require_hardware=False` traces), pure-Python zero-probe `explain_policy()` (`PolicyExplanation`,
+    `GemmExplanation`), and structured `ComputeCompatibilityError(LignaxError, ValueError)` exported from top-level
+    `lignax`.
+- **Core spine & calibration updates (`lignax.spec`, `lignax.numerics`, `lignax.rounding`, `lignax.calibrate`):**
+  - `AbsMax(e8m0_rounding="floor" | "ceil")` with DAZ/FTZ-immune pure-`uint32` E8M0 `"ceil"` scale extraction (keeping
+    storage presets and `v0.1.x` JSON byte-identical on `"floor"`), threaded through `numerics.scales_from_range`,
+    `StaticQuantizer.from_range`, and `calibrate.{estimate_scales, minmax, percentile}`, plus direct E8M0 candidate
+    scale-code sweeps in `calibrate.mse`.
+  - Internal Tier-1 shape-cached 12-round Weyl-premixed pure-`uint32` Threefry-2x32-12 stochastic bit generator
+    eliminating multi-layer GPU `jax.random.bits` `HorizontalInputFusion` HBM spikes while supporting
+    `AxisType.Explicit` `out_sharding` propagation across `round_to`, `FloatFormat`, and `CodebookFormat`.
+  - Promoted microscaling schema slots (`Block2D`, `float8_e8m0fnu`, `float8_e4m3fn`, two-level `Encoding.scales`) from
+    *Provisional* to *Normative*.
+
+### Changed
+
+- Raised minimum JAX dependency from `jax>=0.11.1` to `jax>=0.11.2` (resolving `0.11.1`'s `vmap(scaled_matmul)`
+  `AssertionError`).
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

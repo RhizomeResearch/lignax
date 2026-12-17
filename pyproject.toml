@@ -1,6 +1,6 @@
 [project]
 name = "lignax"
-version = "0.2.0"
+version = "0.3.0"
 description = "Quantization library for JAX"
 readme = "README.md"
 license = "MIT"
@@ -29,7 +29,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "jax>=0.11.1",
+    "jax>=0.11.2",
     "ml-dtypes>=0.5.0",
 ]
 
@@ -54,7 +54,7 @@ source-include = [
     "CHANGELOG.md",
 ]
 # Per-directory EGM.md contracts document the source tree for contributors; they are not package data.
-wheel-exclude = ["EGM.md"]
+wheel-exclude = ["EGM.md", "**/EGM.md"]
 
 [tool.ruff]
 src = ["src", "tests"]

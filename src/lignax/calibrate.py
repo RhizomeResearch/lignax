@@ -18,7 +18,7 @@ from lignax import numerics
 from lignax.errors import _safe_getattr
 from lignax.qarray import QArray, quantize
 from lignax.quantizer import LearnedQuantizer, StaticQuantizer
-from lignax.rounding import _E8M0_DTYPE, _check_real_floating, _hard_clip
+from lignax.rounding import _check_real_floating, _hard_clip
 from lignax.spec import (
     AbsMax,
     Block,
@@ -1639,6 +1639,16 @@ def _blocked_extrema(
     return x_view.reshape(scale_shape), x_view.reshape(scale_shape), 1
 
 
+def _resolve_e8m0_rounding(
+    encoding_or_spec: Encoding | QSpec,
+) -> Literal["floor", "ceil"]:
+    if isinstance(encoding_or_spec, QSpec) and isinstance(
+        encoding_or_spec.range, AbsMax
+    ):
+        return encoding_or_spec.range.e8m0_rounding
+    return "floor"
+
+
 def _finalize_hist_calibration(
     source: Histogram,
     enc: Encoding,
@@ -1652,10 +1662,16 @@ def _finalize_hist_calibration(
     b_hi: Array,
     probs: Array,
     method: CalibrationMethod,
+    scale_override: tuple[Array, Array | None, Array | None, Array, Array]
+    | None = None,
+    e8m0_rounding: Literal["floor", "ceil"] = "floor",
 ) -> CalibratedParams:
-    scale, zp, gs, eps_c, sc_c = numerics.scales_from_range(
-        r_min, r_max, enc, eps=eff_eps
-    )
+    if scale_override is not None:
+        scale, zp, gs, eps_c, sc_c = scale_override
+    else:
+        scale, zp, gs, eps_c, sc_c = numerics.scales_from_range(
+            r_min, r_max, enc, eps=eff_eps, e8m0_rounding=e8m0_rounding
+        )
     clip_lo, clip_hi = _clipping_bounds(enc, r_min, r_max, scale, zp, gs)
     clip_frac = _hist_clipping_fraction(b_lo, b_hi, probs, clip_lo, clip_hi)
     diag = RangeDiagnostics(
@@ -1705,13 +1721,19 @@ def _finalize_array_calibration(
     scale_override: tuple[Array, Array | None, Array | None, Array, Array]
     | None = None,
     global_amax: Array | None = None,
+    e8m0_rounding: Literal["floor", "ceil"] = "floor",
 ) -> CalibratedParams:
     inner = enc.scales[0]
     if scale_override is not None:
         scale, zp, gs, eps_c, sc_c = scale_override
     else:
         scale, zp, gs, eps_c, sc_c = numerics.scales_from_range(
-            r_min, r_max, enc, eps=eff_eps, global_amax=global_amax
+            r_min,
+            r_max,
+            enc,
+            eps=eff_eps,
+            global_amax=global_amax,
+            e8m0_rounding=e8m0_rounding,
         )
     clip_lo, clip_hi = _clipping_bounds(enc, r_min, r_max, scale, zp, gs)
     clip_frac = _array_clipping_fraction(
@@ -1768,6 +1790,7 @@ def estimate_scales(
 ) -> CalibratedParams:
     """Compute dynamic trial scales directly from ``Encoding`` or ``QSpec`` (bypassing ``Fixed``/``Learned`` errors)."""
     enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
+    e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
     x_f32 = _validate_array_source(x)
     inner = enc.scales[0]
     inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
@@ -1788,11 +1811,13 @@ def estimate_scales(
         scale, zp, gs = encoding_or_spec.range.estimate(x_f32, enc, eff_eps)
         numerics._validate_external_scales(enc, zp, gs)
     elif inner.symmetric:
-        scale, zp, gs = numerics.estimate_absmax(x_f32, enc, eff_eps)
+        scale, zp, gs = numerics.estimate_absmax(
+            x_f32, enc, eff_eps, e8m0_rounding=e8m0_rounding
+        )
     else:
         scale, zp, gs = numerics.estimate_minmax(x_f32, enc, eff_eps)
     _s_ref, _zp_ref, _gs_ref, eps_clamped, scale_clamped = numerics.scales_from_range(
-        r_min, r_max, enc, eps=eff_eps
+        r_min, r_max, enc, eps=eff_eps, e8m0_rounding=e8m0_rounding
     )
     return _finalize_array_calibration(
         x_view,
@@ -1818,6 +1843,7 @@ def minmax(
 ) -> CalibratedParams:
     """Calibrate full observed extrema ``[min, max]`` from an ``Array`` or ``Histogram``."""
     enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
+    e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
     inner = enc.scales[0]
 
     if isinstance(source, Histogram):
@@ -1843,6 +1869,7 @@ def minmax(
             b_hi=b_hi,
             probs=probs,
             method="minmax",
+            e8m0_rounding=e8m0_rounding,
         )
 
     x_f32 = _validate_array_source(source)
@@ -1868,6 +1895,7 @@ def minmax(
         r_min=r_min,
         r_max=r_max,
         method="minmax",
+        e8m0_rounding=e8m0_rounding,
     )
 
 
@@ -1889,6 +1917,7 @@ def percentile(
         raise ValueError(msg)
     pct = float(percentile)
     enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
+    e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
     inner = enc.scales[0]
 
     if isinstance(source, Histogram):
@@ -1943,6 +1972,7 @@ def percentile(
             b_hi=b_hi,
             probs=probs,
             method="percentile",
+            e8m0_rounding=e8m0_rounding,
         )
 
     x_f32 = _validate_array_source(source)
@@ -1986,6 +2016,7 @@ def percentile(
         r_min=r_min,
         r_max=r_max,
         method="percentile",
+        e8m0_rounding=e8m0_rounding,
     )
 
 
@@ -2044,27 +2075,76 @@ def _lin_grid(lo: Array, hi: Array, count: int, *, zero_mask: Array) -> Array:
     return jnp.where(zero_mask[None, ...], jnp.float32(0.0), grid)
 
 
-def _e8m0_candidate_amaxes(raw_amax: Array, qmax: float) -> Array:
-    """Static ``M_e8m0 = 16`` E8M0 threshold grid immune to float32 subnormal DAZ/FTZ."""
-    is_zero = raw_amax == jnp.float32(0.0)
-    top_e8m0 = numerics._quantize_e8m0_scale(raw_amax, qmax)
-    u8_top = jax.lax.bitcast_convert_type(top_e8m0, jnp.uint8).astype(jnp.int32)
-    code_max = jnp.minimum(u8_top + jnp.int32(1), jnp.int32(254))
+def _e8m0_candidate_scales(raw_amax: Array, qmax: float) -> Array:
+    """Static ``M_e8m0 = 16`` direct E8M0 scale-code grid covering floor and ceil codes."""
+    u8_floor = jax.lax.bitcast_convert_type(
+        numerics._quantize_e8m0_scale(raw_amax, qmax, rounding="floor"), jnp.uint8
+    ).astype(jnp.int32)
+    code_max = jnp.minimum(u8_floor + jnp.int32(1), jnp.int32(254))
     offsets = jnp.arange(-15, 1, dtype=jnp.int32).reshape((16, *((1,) * raw_amax.ndim)))
     codes = jnp.clip(code_max[None, ...] + offsets, jnp.int32(0), jnp.int32(254))
-    e8m0_cands = jax.lax.bitcast_convert_type(
-        codes.astype(jnp.uint8), jnp.float8_e8m0fnu
+    return jax.lax.bitcast_convert_type(codes.astype(jnp.uint8), jnp.float8_e8m0fnu)
+
+
+def _scan_best_e8m0_scales(
+    cand_scales: Array,
+    eval_scale_loss_fn: Any,
+    init_scale: Array,
+) -> Array:
+    init_state = (eval_scale_loss_fn(init_scale), init_scale)
+
+    def _body(
+        carry: tuple[Array, Array], cand_scale: Array
+    ) -> tuple[tuple[Array, Array], None]:
+        best_loss, best_scale = carry
+        loss = eval_scale_loss_fn(cand_scale)
+        better = loss < best_loss
+        return (
+            jnp.where(better, loss, best_loss),
+            jnp.where(better, cand_scale, best_scale),
+        ), None
+
+    (_, best_scale), _ = jax.lax.scan(_body, init_state, cand_scales)
+    return best_scale
+
+
+def _solve_e8m0_mse(
+    raw_amax: Array,
+    enc: Encoding,
+    eff_eps: float,
+    e8m0_rounding: Literal["floor", "ceil"],
+    eval_scale_loss_fn: Any,
+) -> tuple[Array, Array, tuple[Array, Array | None, Array | None, Array, Array]]:
+    is_zero = raw_amax == jnp.float32(0.0)
+    s_init, _zp_init, _gs_init, eps_init, sc_init = numerics.scales_from_range(
+        -raw_amax, raw_amax, enc, eps=eff_eps, e8m0_rounding=e8m0_rounding
     )
-    _is_min, s_hi, _pre, post_mul = numerics._decode_e8m0_scale_parts(e8m0_cands)
-    # 1.0001 factor ensures floor(log2(cand_amax)) - floor(log2(qmax)) recovers exact code.
-    qmax_pow2 = jnp.float32(2.0 ** math.floor(math.log2(qmax)) * 1.0001)
-    cand_amax = (s_hi * qmax_pow2) * post_mul
-    return jnp.where(is_zero[None, ...], jnp.float32(0.0), cand_amax)
+    e8_scales = _e8m0_candidate_scales(raw_amax, enc.format.qmax)
+    scanned_scale = _scan_best_e8m0_scales(e8_scales, eval_scale_loss_fn, s_init)
+    best_scale = jnp.where(is_zero, s_init, scanned_scale)
+    rep_lo, rep_hi = numerics.representable_range(enc, best_scale)
+    best_min = jnp.where(is_zero, jnp.float32(0.0), rep_lo)
+    best_max = jnp.where(is_zero, jnp.float32(0.0), rep_hi)
+    override = (
+        best_scale,
+        None,
+        None,
+        jnp.where(is_zero, eps_init, jnp.bool_(False)),
+        jnp.where(is_zero, sc_init, jnp.bool_(False)),
+    )
+    return best_min, best_max, override
 
 
 @functools.partial(
     jax.jit,
-    static_argnames=("enc", "num_candidates", "shrink_f", "p_val", "eff_eps"),
+    static_argnames=(
+        "enc",
+        "num_candidates",
+        "shrink_f",
+        "p_val",
+        "eff_eps",
+        "e8m0_rounding",
+    ),
 )
 def _mse_hist_kernel(
     source: Histogram,
@@ -2074,6 +2154,7 @@ def _mse_hist_kernel(
     shrink_f: float,
     p_val: float,
     eff_eps: float,
+    e8m0_rounding: Literal["floor", "ceil"] = "floor",
 ) -> CalibratedParams:
     inner = enc.scales[0]
     raw_min = jnp.asarray(source.min_val, dtype=jnp.float32)
@@ -2086,27 +2167,23 @@ def _mse_hist_kernel(
     norm_s = jnp.where(raw_amax_all > jnp.float32(0.0), raw_amax_all, jnp.float32(1.0))
     inv_norm_mid = jnp.float32(1.0) / norm_s[..., None]
 
+    def _eval_hist_e8m0_loss(s_c: Array) -> Array:
+        mid_hat = _quantize_dequantize_nearest_f32(
+            midpoints, enc, s_c, None, None, s_c, (*scale_shape, 1)
+        )
+        err = _lp_error(jnp.abs(midpoints - mid_hat) * inv_norm_mid, p_val)
+        return jnp.sum(probs * err, axis=-1)
+
     def _eval_hist_loss(c_min: Array, c_max: Array) -> Array:
         s_c, zp_c, gs_c, _, _ = numerics.scales_from_range(
             c_min, c_max, enc, eps=eff_eps
         )
-        if s_c.dtype == _E8M0_DTYPE:
-            mid_hat = _quantize_dequantize_nearest_f32(
-                midpoints,
-                enc,
-                s_c,
-                None,
-                None,
-                s_c,
-                (*scale_shape, 1),
-            )
-        else:
-            s_v = s_c.astype(jnp.float32)[..., None]
-            zp_v = None if zp_c is None else zp_c.astype(jnp.float32)[..., None]
-            gs_v = None if gs_c is None else gs_c.astype(jnp.float32)[..., None]
-            mid_hat = _quantize_dequantize_nearest_f32(
-                midpoints, enc, s_v, zp_v, gs_v, None, None
-            )
+        s_v = s_c.astype(jnp.float32)[..., None]
+        zp_v = None if zp_c is None else zp_c.astype(jnp.float32)[..., None]
+        gs_v = None if gs_c is None else gs_c.astype(jnp.float32)[..., None]
+        mid_hat = _quantize_dequantize_nearest_f32(
+            midpoints, enc, s_v, zp_v, gs_v, None, None
+        )
         err = _lp_error(jnp.abs(midpoints - mid_hat) * inv_norm_mid, p_val)
         return jnp.sum(probs * err, axis=-1)
 
@@ -2115,48 +2192,52 @@ def _mse_hist_kernel(
         jnp.maximum(jnp.sum(probs * (mid_norm * mid_norm), axis=-1), jnp.float32(0.0))
     )
 
-    if inner.symmetric:
+    hist_scale_override: (
+        tuple[Array, Array | None, Array | None, Array, Array] | None
+    ) = None
+    if inner.symmetric and inner.scale_dtype == "float8_e8m0fnu":
+        best_min, best_max, hist_scale_override = _solve_e8m0_mse(
+            raw_amax_all, enc, eff_eps, e8m0_rounding, _eval_hist_e8m0_loss
+        )
+    elif inner.symmetric:
         raw_amax = raw_amax_all
         init_state = (_eval_hist_loss(-raw_amax, raw_amax), -raw_amax, raw_amax)
-        if inner.scale_dtype == "float8_e8m0fnu":
-            cands = _e8m0_candidate_amaxes(raw_amax, enc.format.qmax)
-        else:
-            abs_lo, abs_hi, abs_p = _folded_abs_intervals(b_lo, b_hi, probs)
-            m_log = num_candidates // 2
-            m_cdf = num_candidates - m_log
-            med_abs = _bisect_survival_quantiles(
-                jnp.asarray([0.5], dtype=jnp.float32),
-                abs_lo,
-                abs_hi,
-                abs_p,
-                domain_lo=jnp.zeros_like(raw_amax),
-                domain_hi=raw_amax,
-            )[0]
-            zero_m = raw_amax == jnp.float32(0.0)
-            eff_shrink = jnp.where(
-                raw_amax > jnp.float32(10.0) * hist_rms,
-                jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
-                jnp.float32(shrink_f),
-            )
-            safe_hi = jnp.maximum(raw_amax, jnp.float32(eff_eps))
-            safe_lo = jnp.clip(
-                jnp.maximum(eff_shrink * raw_amax, med_abs),
-                jnp.float32(eff_eps),
-                safe_hi,
-            )
-            log_cands = _log_grid(safe_lo, safe_hi, m_log, zero_mask=zero_m)
-            cdf_tails = (
-                100.0 - jnp.linspace(90.0, 100.0, m_cdf, dtype=jnp.float32)
-            ) / 100.0
-            cdf_cands = _bisect_survival_quantiles(
-                cdf_tails,
-                abs_lo,
-                abs_hi,
-                abs_p,
-                domain_lo=jnp.zeros_like(raw_amax),
-                domain_hi=raw_amax,
-            )
-            cands = jnp.concatenate([log_cands, cdf_cands], axis=0)
+        abs_lo, abs_hi, abs_p = _folded_abs_intervals(b_lo, b_hi, probs)
+        m_log = num_candidates // 2
+        m_cdf = num_candidates - m_log
+        med_abs = _bisect_survival_quantiles(
+            jnp.asarray([0.5], dtype=jnp.float32),
+            abs_lo,
+            abs_hi,
+            abs_p,
+            domain_lo=jnp.zeros_like(raw_amax),
+            domain_hi=raw_amax,
+        )[0]
+        zero_m = raw_amax == jnp.float32(0.0)
+        eff_shrink = jnp.where(
+            raw_amax > jnp.float32(10.0) * hist_rms,
+            jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
+            jnp.float32(shrink_f),
+        )
+        safe_hi = jnp.maximum(raw_amax, jnp.float32(eff_eps))
+        safe_lo = jnp.clip(
+            jnp.maximum(eff_shrink * raw_amax, med_abs),
+            jnp.float32(eff_eps),
+            safe_hi,
+        )
+        log_cands = _log_grid(safe_lo, safe_hi, m_log, zero_mask=zero_m)
+        cdf_tails = (
+            100.0 - jnp.linspace(90.0, 100.0, m_cdf, dtype=jnp.float32)
+        ) / 100.0
+        cdf_cands = _bisect_survival_quantiles(
+            cdf_tails,
+            abs_lo,
+            abs_hi,
+            abs_p,
+            domain_lo=jnp.zeros_like(raw_amax),
+            domain_hi=raw_amax,
+        )
+        cands = jnp.concatenate([log_cands, cdf_cands], axis=0)
         _, best_min, best_max = _scan_best_candidates(
             -cands, cands, _eval_hist_loss, init_state
         )
@@ -2294,12 +2375,21 @@ def _mse_hist_kernel(
         b_hi=b_hi,
         probs=probs,
         method="mse",
+        scale_override=hist_scale_override,
+        e8m0_rounding=e8m0_rounding,
     )
 
 
 @functools.partial(
     jax.jit,
-    static_argnames=("enc", "num_candidates", "shrink_f", "p_val", "eff_eps"),
+    static_argnames=(
+        "enc",
+        "num_candidates",
+        "shrink_f",
+        "p_val",
+        "eff_eps",
+        "e8m0_rounding",
+    ),
 )
 def _mse_array_kernel(
     x_f32: Array,
@@ -2309,6 +2399,7 @@ def _mse_array_kernel(
     shrink_f: float,
     p_val: float,
     eff_eps: float,
+    e8m0_rounding: Literal["floor", "ceil"] = "floor",
 ) -> CalibratedParams:
     inner = enc.scales[0]
     is_two_level = len(enc.scales) == 2
@@ -2340,6 +2431,17 @@ def _mse_array_kernel(
             inner.granularity, tuple(fixed_global_amax.shape)
         )
 
+    def _eval_array_e8m0_loss(s_c: Array) -> Array:
+        x_hat = _quantize_dequantize_nearest_f32(
+            x_view, enc, s_c, None, None, s_c, s_view_shape
+        )
+        err = _lp_error(jnp.abs(x_view - x_hat) * inv_norm_view, p_val)
+        if inner_view.view_reduce_axes:
+            return jnp.sum(
+                err, axis=inner_view.view_reduce_axes, keepdims=True
+            ).reshape(scale_shape)
+        return err.reshape(scale_shape)
+
     def _eval_array_loss(c_min: Array, c_max: Array) -> Array:
         s_c, zp_c, gs_c, _, _ = numerics.scales_from_range(
             c_min,
@@ -2348,23 +2450,16 @@ def _mse_array_kernel(
             eps=eff_eps,
             global_amax=fixed_global_amax,
         )
-        if s_c.dtype == _E8M0_DTYPE:
-            x_hat = _quantize_dequantize_nearest_f32(
-                x_view, enc, s_c, None, None, s_c, s_view_shape
-            )
-        else:
-            s_v = s_c.astype(jnp.float32).reshape(s_view_shape)
-            zp_v = (
-                None if zp_c is None else zp_c.astype(jnp.float32).reshape(s_view_shape)
-            )
-            gs_v = (
-                None
-                if (gs_c is None or gs_view_shape is None)
-                else gs_c.astype(jnp.float32).reshape(gs_view_shape)
-            )
-            x_hat = _quantize_dequantize_nearest_f32(
-                x_view, enc, s_v, zp_v, gs_v, None, None
-            )
+        s_v = s_c.astype(jnp.float32).reshape(s_view_shape)
+        zp_v = None if zp_c is None else zp_c.astype(jnp.float32).reshape(s_view_shape)
+        gs_v = (
+            None
+            if (gs_c is None or gs_view_shape is None)
+            else gs_c.astype(jnp.float32).reshape(gs_view_shape)
+        )
+        x_hat = _quantize_dequantize_nearest_f32(
+            x_view, enc, s_v, zp_v, gs_v, None, None
+        )
         err = _lp_error(jnp.abs(x_view - x_hat) * inv_norm_view, p_val)
         if inner_view.view_reduce_axes:
             return jnp.sum(
@@ -2372,37 +2467,36 @@ def _mse_array_kernel(
             ).reshape(scale_shape)
         return err.reshape(scale_shape)
 
-    if inner.symmetric:
+    array_scale_override: (
+        tuple[Array, Array | None, Array | None, Array, Array] | None
+    ) = None
+    if inner.symmetric and inner.scale_dtype == "float8_e8m0fnu":
+        best_min, best_max, array_scale_override = _solve_e8m0_mse(
+            raw_amax, enc, eff_eps, e8m0_rounding, _eval_array_e8m0_loss
+        )
+    elif inner.symmetric:
         init_state = (_eval_array_loss(-raw_amax, raw_amax), -raw_amax, raw_amax)
-        if inner.scale_dtype == "float8_e8m0fnu":
-            e8_cands = _e8m0_candidate_amaxes(raw_amax, enc.format.qmax)
-            _, best_min, best_max = _scan_best_candidates(
-                -e8_cands, e8_cands, _eval_array_loss, init_state
-            )
-        else:
-            m_coarse = num_candidates // 2
-            m_fine = num_candidates - m_coarse
-            zero_m = raw_amax == jnp.float32(0.0)
-            eff_shrink = jnp.where(
-                raw_amax > jnp.float32(10.0) * rms,
-                jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
-                jnp.float32(shrink_f),
-            )
-            safe_hi = jnp.maximum(raw_amax, jnp.float32(eff_eps))
-            safe_lo = jnp.clip(eff_shrink * raw_amax, jnp.float32(eff_eps), safe_hi)
-            coarse_cands = _log_grid(safe_lo, safe_hi, m_coarse, zero_mask=zero_m)
-            state_c = _scan_best_candidates(
-                -coarse_cands, coarse_cands, _eval_array_loss, init_state
-            )
-            t_coarse = state_c[2]
-            fine_lo = jnp.clip(
-                jnp.float32(0.5) * t_coarse, jnp.float32(eff_eps), safe_hi
-            )
-            fine_hi = jnp.clip(jnp.float32(2.0) * t_coarse, fine_lo, safe_hi)
-            fine_cands = _lin_grid(fine_lo, fine_hi, m_fine, zero_mask=zero_m)
-            _, best_min, best_max = _scan_best_candidates(
-                -fine_cands, fine_cands, _eval_array_loss, state_c
-            )
+        m_coarse = num_candidates // 2
+        m_fine = num_candidates - m_coarse
+        zero_m = raw_amax == jnp.float32(0.0)
+        eff_shrink = jnp.where(
+            raw_amax > jnp.float32(10.0) * rms,
+            jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
+            jnp.float32(shrink_f),
+        )
+        safe_hi = jnp.maximum(raw_amax, jnp.float32(eff_eps))
+        safe_lo = jnp.clip(eff_shrink * raw_amax, jnp.float32(eff_eps), safe_hi)
+        coarse_cands = _log_grid(safe_lo, safe_hi, m_coarse, zero_mask=zero_m)
+        state_c = _scan_best_candidates(
+            -coarse_cands, coarse_cands, _eval_array_loss, init_state
+        )
+        t_coarse = state_c[2]
+        fine_lo = jnp.clip(jnp.float32(0.5) * t_coarse, jnp.float32(eff_eps), safe_hi)
+        fine_hi = jnp.clip(jnp.float32(2.0) * t_coarse, fine_lo, safe_hi)
+        fine_cands = _lin_grid(fine_lo, fine_hi, m_fine, zero_mask=zero_m)
+        _, best_min, best_max = _scan_best_candidates(
+            -fine_cands, fine_cands, _eval_array_loss, state_c
+        )
     else:
         init_min = jnp.minimum(raw_min, jnp.float32(0.0))
         init_max = jnp.maximum(raw_max, jnp.float32(0.0))
@@ -2485,7 +2579,9 @@ def _mse_array_kernel(
         r_min=best_min,
         r_max=best_max,
         method="mse",
+        scale_override=array_scale_override,
         global_amax=fixed_global_amax,
+        e8m0_rounding=e8m0_rounding,
     )
 
 
@@ -2526,6 +2622,7 @@ def mse(
         raise ValueError(msg)
 
     enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
+    e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
     p_val = float(p_norm)
     shrink_f = float(min_shrink)
 
@@ -2538,6 +2635,7 @@ def mse(
             shrink_f=shrink_f,
             p_val=p_val,
             eff_eps=eff_eps,
+            e8m0_rounding=e8m0_rounding,
         )
 
     x_f32 = _validate_array_source(source)
@@ -2548,6 +2646,7 @@ def mse(
         shrink_f=shrink_f,
         p_val=p_val,
         eff_eps=eff_eps,
+        e8m0_rounding=e8m0_rounding,
     )
 
 

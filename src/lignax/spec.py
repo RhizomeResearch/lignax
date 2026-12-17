@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import enum
+import json
 import math
 import types
 from dataclasses import dataclass, fields, is_dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import jax
 import jax.export
@@ -112,6 +113,22 @@ def _require_exact_keys(d: Any, expected: set[str], label: str) -> dict[str, Any
         msg = f"Invalid {label} keys: expected {sorted(expected)}, got {got}"
         raise ValueError(msg)
     return d
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    msg = f"Non-finite JSON constant {token!r} is not allowed"
+    raise ValueError(msg)
+
+
+def _strict_json_loads(payload: str) -> Any:
+    if type(payload) is not str:
+        msg = f"JSON payload must be a str, got {type(payload).__name__}"
+        raise TypeError(msg)
+    return json.loads(payload, parse_constant=_reject_nonfinite_json_constant)
+
+
+def _strict_json_dumps(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _require_pos_finite_float(val: Any, name: str) -> float:
@@ -711,9 +728,25 @@ def storage_bits(
 # ---------------------------------------------------------------------------
 
 
+_VALID_E8M0_ROUNDING: frozenset[str] = frozenset({"floor", "ceil"})
+
+
 @dataclass(frozen=True)
 class AbsMax:
     """Dynamic symmetric absmax range estimator descriptor."""
+
+    e8m0_rounding: Literal["floor", "ceil"] = "floor"
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.e8m0_rounding) is not str
+            or self.e8m0_rounding not in _VALID_E8M0_ROUNDING
+        ):
+            msg = (
+                f"Invalid AbsMax.e8m0_rounding {self.e8m0_rounding!r}; "
+                f"expected one of {sorted(_VALID_E8M0_ROUNDING)}"
+            )
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -763,8 +796,7 @@ minmax = MinMax()
 fixed = Fixed()
 learned = Learned
 
-_RANGE_SINGLETONS: dict[str, AbsMax | MinMax | Fixed] = {
-    "absmax": absmax,
+_RANGE_SINGLETONS: dict[str, MinMax | Fixed] = {
     "minmax": minmax,
     "fixed": fixed,
 }
@@ -819,6 +851,15 @@ class QSpec:
             if not sym:
                 msg = "range=absmax requires symmetric=True"
                 raise ValueError(msg)
+            if (
+                self.range.e8m0_rounding == "ceil"
+                and self.encoding.scales[0].scale_dtype != "float8_e8m0fnu"
+            ):
+                msg = (
+                    "AbsMax(e8m0_rounding='ceil') requires encoding scale_dtype='float8_e8m0fnu', "
+                    f"got {self.encoding.scales[0].scale_dtype!r}"
+                )
+                raise ValueError(msg)
         elif isinstance(self.range, MinMax):
             if sym:
                 msg = "range=minmax requires symmetric=False"
@@ -854,7 +895,13 @@ class QSpec:
 
     def to_dict(self) -> dict[str, Any]:
         if isinstance(self.range, AbsMax):
-            range_dict: dict[str, Any] = {"kind": "absmax"}
+            if self.range.e8m0_rounding == "floor":
+                range_dict: dict[str, Any] = {"kind": "absmax"}
+            else:
+                range_dict = {
+                    "kind": "absmax",
+                    "e8m0_rounding": self.range.e8m0_rounding,
+                }
         elif isinstance(self.range, MinMax):
             range_dict = {"kind": "minmax"}
         elif isinstance(self.range, Fixed):
@@ -899,9 +946,22 @@ class QSpec:
             msg = "QSpec.range descriptor must be a dict"
             raise ValueError(msg)
         r_kind = raw_range.get("kind")
-        if r_kind in _RANGE_SINGLETONS:
+        if r_kind == "absmax":
+            keys = set(raw_range.keys())
+            if keys == {"kind"}:
+                rng: RangeEstimator = absmax
+            elif keys == {"kind", "e8m0_rounding"}:
+                parsed = AbsMax(e8m0_rounding=raw_range["e8m0_rounding"])
+                rng = absmax if parsed.e8m0_rounding == "floor" else parsed
+            else:
+                msg = (
+                    "Invalid absmax range descriptor keys: expected ['kind'] or "
+                    f"['e8m0_rounding', 'kind'], got {sorted(raw_range.keys())}"
+                )
+                raise ValueError(msg)
+        elif r_kind in _RANGE_SINGLETONS:
             _require_exact_keys(raw_range, {"kind"}, f"{r_kind} range descriptor")
-            rng: RangeEstimator = _RANGE_SINGLETONS[r_kind]
+            rng = _RANGE_SINGLETONS[r_kind]
         elif r_kind == "learned":
             _require_exact_keys(
                 raw_range,

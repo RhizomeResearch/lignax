@@ -579,3 +579,60 @@ class TestIntFormatAndRegistry:
             formats.from_native_dtype(cast(Any, 123))
         with pytest.raises(ValueError, match="finite real numbers"):
             formats.from_native_dtype("int8", qmin=float("nan"), qmax=127.0)
+
+    def test_single_draw_float_sr_and_codebook_explicit_sharding(self) -> None:
+        # FloatFormat.quantize_elements uses a single Threefry draw across subnormal & normal lanes
+        fmt_e4 = formats.get("fp8_e4m3fn")
+        key = jax.random.key(99)
+        x_mix = jnp.array(
+            [1e-3, 3e-3, 1.25, 1.375, -0.005, -2.125, 5.75, 0.0], dtype=jnp.float32
+        )
+        jaxpr = jax.make_jaxpr(
+            lambda v, k: fmt_e4.quantize_elements(v, "stochastic", k)
+        )(x_mix, key)
+        threefry_calls = [
+            e
+            for e in jaxpr.jaxpr.eqns
+            if e.primitive.name == "jit"
+            and e.params.get("name") == "_threefry_u32_impl"
+        ]
+        assert len(threefry_calls) == 1
+
+        # Verify unbiased expectation across subnormal and normal values
+        keys = jax.random.split(key, 512)
+        samples = jax.vmap(lambda k: fmt_e4.quantize_elements(x_mix, "stochastic", k))(
+            keys
+        )
+        np.testing.assert_allclose(
+            np.asarray(jnp.mean(samples, axis=0)),
+            np.asarray(x_mix),
+            atol=5e-2,
+            rtol=5e-2,
+        )
+
+        # CodebookFormat stochastic rounding respects AxisType.Explicit sharding via like=x
+        devices = jax.devices()
+        if len(devices) >= 4:
+            mesh_exp = jax.sharding.Mesh(
+                np.array(devices[:4]).reshape(2, 2),
+                ("dp", "tp"),
+                axis_types=(
+                    jax.sharding.AxisType.Explicit,
+                    jax.sharding.AxisType.Explicit,
+                ),
+            )
+            nf4 = formats.get("nf4")
+            x_host = jnp.linspace(-0.9, 0.9, 32, dtype=jnp.float32).reshape(4, 8)
+            with jax.set_mesh(mesh_exp):
+                sh = jax.sharding.NamedSharding(
+                    mesh_exp, jax.sharding.PartitionSpec("dp", "tp")
+                )
+                x_sh = jax.device_put(x_host, sh)
+                out_sh = jax.jit(lambda v: nf4.quantize_elements(v, "stochastic", key))(
+                    x_sh
+                )
+                assert out_sh.sharding == sh
+            np.testing.assert_array_equal(
+                np.asarray(out_sh),
+                np.asarray(nf4.quantize_elements(x_host, "stochastic", key)),
+            )

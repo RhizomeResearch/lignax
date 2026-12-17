@@ -29,12 +29,12 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   axes).
 - `Channel(reduce_axes)` — Per-channel granularity reducing specified negative-from-right axes.
 - `Block(axis, size, reduce_axes=())` — 1D blockwise granularity along negative `axis` (`size >= 2`).
-- `Block2D(axes=(-2, -1), sizes=(16, 16))` *(Provisional)* — 2D blockwise tiling over two distinct negative axes.
+- `Block2D(axes=(-2, -1), sizes=(16, 16))` — 2D blockwise tiling over two distinct negative axes.
 - `per_channel_linear() -> Channel` — `Channel((-1,))`.
 - `per_channel_conv2d() -> Channel` — `Channel((-3, -2, -1))`.
 - `per_token() -> Channel` — `Channel((-1,))`.
 - `ScaleLevel(granularity, scale_dtype="float32", symmetric=True)` — One level of a scale hierarchy. Valid
-  `scale_dtype`: `"float32"`, plus *(Provisional)* `"float8_e8m0fnu"` and `"float8_e4m3fn"`.
+  `scale_dtype`: `"float32"`, `"float8_e8m0fnu"`, and `"float8_e4m3fn"`.
 - `Encoding(format, scales)` — Pure, hashable, JSON-serializable storage schema (`scales` is a 1- or 2-tuple of
   `ScaleLevel`).
   - `.layout(shape, compute_dtype, *, packed=False, path="") -> EncodingLayout` — Pure-Python shape/dtype layout.
@@ -43,7 +43,8 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   `compute_dtype`, `packed`, `pad_last`, and `.nbytes`.
 - `storage_bits(encoding, shape, *, packed=True) -> int` — Total physical storage bits (`layout.nbytes * 8`).
 - Range descriptors (`RangeEstimator`):
-  - `AbsMax` / `absmax` — Dynamic symmetric max-abs estimator.
+  - `AbsMax(e8m0_rounding="floor")` / `absmax` — Dynamic symmetric max-abs estimator (`"floor"` default; `"ceil"` valid
+    when `scale_dtype="float8_e8m0fnu"`).
   - `MinMax` / `minmax` — Dynamic asymmetric zero-inclusive min/max estimator.
   - `Fixed` / `fixed` — Externally calibrated static scale descriptor.
   - `Learned(init=None, grad_scale=None, zero_init_scale=1e-2)` / `learned` — Trainable scale/zero-point descriptor.
@@ -61,11 +62,10 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
 - `presets.a8_dynamic_per_token` — `int8`, `Channel((-1,))`, `float32` symmetric, `absmax`.
 - `presets.a8_static_per_tensor` — `int8`, `Tensor()`, `float32` symmetric, `fixed`.
 - `presets.a8_learned_per_tensor` — `int8`, `Tensor()`, `float32` symmetric, `learned()`.
-- `presets.mxfp4` *(Provisional)* — `fp4_e2m1fn`, `Block(-1, 32)`, `float8_e8m0fnu` symmetric, `absmax`.
-- `presets.mxfp8` *(Provisional)* — `fp8_e4m3fn`, `Block(-1, 32)`, `float8_e8m0fnu` symmetric, `absmax`.
-- `presets.nvfp4` *(Provisional)* — `fp4_e2m1fn`, `Block(-1, 16)` (`float8_e4m3fn`) + `Tensor()` (`float32`), `absmax`.
-- `presets.nvfp4_2d` *(Provisional)* — `fp4_e2m1fn`, `Block2D((-2, -1), (16, 16))` (`float8_e4m3fn`) + `Tensor()`
-  (`float32`), `absmax`.
+- `presets.mxfp4` — `fp4_e2m1fn`, `Block(-1, 32)`, `float8_e8m0fnu` symmetric, `absmax` (`e8m0_rounding="floor"`).
+- `presets.mxfp8` — `fp8_e4m3fn`, `Block(-1, 32)`, `float8_e8m0fnu` symmetric, `absmax` (`e8m0_rounding="floor"`).
+- `presets.nvfp4` — `fp4_e2m1fn`, `Block(-1, 16)` (`float8_e4m3fn`) + `Tensor()` (`float32`), `absmax`.
+- `presets.nvfp4_2d` — `fp4_e2m1fn`, `Block2D((-2, -1), (16, 16))` (`float8_e4m3fn`) + `Tensor()` (`float32`), `absmax`.
 - `presets.make_nf4(block_size=64, *, two_level_scale=False) -> QSpec` *(Provisional)* — Build an `nf4` `QSpec` with
   single-level `float32` block scales or two-level `(Block(-1, block_size), "float8_e4m3fn")` + `(Tensor(), "float32")`
   scales (`absmax`, `nearest`, `ste_clipped`, `eps=1e-7`).
@@ -85,7 +85,7 @@ installed package version). Items marked *(Provisional)* belong to Layer 4 exten
   dequantization from native `codes` and scale arrays.
 - `representable_range(encoding, scale, zero_point=None, *, global_scale=None) -> tuple[Array, Array]` — Float32
   representable `(lo, hi)` bounds.
-- `numerics.scales_from_range(r_min, r_max, encoding, *, eps=1e-7, zero_fallback_scale=None, centered_zero_point=False, global_amax=None) -> tuple[Array, Array | None, Array | None, Array, Array]`
+- `numerics.scales_from_range(r_min, r_max, encoding, *, eps=1e-7, zero_fallback_scale=None, centered_zero_point=False, global_amax=None, e8m0_rounding="floor") -> tuple[Array, Array | None, Array | None, Array, Array]`
   — Derive `(scale, zero_point, global_scale, eps_clamped, scale_clamped)` across `float32`, `float8_e8m0fnu`,
   `float8_e4m3fn`, and two-level `Encoding`s.
 
@@ -292,6 +292,51 @@ Loaded lazily via PEP 562 (`lignax.allocate` or `from lignax import allocate`).
 - `allocate.bisect_budget(table, eval_fn, *, cost_key="storage_bits", allocator="lp_hull", max_evals=12, rel_tol=1e-3, min_budget=None, max_budget=None, secondary_budgets=None, **allocator_kwargs) -> AllocationResult`
   — Deduplicated binary search finding the smallest feasible budget passing `eval_fn(result)`.
 
+## Low-Precision Compute (`lignax.compute`)
+
+Loaded lazily via PEP 562 (`lignax.compute` or `from lignax import compute`), bidirectionally disjoint from Design 02
+(`calibrate`, `ptq`, `allocate`) and `scipy`.
+
+- **Descriptors & policies:**
+  - `compute.HighPrecisionPass` / `compute.HIGH_PRECISION` — Frozen sentinel marking an unquantized GEMM pass or single
+    operand slot inside `GemmSpec`.
+  - `compute.RHTConfig(block_size=16)` — Local contracting-axis Sylvester Random Hadamard Transform
+    (`block_size in {16, 32, 64, 128}`).
+  - `compute.ShardAxes(batch=(), lhs_free=(), rhs_free=(), contract=())` — Canonical 4-role manual `shard_map` axis
+    descriptor with `ShardAxes.data_parallel(dp)`, `ShardAxes.column_parallel(*, tp, dp=())`, and
+    `ShardAxes.row_parallel(*, tp, dp=())`.
+  - `compute.GemmSpec(lhs, rhs, rht=None)` — Single-GEMM specification in canonical `(Free, Contracting)` coordinates
+    (auto-wrapping `QSpec` in `QSpecQuantizer`; `.requires_key`).
+  - `compute.Policy(fprop, grad_lhs, grad_rhs, *, pad_contracting=True, qarray_bwd="error")` — Hardware-agnostic 3-GEMM
+    policy (`.requires_key`, `.with_high_precision(*, fprop=False, grad_lhs=False, grad_rhs=False)`, `.to_dict()`,
+    `.from_dict(d)`, `.to_json()`, `.from_json(payload)`, `.fingerprint()`).
+- **Quantizer protocol & built-ins:**
+  - `compute.QuantizeContext` *(Protocol)* — Execution-mode quantization context (`is_native`,
+    `quantize(x_scaled, fmt, *, rounding="nearest", key=None)`, `decode(codes, fmt)`).
+  - `compute.OperandQuantizer` *(Protocol)* — Per-operand canonical quantizer (`encoding`, `requires_key`,
+    `contracting_multiple`, `quantize_operand(x_canon, *, key, ctx) -> QArray`).
+  - `compute.QSpecQuantizer(spec)` — Dynamic `OperandQuantizer` wrapping a Design 01 `QSpec` (rejects
+    `Fixed`/`Learned`).
+  - `compute.FourOverSixQuantizer(encoding, rounding="nearest")` *(Provisional)* — Adaptive Four-Over-Six NVFP4
+    quantizer (`arXiv:2512.02010`).
+  - `compute.MsEdenQuantizer(block_size=16, rht_group_size=128, global_scale_headroom=256.0, eps=1e-7)` *(Provisional)*
+    — Quartet II `MS-EDEN` decode-only SR micro-scale NVFP4 quantizer (`arXiv:2601.22813`, requires paired `RHTConfig`).
+- **Diagnostics & capability probes:**
+  - `compute.Capabilities` / `compute.capabilities(device=None) -> Capabilities` — Memoized host metadata and lazy
+    per-lowering CUDA HLO GEMM probes (`native_fp8`, `native_scaled_matmul_mxfp8`, `native_scaled_matmul_nvfp4`,
+    `native_scaled_matmul_mxfp4`, `.to_dict()`).
+  - `compute.GemmExplanation` / `compute.PolicyExplanation` /
+    `compute.explain_policy(policy, lhs, rhs, dimension_numbers=(((-1,), (-1,)), ((), ())), *, backend="native", capabilities=None) -> PolicyExplanation`
+    — Pure-Python zero-allocation, zero-probe static analyzer accepting shapes, arrays, `ShapeDtypeStruct`s, or unpacked
+    `QArray`s.
+- **Matrix multiplication entry points:**
+  - `compute.dot_general(lhs, rhs, dimension_numbers, *, policy, backend="native", vmap_axes="coalesce", precision=None, preferred_element_type=None, key=None, shard_axes=None, out_sharding=None, require_hardware=False) -> Array`
+  - `compute.linear(x, weight, bias=None, *, policy, backend="native", vmap_axes="coalesce", preferred_element_type=None, key=None, shard_axes=None, out_sharding=None, require_hardware=False) -> Array`
+  - `compute.einsum(subscripts, lhs, rhs, *, policy, backend="native", vmap_axes="coalesce", preferred_element_type=None, key=None, shard_axes=None, out_sharding=None, require_hardware=False) -> Array`
+- **Built-in compute presets (`lignax.compute.presets`):**
+  - *Normative:* `presets.fp8_tensorwise`, `presets.fp8_rowwise`, `presets.mxfp8`, `presets.nvfp4`.
+  - *Provisional:* `presets.mxfp4`, `presets.nvfp4_four_over_six`, `presets.nvfp4_quartet_ii`.
+
 ## Exceptions
 
 - `LignaxError(Exception)` — Base exception class for Lignax.
@@ -299,3 +344,5 @@ Loaded lazily via PEP 562 (`lignax.allocate` or `from lignax import allocate`).
   (`path`, `node_type`, `missing_fields`).
 - `PlanCompatibilityError(LignaxError, ValueError)` — Raised by `verify_plan_compatibility` on model or checkpoint
   manifest mismatches (`missing_paths`, `invalid_dtype_paths`, `shape_errors`, `fingerprint_mismatch`).
+- `ComputeCompatibilityError(LignaxError, ValueError)` — Raised by `lignax.compute` on fail-closed policy, operand, or
+  `require_hardware=True` incompatibilities (`backend`, `gemm`, `reason`).

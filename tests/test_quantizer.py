@@ -722,3 +722,16 @@ class TestQuantizerNodes:
         with pytest.raises(PartitionedNodeError) as exc_fq:
             fq_broken_dq._check_integrity(path="lin.w")
         assert exc_fq.value.path == "lin.w.quantizer"
+
+    def test_static_quantizer_from_range_threads_e8m0_ceil(self) -> None:
+        from dataclasses import replace
+
+        from lignax.spec import AbsMax
+
+        mxfp8_ceil = replace(presets.mxfp8, range=AbsMax("ceil"))
+        r_min = jnp.array([[-450.0]], dtype=jnp.float32)
+        r_max = jnp.array([[450.0]], dtype=jnp.float32)
+        sq_floor = StaticQuantizer.from_range(r_min, r_max, presets.mxfp8)
+        sq_ceil = StaticQuantizer.from_range(r_min, r_max, mxfp8_ceil)
+        assert float(sq_floor.scale.astype(jnp.float32)[0, 0]) == 1.0
+        assert float(sq_ceil.scale.astype(jnp.float32)[0, 0]) == 2.0

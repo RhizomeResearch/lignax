@@ -42,7 +42,8 @@ class QArray(_NoDirectOpsMixin):
     """Frozen quantized tensor PyTree node with native ml_dtypes storage and explicit checkpoint packing."""
 
     _op_error_hint: ClassVar[str] = (
-        "Call lignax.resolve(model) or qarray.dequantize() first to materialize floating weights."
+        "Call lignax.resolve(model), qarray.dequantize(), or "
+        "lignax.compute.linear / lignax.compute.dot_general instead."
     )
 
     values: Any

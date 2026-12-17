@@ -699,3 +699,97 @@ class TestCalibrationSolversAndBridges:
             cal_norm = minmax(jnp.array([-2.0, 0.0, 3.0], dtype=jnp.float32), raw_spec)
             sq_norm = cal_norm.to_static_quantizer(raw_spec)
             assert sq_norm.spec.range == fixed
+
+    def test_e8m0_ceil_threading_and_direct_code_sweep_mse(self) -> None:
+        from dataclasses import replace
+
+        from lignax import numerics
+        from lignax.spec import AbsMax
+
+        # 450.0 sits in (448.0, 512.0): floor gives 1.0, ceil gives 2.0
+        mxfp8_ceil = replace(presets.mxfp8, range=AbsMax("ceil"))
+        x_blk = jnp.concatenate(
+            [
+                jnp.full((1, 32), 450.0, dtype=jnp.float32),
+                jnp.zeros((1, 32), dtype=jnp.float32),
+            ],
+            axis=0,
+        )
+        for fn in (
+            estimate_scales,
+            minmax,
+            lambda arr, sp: percentile(arr, sp, percentile=100.0),
+        ):
+            c_fl = fn(x_blk, presets.mxfp8)
+            c_cl = fn(x_blk, mxfp8_ceil)
+            assert float(c_fl.scale.astype(jnp.float32)[0, 0]) == 1.0
+            assert float(c_cl.scale.astype(jnp.float32)[0, 0]) == 2.0
+
+        # Histogram minmax & percentile thread AbsMax.e8m0_rounding="ceil"
+        enc_e8_t = Encoding(
+            formats.get("fp8_e4m3fn"), (ScaleLevel(Tensor(), "float8_e8m0fnu", True),)
+        )
+        spec_e8_fl = QSpec(enc_e8_t, AbsMax("floor"))
+        spec_e8_cl = QSpec(enc_e8_t, AbsMax("ceil"))
+        h_450 = Histogram.observe(jnp.full((64,), 450.0, dtype=jnp.float32))
+        assert float(minmax(h_450, spec_e8_fl).scale.astype(jnp.float32)) == 1.0
+        assert float(minmax(h_450, spec_e8_cl).scale.astype(jnp.float32)) == 2.0
+        assert (
+            float(
+                percentile(h_450, spec_e8_fl, percentile=100.0).scale.astype(
+                    jnp.float32
+                )
+            )
+            == 1.0
+        )
+        assert (
+            float(
+                percentile(h_450, spec_e8_cl, percentile=100.0).scale.astype(
+                    jnp.float32
+                )
+            )
+            == 2.0
+        )
+
+        # Direct E8M0 code sweep in mse handles power-of-two qmax=1.0 (nf4) under both floor & ceil
+        # and preserves degenerate_fallback=True with r_min=r_max=0.0 on all-zero blocks
+        enc_nf4_e8 = Encoding(
+            formats.get("nf4"), (ScaleLevel(Block(-1, 16), "float8_e8m0fnu", True),)
+        )
+        spec_nf4_fl = QSpec(enc_nf4_e8, AbsMax("floor"))
+        spec_nf4_cl = QSpec(enc_nf4_e8, AbsMax("ceil"))
+        x_nf4 = jnp.stack(
+            [
+                jnp.linspace(-1.2, 1.2, 16, dtype=jnp.float32),
+                jnp.zeros((16,), dtype=jnp.float32),
+            ],
+            axis=0,
+        )
+        c_mse_fl = mse(x_nf4, spec_nf4_fl)
+        c_mse_cl = mse(x_nf4, spec_nf4_cl)
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(c_mse_fl.scale, jnp.uint8)),
+            np.asarray(jax.lax.bitcast_convert_type(c_mse_cl.scale, jnp.uint8)),
+        )
+        # All-zero block keeps sub_e8m0 (1.0), r_min=r_max=0.0, degenerate_fallback=True
+        assert float(c_mse_cl.scale.astype(jnp.float32)[1, 0]) == 1.0
+        assert float(c_mse_cl.r_min[1, 0]) == 0.0 and float(c_mse_cl.r_max[1, 0]) == 0.0
+        assert bool(c_mse_cl.diagnostics.degenerate_fallback[1, 0]) is True
+        assert bool(c_mse_cl.diagnostics.degenerate_fallback[0, 0]) is False
+        # Non-zero block r_min/r_max match representable_range(enc, best_scale)
+        rep_lo, rep_hi = numerics.representable_range(enc_nf4_e8, c_mse_cl.scale)
+        assert float(c_mse_cl.r_min[0, 0]) == float(rep_lo[0, 0])
+        assert float(c_mse_cl.r_max[0, 0]) == float(rep_hi[0, 0])
+
+        # Histogram E8M0 MSE on all-zero and non-zero histograms
+        enc_nf4_t = Encoding(
+            formats.get("nf4"), (ScaleLevel(Tensor(), "float8_e8m0fnu", True),)
+        )
+        h_nz = Histogram.observe(jnp.linspace(-1.2, 1.2, 64, dtype=jnp.float32))
+        h_zero = Histogram.observe(jnp.zeros((64,), dtype=jnp.float32))
+        c_h_nz = mse(h_nz, QSpec(enc_nf4_t, AbsMax("ceil")))
+        c_h_zero = mse(h_zero, QSpec(enc_nf4_t, AbsMax("ceil")))
+        assert bool(c_h_nz.diagnostics.degenerate_fallback) is False
+        assert bool(c_h_zero.diagnostics.degenerate_fallback) is True
+        assert float(c_h_zero.scale.astype(jnp.float32)) == 1.0
+        assert float(c_h_zero.r_min) == 0.0 and float(c_h_zero.r_max) == 0.0

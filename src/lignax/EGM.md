@@ -1,10 +1,12 @@
 # `src/lignax/` Engineering Guide
 
-This directory implements the pure-JAX Lignax quantization core spine ([Design 01](../../docs/designs/01-core-spine.md))
-and offline calibration, single-leaf PTQ solvers, and mixed-precision allocation
-([Design 02](../../docs/designs/02-calibration-and-ptq.md)). No module under `src/lignax/` may import Equinox, Flax,
-Optax, ONNX, ONNX Runtime, or TensorRT; `scipy` is imported lazily strictly inside `allocate.allocate_milp`
-(`lignax[milp]`).
+This directory implements the pure-JAX Lignax quantization core spine
+([Design 01](../../docs/designs/01-core-spine.md)), offline calibration, single-leaf PTQ solvers, and mixed-precision
+allocation ([Design 02](../../docs/designs/02-calibration-and-ptq.md)), and low-precision compute primitives
+([Design 03](../../docs/designs/03-low-precision-compute.md); see also [`compute/EGM.md`](./compute/EGM.md)). No module
+under `src/lignax/` may import Equinox, Flax, Optax, ONNX, ONNX Runtime, or TensorRT; `scipy` is imported lazily
+strictly inside `allocate.allocate_milp` (`lignax[milp]`), and `compute/` is bidirectionally import-disjoint from Design
+02 (`calibrate`, `ptq`, `allocate`).
 
 ## Runtime Import DAG and Stability Tiers
 
@@ -12,21 +14,30 @@ Runtime imports (excluding `if TYPE_CHECKING:` blocks) must strictly follow this
 only import strictly lower tiers, and siblings within the same tier must never import one another (enforced by an AST
 test in `tests/test_export_ops.py`):
 
-1. `errors.py` (Tier 0, Layer 1, `Normative`) — `LignaxError`, `PartitionedNodeError`, `PlanCompatibilityError`, and
-   `format_key_path`. Zero internal imports.
+1. `errors.py` (Tier 0, Layer 1, `Normative`) — `LignaxError`, `PartitionedNodeError`, `PlanCompatibilityError`,
+   `ComputeCompatibilityError` (`backend`, `gemm`, `reason`), and `format_key_path`. Zero internal imports.
 1. `rounding.py` (Tier 1, Layer 1, `Normative`) — `round_to`, `_hard_clip`, decoupled STE primitives, `_grad_scale`,
-   `GradientEstimator`, `ste_clipped`, `ste_identity`.
-1. `formats.py` (Tier 2, Layer 1 + Layer 4.2 `Provisional` extensions) — `Format` protocol, `IntFormat`, `FloatFormat`
-   integer-ALU IEEE-754 oracle, `CodebookFormat` (`nf4`), lane/pad helpers, and bijective format registry.
-1. `spec.py` (Tier 3, Layer 1 + Layer 4.2 `Provisional` extensions) — negative-from-right granularities (`Tensor`,
-   `Channel`, `Block`, `Block2D`), symbolic-dim-safe blocked-view shape math (concrete positive integers required on
-   block axes), `ScaleLevel`, `Encoding`, pure-Python `Encoding.layout`, `storage_bits`, range descriptors, `QSpec`, and
-   exact-type `aux_data` validation. Executes zero JAX array operations.
-1. `presets.py` and `numerics.py` (Tier 4, Layer 1 + Layer 4.2 `Provisional` extensions) — built-in `QSpec` presets
-   (including full-range `int8` activation presets `a8_dynamic_per_token`, `a8_static_per_tensor`,
-   `a8_learned_per_tensor`, and provisional `make_nf4`/`nf4`); pure float32 `representable_range`, shared
-   `scales_from_range`, dynamic `absmax`/`minmax`/MX/NVFP4 scale estimation, `fake_quant`, `quantize_raw`, and
-   `dequantize`. Neither imports `export_ops` or Layer 2.
+   `GradientEstimator`, `ste_clipped`, `ste_identity`, and internal shape-cached 12-round Weyl-premixed pure-`uint32`
+   Threefry-2x32-12 bit generator `_stochastic_bits_u32(key, shape, *, like=None)` (with `_explicit_iota_sharding`,
+   `_uniform_f32_from_bits`, and `_round_stochastic_from_bits`).
+1. `formats.py` (Tier 2, Layer 1 + Layer 4.2 extensions) — `Format` protocol, `IntFormat`, `FloatFormat` integer-ALU
+   IEEE-754 oracle (single-draw `_stochastic_bits_u32` across subnormal/normal lanes), `CodebookFormat` (`nf4`, with
+   `AxisType.Explicit`-safe `lvls.at[idx].get(out_sharding=...)` gather), lane/pad helpers, and bijective format
+   registry.
+1. `spec.py` (Tier 3, Layer 1, `Normative`) — negative-from-right granularities (`Tensor`, `Channel`, `Block`,
+   `Block2D`), symbolic-dim-safe blocked-view shape math (concrete positive integers required on block axes),
+   `ScaleLevel`, `Encoding` (microscaling schema slots `Block2D`, `float8_e8m0fnu`, `float8_e4m3fn`, and two-level
+   `Encoding.scales` promoted to `Normative`), pure-Python `Encoding.layout`, `storage_bits`, range descriptors
+   (including `AbsMax(e8m0_rounding: Literal["floor", "ceil"] = "floor")`, omitted from JSON when `"floor"` and rejected
+   on non-E8M0), `QSpec`, exact-type `aux_data` validation, and shared strict JSON helpers
+   (`_reject_nonfinite_json_constant`, `_strict_json_dumps`, `_strict_json_loads`). Executes zero JAX array operations.
+1. `presets.py` and `numerics.py` (Tier 4, Layer 1) — built-in `QSpec` presets (including full-range `int8` activation
+   presets `a8_dynamic_per_token`, `a8_static_per_tensor`, `a8_learned_per_tensor`, `mxfp8`/`mxfp4`/`nvfp4`/`nvfp4_2d`,
+   and provisional `make_nf4`/`nf4`); pure float32 `representable_range`, shared `scales_from_range` (threading
+   `e8m0_rounding`), dynamic `absmax`/`minmax`/MX/NVFP4 scale estimation with DAZ/FTZ-immune pure-`uint32` E8M0
+   `"floor"`/`"ceil"` extraction, `fake_quant`, internal `_quantize_raw(..., native_float_rtn=False)` (emitting clamped
+   `FloatFormat.encode` and decode-only `optimization_barrier` on narrow-float scale widening when
+   `native_float_rtn=True`), public `quantize_raw`, and `dequantize`. Neither imports `export_ops` or Layer 2.
 1. `export_ops.py` (Tier 5, Layer 4.1 `Provisional`, Import Slot 1.5) — flat unpacked `dequantize_linear`,
    `quantize_dequantize_linear`, custom JAX primitives `dequantize_linear_p` (`"lignax.dequantize_linear"`) and
    `quantize_dequantize_linear_p` (`"lignax.quantize_dequantize_linear"`) with MLIR lowering and `vmap` axis-shifting
@@ -35,11 +46,12 @@ test in `tests/test_export_ops.py`):
 1. `packing.py` (Tier 6, Layer 2, `Normative`) — LSB-first last-axis `uint8` sub-byte lane codecs (device `pack_values`
    / `unpack_values` and pure-NumPy host `pack_values_host` / `unpack_values_host` / `validate_codes_host`) and pure-JAX
    1-byte `ml_dtypes` `deserialise_filter_spec`.
-1. `qarray.py` and `quantizer.py` (Tier 7, Layer 2, `Normative`) — `QArray`, `quantize`, `pack_tree`/`unpack_tree`,
-   host-side `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer` (including `from_range` delegating to
-   `numerics.scales_from_range` and public `validate_scale_structure`), `LearnedQuantizer` (including `from_range` with
-   `centered_zero_point=True` and `n_group` override on `__call__`), `FakeQuantized`, and fail-closed `mode="qdq"`
-   export guards.
+1. `qarray.py` and `quantizer.py` (Tier 7, Layer 2, `Normative`) — `QArray` (error hint directing direct arithmetic to
+   `lignax.resolve`, `.dequantize()`, or `lignax.compute.linear`/`dot_general`), `quantize`, `pack_tree`/`unpack_tree`,
+   host-side `validate_sharding`; `DynamicQuantizer`, `StaticQuantizer` (including `from_range` threading
+   `e8m0_rounding` into `numerics.scales_from_range` and public `validate_scale_structure`), `LearnedQuantizer`
+   (including `from_range` with `centered_zero_point=True` and `n_group` override on `__call__`), `FakeQuantized`, and
+   fail-closed `mode="qdq"` export guards.
 1. `paths.py` (Tier 8, Layer 3, `Normative`) — Meristax-aligned escaped dot-path codec (`key_path_to_str`,
    `split_unescaped_dots`, `escape_glob_path`), segment-aware glob matching, `validate_node_integrity` across all five
    `ATOMIC_NODE_TYPES`, single-level recursive PyTree walker/rewriter, and 64-bit `blake2b` PRNG key derivation.
@@ -52,10 +64,17 @@ test in `tests/test_export_ops.py`):
 1. `lifecycle.py` (Tier 10, Layer 3, `Normative`) — `prepare`, scoped `resolve` (with `prefix=`), `convert` (converting
    both `FakeQuantized -> QArray` and standalone `LearnedQuantizer -> StaticQuantizer`), strict `strip`,
    `with_compute_dtype`, pure-Python `converted_template`, and locally memoized `prepared_template`.
-1. `calibrate.py` (Tier 11, Design 02, `Normative`) — dual-layout split-`uint32` 64-bit `Histogram` (`"log_linear"` and
-   `"linear"`, `observe`, `merge`, pure-NumPy `merge_host`, `counts_u64`), `RangeDiagnostics`, `CalibratedParams`
-   (`.to_static_quantizer`, `.to_learned_quantizer`, `.quantize`), `estimate_scales`, `minmax`, `percentile`, and
-   format-exact `mse`.
+1. `calibrate.py` and `compute/` (Tier 11, mutually disjoint siblings) —
+   - `calibrate.py` (Design 02, `Normative`): dual-layout split-`uint32` 64-bit `Histogram` (`"log_linear"` and
+     `"linear"`, `observe`, `merge`, pure-NumPy `merge_host`, `counts_u64`), `RangeDiagnostics`, `CalibratedParams`
+     (`.to_static_quantizer`, `.to_learned_quantizer`, `.quantize`), `estimate_scales`, `minmax`, `percentile` (reading
+     `AbsMax.e8m0_rounding` automatically from `QSpec`), and format-exact `mse` (direct 16-code E8M0 sweep with
+     `scale_override` in both array and histogram finalizers).
+   - `compute/` (Design 03, 7-sub-tier subpackage `0..6`, `Normative` core + `Provisional`
+     `mxfp4`/`FourOverSixQuantizer`/ `MsEdenQuantizer` — see [`compute/EGM.md`](./compute/EGM.md)): hardware-agnostic
+     3-GEMM `Policy`, `QuantizeContext`, `OperandQuantizer`, `capabilities()`, `explain_policy()`, `vmap`-coalescing
+     `@jax.custom_jvp` + `_prim.py` engine (`dot_general`, `linear`, `einsum`), and 7 built-in presets. Never imports
+     `calibrate`, `ptq`, `allocate`, or `scipy` (and vice versa).
 1. `ptq.py` (Tier 12, Design 02, `Normative` + `Provisional` `magr`) — `InputStats`, `CholeskyStatus`,
    `damped_cholesky`, `HessianFactor`, single reversed-Cholesky `factor_hessian`, `GPTQDiagnostics`, 2D left-looking
    static-`lax.scan` `gptq` with transient GSPMD TP resharding, explicit N-D Conv adapters (`fold_weight_2d`,
@@ -67,15 +86,20 @@ test in `tests/test_export_ops.py`):
    cost/budget helpers (`candidate_storage_bits`, `budget_from_avg_bits`, `budget_from_bytes`), `AllocationReport`,
    `AllocationResult` (`.to_quant_plan`), zero-SciPy Sinha-Zoltners `allocate_lp_hull`, normalized lazy-SciPy
    `allocate_milp`, and `bisect_budget`.
-1. `__init__.py` (Tier 14) — top-level public exports (including `numerics`, `paths`, `spec`, and
-   `validate_node_integrity`), `__version__`, and PEP 562 lazy `__getattr__` / `__dir__` exposing `lignax.calibrate`,
-   `lignax.ptq`, and `lignax.allocate` without loading Design 02 modules or `scipy` on `import lignax` (and preserving
-   `lignax.minmax` unchanged).
+1. `__init__.py` (Tier 14) — top-level public exports (including `numerics`, `paths`, `spec`,
+   `ComputeCompatibilityError`, and `validate_node_integrity`), `__version__`, and PEP 562 lazy `__getattr__` /
+   `__dir__` exposing `lignax.calibrate`, `lignax.ptq`, `lignax.allocate`, and `lignax.compute` without loading optional
+   subsystems or `scipy` on `import lignax` (and preserving `lignax.minmax` unchanged).
 
-Stability tiers are orthogonal to import order: Layers 1–3 and Design 02 APIs are `Normative` (frozen schemas and wire
-contracts, with `v0.1.x` `QSpec`/`Encoding`/`PlanManifest` `to_dict()` JSON byte-identity pinned in
-`tests/data/v0_1_wire_reference.json`), except `export_ops.py` (Layer 4.1), the microscaling/codebook/odd-width
-extensions on `Encoding.scales` and `Format` (Layer 4.2), and `ptq.magr`, which are `Provisional`.
+Stability tiers are orthogonal to import order: Layers 1–3 (including promoted microscaling schema slots `Block2D`,
+`float8_e8m0fnu`, `float8_e4m3fn`, and two-level `Encoding.scales`), Design 02 APIs, and Design 03 core compute APIs
+(`Policy`, `GemmSpec`, `HIGH_PRECISION`, `RHTConfig`, `QuantizeContext`, `OperandQuantizer`, `QSpecQuantizer`,
+`ShardAxes`, `capabilities`, `explain_policy`, `dot_general`, `linear`, `einsum`, and presets
+`fp8_tensorwise`/`fp8_rowwise`/`mxfp8`/`nvfp4`) are `Normative` (with `v0.1.x` `QSpec`/`Encoding`/`PlanManifest`
+`to_dict()` JSON byte-identity pinned in `tests/data/v0_1_wire_reference.json`). `export_ops.py` (Layer 4.1), codebook /
+odd-width extensions (`CodebookFormat`, `nf4`, `int2`/`uint2`), `ptq.magr`, and Design 03 research recipes
+(`FourOverSixQuantizer`, `MsEdenQuantizer`, `compute.presets.{mxfp4, nvfp4_four_over_six, nvfp4_quartet_ii}`) are
+`Provisional`.
 
 ## PyTree Node Invariants
 
@@ -149,12 +173,13 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
     `bfloat16` spikes) anchored on `[hist.min_val, hist.max_val]`.
   - `mse` runs inside a constant-memory `jax.lax.scan` snapping every trial threshold through
     `numerics.scales_from_range` and normalizing per-slice errors and RMS by `raw_amax` (preventing `float32` power
-    overflow above `1e19` and underflow below `1e-20` without altering `argmin`): `float8_e8m0fnu` evaluates a static
-    `M_e8m0 = 16` exponent grid `e_max - 15 .. e_max`; two-level `nvfp4`/`nf4` fixes outer `global_scale` from unclipped
-    `raw_amax` while sweeping inner block scales; other symmetric encodings combine `M // 2` log-spaced thresholds
-    (using `eff_shrink = min(min_shrink, 1e-3)` whenever `raw_amax > 10 * rms`) with `M - M // 2` `[90%, 100%]` CDF
-    quantiles on `Histogram` or a fine linear bracket `[0.5 * t_coarse, 2.0 * t_coarse]` on `Array`; asymmetric
-    encodings run 2 coordinate-sweep passes of `max(1, M // 4)` candidates per bound.
+    overflow above `1e19` and underflow below `1e-20` without altering `argmin`): `float8_e8m0fnu` evaluates a direct
+    16-code exponent grid `clip(min(u8_floor + 1, 254) + arange(-15, 1), 0, 254)` via `scale_override` (exact under both
+    `"floor"` and `"ceil"`); two-level `nvfp4`/`nf4` fixes outer `global_scale` from unclipped `raw_amax` while sweeping
+    inner block scales; other symmetric encodings combine `M // 2` log-spaced thresholds (using
+    `eff_shrink = min(min_shrink, 1e-3)` whenever `raw_amax > 10 * rms`) with `M - M // 2` `[90%, 100%]` CDF quantiles
+    on `Histogram` or a fine linear bracket `[0.5 * t_coarse, 2.0 * t_coarse]` on `Array`; asymmetric encodings run 2
+    coordinate-sweep passes of `max(1, M // 4)` candidates per bound.
 - **Single reversed-Cholesky, left-looking GPTQ, and GSPMD TP resharding (`ptq.py`):**
   - `damped_cholesky` decouples dead columns (`diag <= 0 -> e_i e_i^T`), damps active diagonals only
     ($\lambda_0 = \text{percdamp} \cdot \text{mean}(\text{diag}_{\text{active}})$, escalating $10\times$ up to
@@ -210,7 +235,16 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
 ## JAX and XLA Pitfalls
 
 - `quantize_raw` and `grid_brackets` index `CodebookFormat` levels via unrolled register binary search (`jnp.where`),
-  never `jnp.searchsorted`, avoiding multi-buffer full-tensor index temporaries on GPU.
+  never `jnp.searchsorted`, avoiding multi-buffer full-tensor index temporaries on GPU. Under `AxisType.Explicit`
+  meshes, `CodebookFormat` gathers decoded levels with `lvls.at[idx].get(out_sharding=...)` so explicit sharding
+  propagates cleanly across the 1D table lookup.
+
+- All stochastic rounding (`rounding.round_to`, `FloatFormat.quantize_elements`, `CodebookFormat._quantize_to_indices`)
+  routes through Tier-1 `rounding._stochastic_bits_u32` (shape-cached 12-round Weyl-premixed Threefry-2x32-12) rather
+  than `jax.random.bits`. `jax.random.bits`'s shared `iota_2x32_shape` triggers cross-layer XLA GPU CSE and
+  `HorizontalInputFusion` ($12\times$ temporary HBM spikes across 16 equal-shaped layers), whereas per-leaf
+  `_stochastic_bits_u32` keeps multi-layer SR HBM flat at $O(1)$ while preserving `AxisType.Explicit` `out_sharding` and
+  `jax.vmap` safety.
 
 - On wide `(d_in, d_in)` Hessians (`d_in >= 14336`, `822 MB` per `float32` matrix), avoid `jnp.diag(vec_1d)` (which
   materializes a full dense `(d_in, d_in)` buffer per call), skip identity-permutation gathers `H[perm, :][:, perm]` and

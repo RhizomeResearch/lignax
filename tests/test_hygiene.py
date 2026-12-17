@@ -579,8 +579,8 @@ class TestTelemetryAndSNR:
                 {"w": jnp.ones((4, 16), dtype=jnp.float32)}, {"w": q_model["w"]}
             )
 
-        # Smoke-check top-level lignax.__version__ and v0.2.0 public exports
-        assert lignax.__version__ == "0.2.0"
+        # Smoke-check top-level lignax.__version__ and v0.3.0 public exports
+        assert lignax.__version__ == "0.3.0"
         for sym in (
             "packing",
             "pack_values_host",
@@ -595,6 +595,8 @@ class TestTelemetryAndSNR:
             "calibrate",
             "ptq",
             "allocate",
+            "compute",
+            "ComputeCompatibilityError",
         ):
             assert sym in lignax.__all__
             assert sym in dir(lignax)

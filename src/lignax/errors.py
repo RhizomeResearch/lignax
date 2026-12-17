@@ -121,6 +121,23 @@ class PlanCompatibilityError(LignaxError, ValueError):
         super().__init__("; ".join(parts))
 
 
+class ComputeCompatibilityError(LignaxError, ValueError):
+    """Raised when a low-precision compute policy or operand is incompatible with the backend/hardware."""
+
+    backend: str
+    gemm: str
+    reason: str
+
+    def __init__(self, backend: str, gemm: str, reason: str) -> None:
+        self.backend = backend
+        self.gemm = gemm
+        self.reason = reason
+        super().__init__(
+            f"Incompatible low-precision compute configuration "
+            f"(backend={backend!r}, gemm={gemm!r}): {reason}"
+        )
+
+
 def _safe_getattr(obj: Any, attr: str, default: Any = "?") -> Any:
     try:
         return getattr(obj, attr, default)
@@ -187,6 +204,7 @@ class _NoDirectOpsMixin:
 
 
 __all__ = [
+    "ComputeCompatibilityError",
     "LignaxError",
     "PartitionedNodeError",
     "PlanCompatibilityError",

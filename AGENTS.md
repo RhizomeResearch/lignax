@@ -8,6 +8,10 @@
   `env LD_LIBRARY_PATH=/run/opengl-driver/lib PYTHONDONTWRITEBYTECODE=1 UV_PROJECT_ENVIRONMENT=$HOME/.cache/lignax-gpu-venv`
   (and `-o cache_dir=$HOME/.cache/pytest-lignax` for `pytest`) so `libcuda.so.1` loads outside `devenv` without writing
   virtualenvs or caches into Syncthing-replicated `~/Sync` or RAM-backed `/tmp`.
+- Custom JAX primitives lowering to `jax.nn.scaled_matmul` must be registered in
+  `jax._src.dispatch.prim_requires_devices_during_lowering`, and sharded block-scaled dimensions under GSPMD
+  `AxisType.Auto` must keep `local_dim % block_size == 0` (smaller local blocks can silently corrupt outputs). On
+  Blackwell (`sm_100+`), use `jax[cuda13]>=0.12.1` (cuBLAS `>= 13.2`) for native `mxfp8`, `nvfp4`, and `mxfp4`.
 
 ## Specs and Contracts
 

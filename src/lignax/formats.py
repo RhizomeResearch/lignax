@@ -14,7 +14,10 @@ import numpy as np
 from lignax.rounding import (
     _canonicalize_zero_f32,
     _check_real_floating,
+    _explicit_iota_sharding,
     _hard_clip,
+    _round_stochastic_from_bits,
+    _stochastic_bits_u32,
     _uniform_f32_01,
     _validate_rounding,
     round_to,
@@ -283,11 +286,24 @@ class FloatFormat:
         min_normal = jnp.float32(2.0 ** (1 - self.bias))
         is_subnormal = jnp.abs(x) < min_normal
 
+        # Single Threefry draw shared across mutually exclusive subnormal and normal lanes.
+        bits_u32: Array | None = None
+        if rounding == "stochastic":
+            assert key is not None
+            bits_u32 = _stochastic_bits_u32(key, x.shape, like=x)
+
         # Subnormal branch: exact power-of-two float32 scaling avoids variable bit-shift clamping.
         x_sub = jnp.where(is_subnormal, x, jnp.float32(0.0))
         sub_scale_up = jnp.float32(2.0 ** (self.bias + self.m - 1))
         sub_scale_down = jnp.float32(2.0 ** (1 - self.bias - self.m))
-        r_sub = round_to(x_sub * sub_scale_up, rounding, key=key) * sub_scale_down
+        if rounding == "stochastic":
+            assert bits_u32 is not None
+            r_sub = (
+                _round_stochastic_from_bits(x_sub * sub_scale_up, bits_u32)
+                * sub_scale_down
+            )
+        else:
+            r_sub = round_to(x_sub * sub_scale_up, rounding, key=None) * sub_scale_down
         subnormal_res = jnp.where(
             r_sub == jnp.float32(0.0), jnp.copysign(jnp.float32(0.0), x), r_sub
         )
@@ -309,10 +325,8 @@ class FloatFormat:
             is_neg = sign != jnp.uint32(0)
             mag_rounded = jnp.where(is_neg, (mag + low_mask) & mask, mag & mask)
         else:
-            assert key is not None
-            rand_low = jax.random.bits(key, x.shape, dtype=jnp.uint32) >> jnp.uint32(
-                32 - shift
-            )
+            assert bits_u32 is not None
+            rand_low = bits_u32 >> jnp.uint32(32 - shift)
             mag_rounded = (mag + rand_low) & mask
 
         qmax_u32 = jax.lax.bitcast_convert_type(jnp.float32(self.qmax), jnp.uint32)
@@ -414,16 +428,23 @@ class CodebookFormat:
         self, x: Array, lvls: Array, rounding: str, key: Array | None
     ) -> Array:
         x_clamped = _hard_clip(x, lvls[0], lvls[-1])
+        out_sharding = _explicit_iota_sharding(x, x.shape)
+
+        def _take(idx: Array) -> Array:
+            if out_sharding is not None and idx.shape == x.shape:
+                return lvls.at[idx].get(out_sharding=out_sharding)
+            return lvls[idx]
+
         # Search the small static table in registers. A batched searchsorted
         # scan materializes full-sized index buffers between iterations.
         last = len(self.levels) - 1
         lo_idx = jnp.zeros((), dtype=jnp.int32)
         for bit in reversed(range((last - 1).bit_length())):
             candidate = jnp.minimum(lo_idx + (1 << bit), last - 1)
-            lo_idx = jnp.where(x_clamped >= lvls[candidate], candidate, lo_idx)
+            lo_idx = jnp.where(x_clamped >= _take(candidate), candidate, lo_idx)
         hi_idx = lo_idx + 1
-        lo_val = lvls[lo_idx]
-        hi_val = lvls[hi_idx]
+        lo_val = _take(lo_idx)
+        hi_val = _take(hi_idx)
 
         if rounding == "nearest":
             d_lo = x_clamped - lo_val
@@ -433,7 +454,7 @@ class CodebookFormat:
         if rounding == "floor":
             return jnp.where(x_clamped >= hi_val, hi_idx, lo_idx)
         assert key is not None
-        u = _uniform_f32_01(key, x.shape)
+        u = _uniform_f32_01(key, x.shape, like=x)
         span = hi_val - lo_val
         p = jnp.where(
             jnp.isinf(span),
@@ -451,7 +472,12 @@ class CodebookFormat:
         x = x_scaled.astype(jnp.float32)
         lvls = jnp.asarray(self.levels, dtype=jnp.float32)
         idx = self._quantize_to_indices(x, lvls, rounding, key)
-        q = lvls[idx]
+        out_sharding = _explicit_iota_sharding(x, x.shape)
+        q = (
+            lvls.at[idx].get(out_sharding=out_sharding)
+            if out_sharding is not None
+            else lvls[idx]
+        )
         q = jnp.where(jnp.isnan(x), x, q)
         return _canonicalize_zero_f32(q)
 
@@ -474,7 +500,11 @@ class CodebookFormat:
 
     def decode(self, codes: Array) -> Array:
         lvls = jnp.asarray(self.levels, dtype=jnp.float32)
-        return lvls[codes.astype(jnp.int32)]
+        idx = codes.astype(jnp.int32)
+        out_sharding = _explicit_iota_sharding(codes, codes.shape)
+        if out_sharding is not None:
+            return lvls.at[idx].get(out_sharding=out_sharding)
+        return lvls[idx]
 
     def to_descriptor(self) -> dict[str, Any]:
         return {"kind": "codebook", "name": self.name, "levels": list(self.levels)}
