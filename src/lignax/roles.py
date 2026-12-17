@@ -129,6 +129,7 @@ def _map_tree_with_roles(
             compute_dtype=node.compute_dtype,
             packed=node.packed,
             pad_last=node.pad_last,
+            unpacked_tail_shape=node.unpacked_tail_shape,
         )
 
     if isinstance(node, StaticQuantizer):

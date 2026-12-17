@@ -1,16 +1,27 @@
 # Plans, Lifecycle, and QAT
 
-This guide covers declarative quantization plans, dry-run auditing, model lifecycle transforms, optimizer integration,
-training hygiene, telemetry, and scanned/sharded stochastic rounding.
+A `QuantPlan` selects which leaves to quantize. Use `explain` to check coverage and storage, `prepare` to start
+quantization-aware training (QAT), and `convert` to freeze the result. Run the Python blocks below in order with JAX and
+Lignax installed. The example uses a small PyTree to keep the numerical and optimizer choices visible. See the
+[storage guide](storage-and-export.md) for packed inference and ONNX export.
 
 ## Authoring a `QuantPlan`
 
-A `QuantPlan` assigns `QSpec` policies to floating-point leaves of any JAX PyTree using ordered **first-match-wins**
-`Rule`s plus an optional `default`:
+Choose separate rules for the sensitive output projection and the large hidden weights. Earlier rules win. Here the
+embedding and biases stay in their original representation, the head uses dynamically scaled 8-bit weights, and the
+large matrix uses a learned 4-bit grid.
 
 ```python
+from dataclasses import replace
+import jax
+import jax.numpy as jnp
 import lignax
 
+model = {
+    "embed": {"weight": jax.random.normal(jax.random.key(0), (64, 32))},
+    "body": {"weight": jax.random.normal(jax.random.key(1), (32, 32)), "bias": jnp.zeros(32)},
+    "head": {"weight": jax.random.normal(jax.random.key(2), (4, 32)), "bias": jnp.zeros(4)},
+}
 plan = lignax.QuantPlan(
     rules=[
         lignax.Rule(pattern="embed.*", skip=True),
@@ -18,9 +29,12 @@ plan = lignax.QuantPlan(
         lignax.Rule(pattern="head.weight", spec=lignax.presets.w8_per_channel),
         lignax.Rule(min_ndim=2, min_size=1024, spec=lignax.presets.w4_per_channel),
     ],
-    default=None,
 )
 ```
+
+`QuantPlan()` has no rules and `default=None`. It leaves every unmatched weight alone. Passing `default=spec` applies
+that policy to every eligible unmatched array, including small arrays and biases. Use `skip=True` to exempt selected
+paths. A rule must win at least one leaf, even when it skips that leaf, unless you set `allow_empty=True`.
 
 ### `Rule` Selection Fields
 
@@ -40,8 +54,8 @@ Every populated field on a `Rule` combines by logical **AND**:
 
 Key matching rules:
 
-- **Non-float leaves are skipped automatically:** integers, booleans, PRNG keys, strings, `None`, `float8_e8m0fnu`, and
-  standalone `Quantizer` nodes are ignored by plan matching.
+- **Non-float leaves are skipped automatically:** integers, booleans, PRNG keys, strings, `None`, `float8_e8m0fnu`,
+  frozen statistical buffers and standalone quantizer nodes are ignored by plan matching.
 - **No silent double-quantization:** existing `FakeQuantized` or `QArray` leaves raise `ValueError` if matched by a
   non-skip rule or `default`. Match them with `Rule(..., skip=True)` or leave them unmatched (`default=None`).
 - **Canonical path encoding:** PyTree key paths are joined by `.` with literal `.` and `\` escaped (`\.`, `\\`). Integer
@@ -52,197 +66,272 @@ Key matching rules:
 
 ## Auditing with `explain`
 
-Run `lignax.explain(model, plan, *, check_values=False)` before training to inspect coverage, savings, and all errors in
-one zero-allocation pass (works on concrete models or abstract `jax.eval_shape` / `ShapeDtypeStruct` trees):
+Inspect the report before compiling. The default audit with declarative rules only inspects tree structure, shapes and
+dtypes. `check_values=True` also reads concrete matched arrays to find all-zero weights. It can synchronize a device.
 
 ```python
-report = lignax.explain(model, plan, check_values=True)
+abstract_model = jax.eval_shape(lambda: model)
+report = lignax.explain(abstract_model, plan)
+assert set(report.matched) == {"body.weight", "head.weight"}
+assert not report.shape_errors and not report.dead_rules
 print(report)
 ```
 
-`PlanReport` fields:
-
-- `matched`: `dict[path, (rule_idx_or_None, Encoding, nominal_bits, physical_bits)]`
-- `dead_rules`: indices of rules that won zero leaves
-- `shadowed_rules`: `(rule_idx, shadowing_rule_idx)` pairs for rules that matched leaves only after an earlier rule won
-- `skipped_non_float`: canonical paths of skipped non-float leaves
-- `shape_errors`: `dict[path, message]` collecting every divisibility or double-quantization error
-- `zero_leaf_warnings`: paths of non-empty concrete matched leaves whose values are all zero (only when
-  `check_values=True`)
-- `baseline_bits`, `quantized_bits`, `savings_ratio`: aggregate bit accounting using packed storage sizes
+- `matched` maps each selected float path to `(rule_index, encoding, nominal_bits, physical_bits)`. A match through
+  `default` has index `None`. Physical bits include packed lane padding and scale metadata.
+- `dead_rules` lists all rules with zero wins, including optional ones. A `shadowed_rules` pair names a zero-win rule
+  with an isolated match and the lowest-index rule that beat it.
+- `skipped_non_float` lists ineligible paths, including frozen calibration statistics. `shape_errors` covers unsupported
+  layouts and attempts to requantize existing nodes. `zero_leaf_warnings` requires `check_values=True` and a nonempty
+  concrete array.
+- `savings_ratio` is `1 - quantized_bits / baseline_bits`, or zero for an empty baseline. Unchanged floats count at
+  their original width. Existing `QArray` and `FakeQuantized` leaves count as packed storage on both sides. Unrelated
+  non-float leaves are excluded. This estimates a converted representation. Measure a live training tree with
+  `tree_nbytes` and profile peak memory separately.
 
 ## `PlanManifest` and `apply_plan`
 
-A `PlanManifest` is the compiled, schema-versioned record of which leaf paths are quantized, their `Encoding`,
-`logical_shape`, and `compute_dtype`:
+A `PlanManifest` records the selected paths, logical shapes, storage encodings and compute dtypes. Keep the training
+plan separately for the range estimator, rounding and gradient choices.
 
 ```python
-# Compile from a float model (or abstract jax.eval_shape tree) + QuantPlan
-manifest = lignax.compile_plan(model, plan, compute_dtype="bfloat16")
-
-# Or extract directly from an already-converted model holding QArray leaves
-manifest_from_q = lignax.extract_manifest(q_model)
-
-# JSON persistence and canonical sha256 fingerprint (excludes lignax_version)
-payload = manifest.to_json()
-loaded = lignax.PlanManifest.from_json(payload)
-fp = loaded.fingerprint()  # "sha256:..."
-
-# Validate an abstract model (and optional checkpoint manifest) before loading weights
+manifest = lignax.compile_plan(abstract_model, plan, compute_dtype="bfloat16")
+loaded = lignax.PlanManifest.from_json(manifest.to_json())
 lignax.verify_plan_compatibility(abstract_model, manifest, checkpoint_manifest=loaded)
+template = lignax.converted_template(abstract_model, loaded, packed=True)
+
+qat_model = lignax.prepare(model, plan, compute_dtype="bfloat16")
+q_model = lignax.convert(qat_model)
+assert lignax.extract_manifest(q_model).fingerprint() == loaded.fingerprint()
+assert lignax.tree_nbytes(template, packed=None) == lignax.tree_nbytes(q_model, packed=True)
 ```
 
-`verify_plan_compatibility` raises `PlanCompatibilityError` containing structured diagnostics (`missing_paths`,
-`invalid_dtype_paths`, `shape_errors`, `fingerprint_mismatch`).
+The manifest's SHA-256 fingerprint excludes `lignax_version`. A compatible manifest describes storage and does not
+authenticate the checkpoint contents. On a mismatch, `PlanCompatibilityError` exposes `missing_paths`,
+`invalid_dtype_paths`, `shape_errors` and `fingerprint_mismatch`. The optional `compute_dtype` override applies to newly
+selected floats. Existing quantized entries retain their own dtype.
 
-For custom per-leaf transforms (such as building custom calibration or PTQ passes), use
-`lignax.apply_plan(model, plan_or_manifest, leaf_fn)` where `leaf_fn(path, leaf, spec_or_entry)` is invoked on each
-matched float leaf.
+For custom transforms, pass `leaf_fn(path, leaf, spec_or_entry)` to
+`lignax.apply_plan(model, plan_or_manifest, leaf_fn)`. A plan supplies the winning `QSpec` and a manifest supplies a
+`ManifestEntry`.
 
 ## Quantizer Nodes and `FakeQuantized`
 
-Lignax provides three non-nullable quantizer PyTree nodes and the `FakeQuantized` weight wrapper:
+- `DynamicQuantizer(spec)` recomputes scales from the current input. Built-in `absmax` uses a symmetric grid and
+  `minmax` uses a zero-inclusive affine grid.
+- `StaticQuantizer.from_parts(...)` accepts fixed scale buffers. For one-level encodings,
+  `StaticQuantizer.from_range(r_min, r_max, spec)` computes the buffers from supplied bounds.
+- `LearnedQuantizer.init(spec, example)` starts from observed ranges. Use
+  `LearnedQuantizer.from_range(r_min, r_max, spec)` to supply a calibration result.
+- `FakeQuantized` pairs a latent weight with one of these quantizers and a compute dtype. The latent dtype can stay FP32
+  while `resolve` returns BF16.
 
-- **`DynamicQuantizer(spec)`** — Stateless; computes dynamic scales (`absmax`, `minmax`, or custom) on every call.
-- **`StaticQuantizer.from_parts(scale, spec, *, zero_point=None, global_scale=None, target_shape=None)`** — Frozen
-  calibrated quantizer holding fixed scale leaves (for PTQ / calibrated activation sites).
-- **`LearnedQuantizer.init(spec, example)`** — Trainable LSQ / LSQ+ quantizer parameterizing the effective scale as
-  `s = stop_gradient(base_scale) * max(raw_scale, eps)` with `raw_scale` initialized to `1.0` and an inward-passing STE
-  at `eps`. When asymmetric, also learns `raw_zero_point` normalized to `[0, 1]` with a two-sided box STE. Supports LSQ
-  gradient scaling (`grad_scale="lsq"`) or a constant float factor.
-- **`FakeQuantized(weight, quantizer, compute_dtype=...)`** — Pairs a latent master weight (e.g. `float32`) with a
-  quantizer and target `compute_dtype` (e.g. `"bfloat16"`).
+### Learnable scales and asymmetric zero points
+
+The default `presets.w4_per_channel` learns one scale per row with no gradient multiplier. A learned scale needs one
+FP32 scale level. It uses a frozen initial scale and a trainable multiplier initialized to one. The multiplier is
+bounded below by `spec.eps`. Very small configured floors also get a normal FP32 lower bound on the product. At a bound,
+the reverse-mode rule passes updates back toward the interior.
+
+For an asymmetric grid, Lignax learns a normalized zero point in `[0, 1]`. It maps that parameter into the integer code
+range and rounds ties to even. This differs from the real-valued offset in [LSQ+](https://arxiv.org/abs/2004.09576). For
+all-zero ranges the initial scale uses `zero_init_scale` (default `0.01`) divided by the positive maximum code for
+symmetric grids or the full span for affine grids, subject to the scale floor. A learned all-zero affine range starts at
+signed zero or the nearest-even unsigned midpoint.
+
+```python
+affine = lignax.QSpec(
+    lignax.Encoding(lignax.IntFormat(4, signed=False), (lignax.ScaleLevel(lignax.Tensor(), symmetric=False),)),
+    range=lignax.learned(grad_scale="lsq"),
+)
+samples = jnp.array([-2.0, -0.5, 0.25, 3.0])
+activation = lignax.LearnedQuantizer.init(affine, samples)
+frozen_activation = lignax.convert(activation)
+assert jnp.array_equal(activation(samples), frozen_activation(samples))
+```
+
+`grad_scale="lsq"` is an opt-in multiplier for integer formats based on
+[Learned Step Size Quantization](https://arxiv.org/abs/1902.08153). Both raw parameters receive
+`1 / sqrt(n_group * qmax)`. A quantizer call infers the group size from concrete input and scale shapes. For symbolic
+inputs, pass a positive integer `n_group` explicitly. Under `vmap` the inferred count is per call. For one tensor scale
+shared across a batch, use `jax.vmap(lambda x: activation(x, n_group=batch.size))(batch)` to count all batch elements.
+For several shared scales use the number of elements per scale. A positive constant factor is also accepted. Use
+reverse-mode differentiation for these bounded parameters.
+
+For paper comparisons, `grad_scale="lsq"` changes the multiplier only. At either clipping endpoint the default
+`ste_clipped` passes the input gradient and gives zero scale gradient.
+[LSQ equation 3](https://arxiv.org/pdf/1902.08153#page=3) uses the outer scale gradient there. See the
+[derivative table](designs/01-core-spine.md#13-grid-arithmetic-rounding-and-gradients). To experiment with a different
+endpoint rule, supply a [custom estimator](formats-and-specs.md#rounding-modes-and-gradient-estimators) through
+`QSpec(estimator=...)`. Custom estimators require a Python definition when rebuilding the spec.
 
 ### Structural Safeguards
 
-- **No silent arithmetic:** `FakeQuantized` and `QArray` do not implement `__jax_array__` and reject `__array__` and
-  arithmetic operators (`+`, `-`, `*`, `@`, `/`, unary `-`) with a `TypeError` directing callers to `lignax.resolve()`
-  or `.dequantize()`.
-- **Whole-Node Integrity:** Numerical and lifecycle operations verify that no expected dynamic child has been replaced
-  by `None` (for example after `eqx.partition`), raising `PartitionedNodeError` with the exact node path and missing
-  fields. Always pass the *combined* model to `resolve`, `convert`, `strip`, `clip_latent`, `quantizer_health`, and
-  `quantization_snr`.
+`FakeQuantized` and `QArray` reject direct arithmetic. Use `resolve` for a floating view of a tree, `QArray.dequantize`
+to decode one leaf or [`lignax.compute`](low-precision-compute.md) for a compatible unpacked product. Whole-node
+operations raise `PartitionedNodeError` with the offending path and missing children if passed an incomplete partition.
+Recombine the tree or pass its complement to helpers that accept `frozen=`.
 
 ## Lifecycle Transforms and Zero-Allocation Templates
 
-| Operation                                                                         | Input                                            | Output                                    | Notes                                                                                                                         |
-| --------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `prepare(model, plan, *, compute_dtype=None)`                                     | Float model + `QuantPlan`                        | Model with `FakeQuantized` leaves         | Rejects `range=fixed` (reserved for `StaticQuantizer`).                                                                       |
-| `resolve(subtree, *, key=None, layer_index=None, partition_axes=None, prefix="")` | Model or sub-module (`FakeQuantized` / `QArray`) | Floating-point weights in `compute_dtype` | Requires `key=` if any `FakeQuantized` leaf uses stochastic rounding; `prefix` prepends the root path for per-layer wrappers. |
-| `convert(model, *, key=None, layer_index=None, partition_axes=None)`              | Prepared model                                   | Model with live unpacked `QArray` leaves  | Preserves `compute_dtype`; stochastic leaves fall back to `"nearest"` if `key=None`.                                          |
-| `strip(model)`                                                                    | Prepared model                                   | Original latent float weights             | Raises `TypeError` on `QArray` (use `resolve` or `.dequantize()` instead).                                                    |
-| `with_compute_dtype(tree, compute_dtype)`                                         | Prepared or converted model                      | Model with updated `compute_dtype`        | Updates `QArray` and `FakeQuantized` `compute_dtype` only; leaves unquantized arrays untouched.                               |
-| `prepared_template(abstract_model, plan, *, compute_dtype=None)`                  | Abstract float tree                              | Abstract `FakeQuantized` template         | Zero device bytes (memoized `jax.eval_shape`).                                                                                |
-| `converted_template(abstract_model, manifest, *, packed=False)`                   | Abstract float tree + `PlanManifest`             | Abstract `QArray` template                | Pure-Python `Encoding.layout`; zero device bytes.                                                                             |
+| Operation                                                                         | Input                                            | Output                                    | Notes                                                                                           |
+| --------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `prepare(model, plan, *, compute_dtype=None)`                                     | Float model + `QuantPlan`                        | Model with `FakeQuantized` leaves         | Rejects `range=fixed` (reserved for `StaticQuantizer`).                                         |
+| `resolve(subtree, *, key=None, layer_index=None, partition_axes=None, prefix="")` | Model or sub-module (`FakeQuantized` / `QArray`) | Floating-point weights in `compute_dtype` | Requires `key=` for stochastic weights. `prefix` prepends the root path for per-layer wrappers. |
+| `convert(model, *, key=None, layer_index=None, partition_axes=None)`              | Prepared model                                   | Model with live unpacked `QArray` leaves  | Preserves `compute_dtype`. Stochastic weights freeze with `"nearest"` if `key=None`.            |
+| `strip(model)`                                                                    | Prepared model                                   | Original latent float weights             | Raises `TypeError` on `QArray` (use `resolve` or `.dequantize()` instead).                      |
+| `with_compute_dtype(tree, compute_dtype)`                                         | Prepared or converted model                      | Model with updated `compute_dtype`        | Updates `QArray` and `FakeQuantized` `compute_dtype` only. Unquantized arrays stay unchanged.   |
+| `prepared_template(abstract_model, plan, *, compute_dtype=None)`                  | Abstract float tree                              | Abstract `FakeQuantized` template         | Zero device bytes (memoized `jax.eval_shape`).                                                  |
+| `converted_template(abstract_model, manifest, *, packed=False)`                   | Abstract float tree + `PlanManifest`             | Abstract `QArray` template                | Pure-Python `Encoding.layout` with zero device bytes.                                           |
 
-**Scoped resolution for memory efficiency:** Call `lignax.resolve(block)` inside each layer or `jax.checkpoint` /
-`lax.scan` body rather than once at the top of a full model forward pass. That keeps base weights compressed in memory
-and rematerializes dequantized weights one block at a time.
+A deterministic standalone `LearnedQuantizer` becomes a `StaticQuantizer` on conversion. Stochastic standalone learned
+quantizers reject conversion, even with a key. Standalone dynamic quantizers remain dynamic. Calibrate them before
+explicit Q/DQ export where required.
+
+For a large model call `lignax.resolve(block)` inside a layer, `jax.checkpoint` or `lax.scan` body. This lets the
+compiler rematerialize decoded weights locally. Inspect actual peak memory for the chosen workload.
 
 ## Semantic Roles and Optimizer Masks
 
 JAX considers `float8_*` arrays inexact, and multi-axis `keepdims` scales have rank `>= 2`. Naive trainability or
 weight-decay filters therefore risk training frozen `QArray` leaves or decaying quantization scales.
 
-Lignax assigns every child leaf of its PyTree nodes one of four plain-string roles (also importable via
+Lignax assigns its quantization leaves one of four plain-string roles (also importable via
 `from lignax.roles import ROLE_LATENT_WEIGHT, ROLE_QUANT_SCALE, ROLE_QUANT_ZERO_POINT, ROLE_QUANT_FROZEN`):
 
-| Role String          | Assigned To                                                    | `trainable_mask`    | `decay_mask`                 |
-| -------------------- | -------------------------------------------------------------- | ------------------- | ---------------------------- |
-| `"latent_weight"`    | `FakeQuantized.weight`                                         | `True` (real float) | `True` if `ndim >= min_ndim` |
-| `"quant.scale"`      | `LearnedQuantizer.raw_scale`                                   | `True` (real float) | `False`                      |
-| `"quant.zero_point"` | `LearnedQuantizer.raw_zero_point`                              | `True` (real float) | `False`                      |
-| `"quant.frozen"`     | `QArray.*`, `StaticQuantizer.*`, `LearnedQuantizer.base_scale` | `False`             | `False`                      |
+| Role String          | Assigned To                                                                                | `trainable_mask`    | `decay_mask`                 |
+| -------------------- | ------------------------------------------------------------------------------------------ | ------------------- | ---------------------------- |
+| `"latent_weight"`    | `FakeQuantized.weight`                                                                     | `True` (real float) | `True` if `ndim >= min_ndim` |
+| `"quant.scale"`      | `LearnedQuantizer.raw_scale`                                                               | `True` (real float) | `False`                      |
+| `"quant.zero_point"` | `LearnedQuantizer.raw_zero_point`                                                          | `True` (real float) | `False`                      |
+| `"quant.frozen"`     | `QArray.*`, `StaticQuantizer.*`, `LearnedQuantizer.base_scale`, frozen statistical buffers | `False`             | `False`                      |
 
-Helper functions:
+Use the default `lignax.partition(qat_model)` to train floating parameters and the learned grid parameters. For an
+explicit selection pass `mask=...` as a Boolean tree or leaf predicate. The split preserves `None` placeholders and
+stateless nodes. `roles`, `trainable_mask` and `decay_mask` also work on the trainable slice.
+`decay_mask(params, decay_latent=False)` excludes latent weights from decay as well. Pass a decay mask to Optax's
+`adamw` or use the roles to assign separate learning rates.
 
-- `lignax.leaf_roles(node)` — Direct `{field_name: role}` dict for a single Lignax node.
-- `lignax.roles(model)` — Tree matching `model`'s structure with role strings (or `None` for non-Lignax leaves).
-- `lignax.trainable_mask(model)` — Boolean mask (`True` for trainable real floats, `False` for frozen/non-float leaves).
-- `lignax.decay_mask(model, *, min_ndim=2)` — Weight-decay mask (`False` for all quantization leaves and leaves with
-  `ndim < min_ndim`).
-
-`roles`, `trainable_mask`, and `decay_mask` are **exempt from Whole-Node Integrity**: they preserve `None` children and
-stateless nodes (`DynamicQuantizer`) unchanged, so they work directly on partitioned trainable slices (e.g. Equinox +
-Optax):
+Here is a minimal update without an optimizer dependency. Pass `frozen` to the loss so an accelerator can keep those
+arrays as runtime inputs.
 
 ```python
-# Sketch with Equinox + Optax (neither is a dependency of Lignax)
-params, static = eqx.partition(qat_model, lignax.trainable_mask(qat_model))
-optimizer = optax.adamw(learning_rate=1e-4, weight_decay=0.01, mask=lignax.decay_mask(params))
-```
+params, frozen = lignax.partition(qat_model)
+decay = lignax.decay_mask(params)
+assert decay["body"]["weight"].weight
+assert not decay["body"]["weight"].quantizer.raw_scale
 
-To assign a separate learning rate to `"quant.scale"` / `"quant.zero_point"`, build an Optax `multi_transform` label
-tree from `lignax.roles(params)`.
+def loss(params, frozen, x):
+    m = lignax.resolve(lignax.combine(params, frozen))
+    h = jax.nn.gelu(x @ m["body"]["weight"].T + m["body"]["bias"])
+    y = h @ m["head"]["weight"].T + m["head"]["bias"]
+    return jnp.mean(jnp.square(y.astype(jnp.float32)))
+
+x = jax.random.normal(jax.random.key(3), (8, 32))
+value, grads = jax.jit(jax.value_and_grad(loss))(params, frozen, x)
+assert jnp.isfinite(value)
+updated = jax.tree.map(lambda p, g: p - 1e-4 * g, params, grads)
+```
 
 ## Hygiene and Telemetry
 
 ### Latent-Weight Clipping (`clip_latent`)
 
-During QAT, optimizer updates (and momentum) can push latent master weights outside the quantizer's representable range
-where clipped STE gradients vanish. Call `lignax.clip_latent` on the **combined** model after each optimizer step:
+A clipped straight-through estimator stops passing weight gradients outside the grid. Optimizer momentum can leave
+latent weights far past the endpoints. After the optimizer update, use `clip_latent` on the combined model or the
+trainable partition with its complement. The partitioned form returns the updated trainable slice and leaves the frozen
+slice untouched.
 
 ```python
-qat_model, clip_metrics = lignax.clip_latent(
-    qat_model,
-    learned_margin_steps=0.5,
-    return_metrics=True,
-)
-# clip_metrics == {"global_clipped_fraction": Array, "per_leaf": {path: Array, ...}}
+updated, clip = lignax.clip_latent(updated, frozen=frozen, return_metrics=True)
+trained = lignax.combine(updated, frozen)
+assert 0 <= clip["global_clipped_fraction"] <= 1
 ```
 
-Behavior by quantizer type:
-
-- `DynamicQuantizer`: left unchanged.
-- `StaticQuantizer`: clips `weight` strictly to `representable_range`.
-- `LearnedQuantizer`: clamps `raw_scale >= eps` and `raw_zero_point` to `[0, 1]`, and clips `weight` to
-  `[lo - delta_lo, hi + delta_hi]`, where `delta = max(learned_margin_steps * outer_step_width * scale, 2 * ulp)`. The
-  ULP-floored margin keeps weights just outside the outer grid endpoints when needed so LSQ's scale-growth gradient
-  stays alive.
+- Dynamic quantizers are unchanged. Static quantizers clip to their representable bounds.
+- Learned quantizers clamp `raw_scale` to at least `eps` and `raw_zero_point` into `[0, 1]`. Their latent weights can
+  remain a little outside the grid so that the scale can grow. At each end the margin is the larger of
+  `learned_margin_steps * outer_step_width * scale` (default `0.5` steps) and two outward units in the last place. The
+  outer bounds stay finite in the weight dtype and FP32.
+- `global_clipped_fraction` counts changed weights across eligible static and learned layers. `per_leaf` reports each
+  layer's fraction. Changes to scale and zero-point parameters are excluded.
 
 ### JIT-Safe Telemetry (`quantizer_health` & `quantization_snr`)
 
-Both telemetry helpers are pure JAX with zero host synchronization and can run inside `@jax.jit`:
-
 ```python
-health = lignax.quantizer_health(qat_model)
-# Keys: "scale_min", "scale_max", "scale_at_eps_fraction",
-#       "nonfinite_scale_count", "saturation_fraction", "per_leaf"
+health = jax.jit(lignax.quantizer_health)(trained)
+assert health["nonfinite_scale_count"] == 0
+before = lignax.quantized_codes(qat_model)
+flips = lignax.grid_flip_fraction(before, lignax.quantized_codes(trained))
+assert 0 <= flips["global_flip_fraction"] <= 1
 
-snr = lignax.quantization_snr(float_model, q_model)
-# Per quantized path: {"sqnr_db": Array, "rel_l2_error": Array}
+frozen_model = lignax.pack_tree(lignax.convert(trained))
+snapshot = lignax.quantizer_health_host(frozen_model, include_qarray=True)
+snr = jax.jit(lignax.quantization_snr)(lignax.strip(trained), frozen_model)
+print(snapshot["per_leaf"]["body.weight"], snr["body.weight"])
 ```
 
-`quantizer_health` inspects both `FakeQuantized` and standalone `StaticQuantizer` / `LearnedQuantizer` nodes.
-`quantization_snr` accepts either a prepared (`FakeQuantized`) or converted (`QArray`) model and evaluates stochastic
-nodes deterministically using `"nearest"` rounding. Use `lignax.tree_nbytes(model, packed=False | True)` to inspect
-total physical byte size across mixed float, `QArray`, `FakeQuantized`, and abstract template trees.
+Use `quantizer_health` inside JIT and `quantizer_health_host` for occasional reports on global arrays. The host variant
+groups compatible layers, transfers report columns and returns Python numbers. Both accept `frozen=` and inspect static
+and learned quantizers inside weight wrappers or as standalone nodes. They skip dynamic quantizers. Request
+`include_qarray=True` for converted layers. In this example the prepared head uses dynamic scaling and appears only
+after conversion.
+
+| Metric                   | Interpretation                                                                                                                                                      |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scale_min`, `scale_max` | Extrema of effective scales, including any tensor multiplier. A NaN invalidates both extrema. Infinities remain visible.                                            |
+| `nonfinite_scale_count`  | Number of nonfinite effective scales. Check this before interpreting saturation.                                                                                    |
+| `scale_at_eps_fraction`  | Fraction of learned raw scale multipliers at or below `eps`.                                                                                                        |
+| `saturation_fraction`    | Fraction of static or learned latent weights at or beyond the grid limits, or stored codes at the endpoints for included frozen tables. Padding lanes are excluded. |
+
+Each fraction weights leaves by the number of eligible elements. An empty metric returns zero. `quantized_codes` takes
+deterministic, unpacked snapshots. `grid_flip_fraction` requires matching paths, shapes and dtypes. A scale change alone
+need not flip a code. Pass `partition_axes=("tp",)` to device health or flip reports inside a matching named-axis
+transform to combine partial counts across shards.
+
+`quantization_snr` compares each quantized leaf to a real floating-point array at the same path and shape. It uses FP32
+reconstruction and nearest rounding for stochastic fake quantizers. A converted leaf retains its stored codes. The
+relative error is `norm(x - reconstructed) / norm(x)` and SQNR is `-20 * log10(error)` in decibels. Exact nonzero
+signals have positive infinite SQNR. Zero signal and zero noise yield zero for both metrics. A zero signal with nonzero
+noise has infinite relative error and negative infinite SQNR. The
+[design](designs/01-core-spine.md#33-semantic-roles-masks-clip_latent-and-jit-safe-telemetry) explains how the
+reductions handle extreme finite values.
+
+`tree_nbytes(model, packed=None)` counts array bytes as stored. The default `packed=False` estimates unpacked code
+storage and `packed=True` estimates packed storage. Neither includes compiler temporaries.
 
 ## Scanned Layers and Sharded Stochastic Rounding
 
-When a model uses `rounding="stochastic"`, `resolve()` and `convert()` derive an independent, cross-process
-deterministic PRNG key per leaf by folding the 64-bit `blake2b` digest of the leaf's canonical path into `key`:
+For `rounding="stochastic"`, `resolve` requires a key. Pass a key to `convert` for a stochastic weight conversion or
+omit it to freeze with nearest rounding. With a key, both functions fold in a 64-bit BLAKE2b digest of the canonical
+path, followed by any requested layer and partition indices.
 
-- **`prefix` (`str = ""`, `resolve` only):** When resolving an extracted submodule (for example inside a per-layer
-  rematerialization wrapper), pass the submodule's canonical root path prefix (e.g. `"blocks.0.qkv"`) so `blake2b` key
-  derivation, callable `partition_axes(path, weight)` selectors, and diagnostics match top-level `resolve(model)`
-  bit-for-bit.
+- With `resolve` use `prefix="blocks.0.qkv"` when resolving that submodule alone. Its relative paths then reproduce the
+  whole model's leaf keys with the same step key and indices.
+- Pass `layer_index` inside a scan or for sibling blocks that share relative parameter paths. The index separates their
+  stochastic streams.
+- For global arrays under `jax.jit` keep `partition_axes=None`. Within `shard_map` pass a tuple of names for axes that
+  shard the parameter. Replicas should share the same draws. For mixed layouts, use a
+  `(canonical_path, weight) -> tuple[str, ...]` selector.
 
-- **`layer_index` (`int | Array | None`):** Pass the scan index (inside `lax.scan`) or block index (for unstacked
-  rematerialized blocks) so every layer receives an independent rounding stream even when parameter paths repeat.
-
-- **`partition_axes` (`tuple[str, ...] | Callable[[str, Any], tuple[str, ...]] | None`):** Inside `shard_map`, pass only
-  the mesh axis names along which a parameter is sharded so `jax.lax.axis_index` decorrelates rounding noise across
-  shards while keeping replicated devices bit-identical. Use a callable `(canonical_path, weight) -> tuple[str, ...]`
-  when leaves in the same subtree have different sharding layouts (for example FSDP-sharded vs.
-  tensor-parallel-replicated).
+The following scan gives each layer its own rounding stream while reusing one step key. For sharded execution, supply
+`partition_axes` only inside a transform binding those axis names.
 
 ```python
-# Inside a lax.scan body over stacked layers (layer_idx is a traced scalar int32)
-resolved_layer = lignax.resolve(
-    layer,
-    key=step_key,
-    layer_index=layer_idx,
-    partition_axes=("fsdp",),
-)
+stochastic = replace(lignax.presets.w8_per_channel, rounding="stochastic")
+stack = {"weight": jax.random.normal(jax.random.key(4), (3, 8, 8))}
+layers = lignax.prepare(stack, lignax.QuantPlan(default=stochastic))
+
+@jax.jit
+def run_stack(inputs, layers, key):
+    def layer_fn(x, item):
+        index, layer = item
+        w = lignax.resolve(layer, key=key, layer_index=index, prefix="blocks")["weight"]
+        return jnp.tanh(x @ w.T), None
+
+    depth = layers["weight"].weight.shape[0]
+    return jax.lax.scan(layer_fn, inputs, (jnp.arange(depth), layers))[0]
+
+y = run_stack(jnp.ones((2, 8)), layers, jax.random.key(5))
+assert y.shape == (2, 8)
 ```

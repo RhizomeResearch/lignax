@@ -6,6 +6,7 @@ so exporters can intercept calls via ``lowering_context`` or module-attribute lo
 
 from __future__ import annotations
 
+import math
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,12 +27,15 @@ from lignax.rounding import (
     _check_real_floating,
     _hard_clip,
     _is_real_float_dtype,
+    _scale_input,
     ste_clipped,
 )
 from lignax.spec import (
+    AbsMax,
     Block,
     Channel,
     Encoding,
+    MinMax,
     QSpec,
     ScaleLevel,
     Tensor,
@@ -293,6 +297,14 @@ def _validate_onnx_canonical_shapes(
         raise ValueError(msg)
 
 
+def _plain_parameter(param: Array) -> Array:
+    """Widen a fixed parameter before an ONNX Reshape can see its storage type."""
+    if isinstance(param, jax.core.Tracer):
+        return param
+    with jax.ensure_compile_time_eval():
+        return formats._widen_codes(param).astype(jnp.float32)
+
+
 def _from_onnx_canonical(
     x_shape: tuple[Any, ...],
     expected_code_dtype: jnp.dtype[Any],
@@ -301,6 +313,7 @@ def _from_onnx_canonical(
     *,
     axis: int | None,
     block_size: int | None,
+    mode: str,
 ) -> tuple[Tensor | Channel | Block | None, Array, Array | None]:
     _validate_onnx_canonical_shapes(
         x_shape,
@@ -311,6 +324,11 @@ def _from_onnx_canonical(
         axis=axis,
         block_size=block_size,
     )
+    if mode == "plain_onnx":
+        scale = _plain_parameter(scale)
+        if zero_point is not None:
+            zero_point = _plain_parameter(zero_point)
+
     ndim = len(x_shape)
     if axis is None and block_size is None:
         target_shape = (1,) * ndim
@@ -332,6 +350,12 @@ def _from_onnx_canonical(
     return blk, scale, zero_point
 
 
+def _plain_e8m0_factors(scale: Array) -> tuple[Array, Array, Array]:
+    # 0x00 is the only scale below 2^-126, even if FP32 flushes it to zero.
+    # This comparison avoids a BitCast and leaves the invalid 0xFF as NaN.
+    return numerics._e8m0_scale_factors(scale, scale < jnp.float32(2.0**-126))
+
+
 def _dequantize_linear_eager(
     codes: Array,
     scale: Array,
@@ -351,6 +375,7 @@ def _dequantize_linear_eager(
         zero_point,
         axis=axis,
         block_size=block_size,
+        mode=mode,
     )
     check_gran = Tensor() if gran is None else gran
     enc = Encoding(fmt, (ScaleLevel(check_gran, scale.dtype.name, zero_point is None),))
@@ -360,17 +385,21 @@ def _dequantize_linear_eager(
         scale_f32 = s_kd.astype(jnp.float32)
         if isinstance(gran, Block):
             view = compute_blocked_view(gran, codes.shape)
-            q_view = q_f32.reshape(view.x_view_shape)
-            s_view = scale_f32.reshape(view.scale_view_shape)
-            return (
-                (q_view * s_view).reshape(codes.shape).astype(jnp.dtype(out_dtype_name))
-            )
-        return (q_f32 * scale_f32).astype(jnp.dtype(out_dtype_name))
+            q_f32 = q_f32.reshape(view.x_view_shape)
+            scale_f32 = scale_f32.reshape(view.scale_view_shape)
+        s_hi, _, post = _plain_e8m0_factors(scale_f32)
+        return (
+            ((q_f32 * s_hi) * post)
+            .reshape(codes.shape)
+            .astype(jnp.dtype(out_dtype_name))
+        )
 
     if gran is None:
         q_f32 = fmt.decode(codes)
         scale_view = None if scale.dtype == _E8M0_DTYPE else s_kd.astype(jnp.float32)
-        zp_view = None if zp_kd is None else zp_kd.astype(jnp.float32)
+        zp_view = (
+            None if zp_kd is None else formats._widen_codes(zp_kd).astype(jnp.float32)
+        )
         return numerics._dequantize_view(
             q_f32,
             s_kd,
@@ -387,6 +416,153 @@ def _dequantize_linear_eager(
         zp_kd,
         encoding=enc,
         out_dtype=out_dtype_name,
+    )
+
+
+def _power_of_two_floor(target: Array, lower: Array, bits: int) -> Array:
+    """Round down to a power of two within the grid, using exact comparisons."""
+    step = lower
+    for bit in reversed(range(bits)):
+        candidate = step * jnp.float32(2.0 ** (1 << bit))
+        step = jnp.where(target >= candidate, candidate, step)
+    return step
+
+
+def _plain_float_round(x: Array, fmt: FloatFormat) -> Array:
+    """Round to the E2M1, E4M3 or E5M2 grid with standard FP32 arithmetic."""
+    v = _hard_clip(x, fmt.qmin, fmt.qmax)
+    if fmt.has_inf:
+        v = jnp.where(jnp.isfinite(x), v, x)
+    # Subnormals and the lowest normal interval share the same spacing.
+    target = jnp.abs(v) * jnp.float32(2.0**-fmt.m)
+    step = _power_of_two_floor(
+        target, jnp.float32(2.0 ** (1 - fmt.bias - fmt.m)), fmt.e
+    )
+    return jnp.rint(v / step) * step
+
+
+def _plain_e8m0_scale(peak: Array, qmax: float, rounding: str) -> Array:
+    """Choose MX scale powers without tracing a BitCast or a logarithm."""
+    # Split the search at 1 so the largest multiplier stays below 2^128.
+    lower = jnp.where(peak >= 1.0, jnp.float32(1.0), jnp.float32(2.0**-126))
+    power = _power_of_two_floor(peak, lower, 7)
+    q_power = 2.0 ** math.floor(math.log2(qmax))
+    scale = power * jnp.float32(1.0 / q_power)
+    if rounding == "ceil":
+        bump = peak > power * jnp.float32(qmax / q_power)
+        scale = jnp.where(bump, power * jnp.float32(2.0 / q_power), scale)
+    if qmax == 1:
+        # A signed two-bit grid can reach both extremes of E8M0.
+        minimum = jnp.float32(2.0**-127)
+        tiny = peak <= minimum if rounding == "ceil" else peak < jnp.float32(2.0**-126)
+        scale = jnp.where(tiny, minimum, jnp.minimum(scale, jnp.float32(2.0**127)))
+    # OCP MX 1.1 §6.3 invalidates the block even under saturating conversion.
+    return jnp.where(jnp.isfinite(peak), scale, jnp.float32(jnp.nan))
+
+
+def _plain_scaled_grid(
+    x: Array,
+    scale: Array,
+    encoding: Encoding,
+    *,
+    global_scale: Array | None,
+    out_dtype: str,
+) -> Array:
+    fmt = encoding.format
+    level = encoding.scales[0]
+    view = compute_blocked_view(level.granularity, x.shape)
+    x_view = x.astype(jnp.float32).reshape(view.x_view_shape)
+    _, s_view, _, global_scale = numerics._reshape_params_for_view(
+        encoding,
+        x.shape,
+        view.x_view_shape,
+        scale.astype(jnp.float32),
+        None,
+        global_scale,
+    )
+    assert s_view is not None
+    if level.scale_dtype == "float8_e8m0fnu":
+        s_view, pre, post = _plain_e8m0_factors(s_view)
+        v = _scale_input(x_view, s_view, fmt, pre_mul=pre)
+    else:
+        post = global_scale
+        effective_scale = s_view if global_scale is None else s_view * global_scale
+        v = _scale_input(x_view, effective_scale, fmt)
+    q = (
+        _plain_float_round(v, fmt)
+        if isinstance(fmt, FloatFormat)
+        else fmt.quantize_elements(v, "nearest", None)
+    )
+    out = q * s_view
+    if post is not None:
+        out = out * post
+    return out.reshape(x.shape).astype(jnp.dtype(out_dtype))
+
+
+def _plain_fake_quant(
+    x: Array,
+    spec: QSpec,
+    *,
+    scale: Array | None = None,
+    zero_point: Array | None = None,
+    global_scale: Array | None = None,
+    key: Array | None = None,
+    out_dtype: Any = None,
+) -> Array:
+    """Trace dynamic or noncanonical inference grids using portable operators."""
+    fmt = spec.encoding.format
+    level = spec.encoding.scales[0]
+    if (
+        spec.rounding == "nearest"
+        and (
+            isinstance(fmt, FloatFormat)
+            or level.scale_dtype == "float8_e4m3fn"
+            or (isinstance(fmt, IntFormat) and level.scale_dtype == "float8_e8m0fnu")
+        )
+        and (scale is not None or isinstance(spec.range, AbsMax))
+    ):
+        _check_real_floating(x, name="x")
+        if scale is None:
+            assert isinstance(spec.range, AbsMax)
+            scale, global_scale = numerics._absmax_grid(
+                x.astype(jnp.float32), spec.encoding, spec.eps
+            )
+            if level.scale_dtype == "float8_e8m0fnu":
+                scale = _plain_e8m0_scale(scale, fmt.qmax, spec.range.e8m0_rounding)
+            elif level.scale_dtype == "float8_e4m3fn":
+                scale_fmt = numerics._FP8_E4M3_FORMAT
+                assert isinstance(scale_fmt, FloatFormat)
+                scale = _plain_float_round(
+                    jnp.maximum(scale, jnp.float32(numerics._FP8_E4M3_SCALE_MIN)),
+                    scale_fmt,
+                )
+        else:
+            scale = _plain_parameter(scale)
+        return _plain_scaled_grid(
+            x,
+            scale,
+            spec.encoding,
+            global_scale=global_scale,
+            out_dtype=normalize_float_dtype_name(
+                x.dtype if out_dtype is None else out_dtype
+            ),
+        )
+
+    if isinstance(fmt, IntFormat) and fmt.bits <= 4:
+        if scale is None and isinstance(spec.range, MinMax):
+            scale, zero_point = numerics._minmax_grid(
+                x.astype(jnp.float32), spec.encoding, spec.eps
+            )
+        elif zero_point is not None:
+            zero_point = _plain_parameter(zero_point)
+    return numerics.fake_quant(
+        x,
+        spec,
+        scale=scale,
+        zero_point=zero_point,
+        global_scale=global_scale,
+        key=key,
+        out_dtype=out_dtype,
     )
 
 
@@ -416,48 +592,27 @@ def _quantize_dequantize_linear_eager(
         zero_point,
         axis=axis,
         block_size=block_size,
+        mode=mode,
     )
     check_gran = Tensor() if gran is None else gran
     enc = Encoding(fmt, (ScaleLevel(check_gran, scale.dtype.name, zero_point is None),))
     spec = QSpec(enc, fixed, rounding="nearest", estimator=estimator)
 
     if mode == "plain_onnx" and (fmt.is_floating or scale.dtype == _E8M0_DTYPE):
-        x_f32 = x.astype(jnp.float32)
-        scale_f32 = s_kd.astype(jnp.float32)
-        if isinstance(gran, Block):
-            view = compute_blocked_view(gran, x.shape)
-            x_view = x_f32.reshape(view.x_view_shape)
-            s_view = scale_f32.reshape(view.scale_view_shape)
-        else:
-            x_view = x_f32
-            s_view = scale_f32
-
-        if scale.dtype == _E8M0_DTYPE:
-            # Guard XLA CPU DAZ/FTZ flushing of E8M0 0x00 (2^-127 -> 0.0) without emitting BitCast.
-            safe_s = jnp.where(s_view == jnp.float32(0.0), jnp.float32(1.0), s_view)
-            v = x_view / safe_s
-        else:
-            v = x_view / s_view
-        if fmt.is_floating:
-            assert isinstance(fmt, FloatFormat)
-            clamped = _hard_clip(v, jnp.float32(qmin), jnp.float32(qmax))
-            v_clamped = (
-                clamped if not fmt.has_inf else jnp.where(jnp.isfinite(v), clamped, v)
-            )
-            if not fmt.has_nan:
-                v_safe = jnp.where(jnp.isnan(v_clamped), jnp.float32(0.0), v_clamped)
-                q_f32 = v_safe.astype(jnp.dtype(code_dtype)).astype(jnp.float32)
-                q_f32 = jnp.where(jnp.isnan(v_clamped), v_clamped, q_f32)
-            else:
-                q_f32 = v_clamped.astype(jnp.dtype(code_dtype)).astype(jnp.float32)
-        else:
-            q_f32 = fmt.quantize_elements(v, "nearest", None)
-        return (q_f32 * s_view).reshape(x.shape).astype(jnp.dtype(out_dtype_name))
+        return _plain_scaled_grid(
+            x,
+            s_kd,
+            enc,
+            global_scale=None,
+            out_dtype=out_dtype_name,
+        )
 
     if gran is None:
         x_f32 = x.astype(jnp.float32)
         scale_view = None if scale.dtype == _E8M0_DTYPE else s_kd.astype(jnp.float32)
-        zp_f32 = None if zp_kd is None else zp_kd.astype(jnp.float32)
+        zp_f32 = (
+            None if zp_kd is None else formats._widen_codes(zp_kd).astype(jnp.float32)
+        )
         return numerics._fake_quant_view(
             x_f32,
             s_kd,

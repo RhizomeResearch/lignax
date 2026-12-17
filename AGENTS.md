@@ -2,8 +2,18 @@
 
 ## GPU verification
 
+- Test native sub-byte reads in a fused CUDA reduction. An isolated decode misses dropped INT4 nibbles and a compiler
+  crash on a scaled INT2 finiteness check, even with JAX 0.12.1. Run
+  `pytest tests/test_formats_conformance.py -k 'read_both_signed or two_bit_casts'` in a fresh process.
+- When GPU GPTQ digests change between fresh compilations, compare `InputStats.hessian()` first. Even
+  `Precision.HIGHEST` leaves kernel selection open. Use the [controlled refit settings](docs/calibration-and-ptq.md) to
+  isolate autotuning from input or solver changes.
 - Inspect compiled temporary bytes as well as latency for codebook searches. A batched `searchsorted` can allocate
   several full-size index buffers even when the codebook has only 16 entries.
+- Test eager resharding on both explicit and automatic meshes. On an explicit mesh, `with_sharding_constraint` asserts
+  placement. Use `jax.device_put` to move an eager array between layouts.
+- Test stochastic rounding with split `rbg` keys. JAX can repeat the two seed words in both halves of a four-word key,
+  so folding the halves by unconditional XOR makes different seeds draw identical noise.
 - On NixOS remote GPU hosts (e.g. `ssh desktop`, login shell `fish`), prefix non-interactive CUDA JAX runs with
   `env LD_LIBRARY_PATH=/run/opengl-driver/lib PYTHONDONTWRITEBYTECODE=1 UV_PROJECT_ENVIRONMENT=$HOME/.cache/lignax-gpu-venv`
   (and `-o cache_dir=$HOME/.cache/pytest-lignax` for `pytest`) so `libcuda.so.1` loads outside `devenv` without writing
@@ -12,6 +22,8 @@
   `jax._src.dispatch.prim_requires_devices_during_lowering`, and sharded block-scaled dimensions under GSPMD
   `AxisType.Auto` must keep `local_dim % block_size == 0` (smaller local blocks can silently corrupt outputs). On
   Blackwell (`sm_100+`), use `jax[cuda13]>=0.12.1` (cuBLAS `>= 13.2`) for native `mxfp8`, `nvfp4`, and `mxfp4`.
+- When inspecting differentiated GEMMs, check for live primitives after batching. Independent `vmap` in `_fprop_batch`
+  can lower the product to ordinary operations, even when coalesced batching retains the primitive.
 
 ## Specs and Contracts
 

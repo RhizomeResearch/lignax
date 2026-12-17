@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import jax.core
@@ -14,6 +14,8 @@ import ml_dtypes
 
 from lignax.compute._policy import (
     _VALID_BACKENDS,
+    HIGH_PRECISION,
+    GemmClassification,
     GemmRole,
     GemmSpec,
     HighPrecisionPass,
@@ -21,8 +23,9 @@ from lignax.compute._policy import (
     OperandSpec,
     PassSpec,
     Policy,
+    RHTConfig,
     ScaledMatmulFormat,
-    _block2d_free_and_contract_sizes,
+    _axis_block_size,
     _canonicalize_qarray_encoding,
     _is_transposition_invariant_canonical,
     _is_valid_dim,
@@ -32,7 +35,7 @@ from lignax.compute._policy import (
 )
 from lignax.errors import ComputeCompatibilityError
 from lignax.qarray import QArray
-from lignax.spec import Block2D, Encoding
+from lignax.spec import Encoding
 
 if TYPE_CHECKING:
     from jax import Device
@@ -72,6 +75,9 @@ class Capabilities:
         }
 
 
+_AlignmentAxis = Literal["contracting", "batch", "lhs_free", "rhs_free"]
+
+
 @dataclass(frozen=True)
 class GemmExplanation:
     """Pure-Python static analysis of one canonical GEMM pass."""
@@ -84,6 +90,7 @@ class GemmExplanation:
     lowering: LoweringKind
     hardware_native: bool | None
     error: str | None
+    misaligned_axes: tuple[_AlignmentAxis, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +103,7 @@ class GemmExplanation:
             ],
             "contracting_pad": self.contracting_pad,
             "free_axis_aligned": self.free_axis_aligned,
+            "misaligned_axes": list(self.misaligned_axes),
             "lowering": self.lowering,
             "hardware_native": self.hardware_native,
             "error": self.error,
@@ -248,6 +256,7 @@ def _probe_fn(kind: str, device: Any) -> bool:
                         x,
                         y,
                         (((1,), (1,)), ((), ())),
+                        precision=jax.lax.Precision.HIGHEST,
                         preferred_element_type=jnp.float32,
                     )
 
@@ -346,8 +355,86 @@ def capabilities(device: Any = None) -> Capabilities:
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Static Policy Explainer
+# Alignment and frozen operand rules shared by execution and explanation
 # ---------------------------------------------------------------------------
+
+
+def _compute_contracting_pad(
+    k_dim: Any,
+    lhs_desc: HighPrecisionPass | OperandSpec | Encoding,
+    rhs_desc: HighPrecisionPass | OperandSpec | Encoding,
+    rht_cfg: RHTConfig | None,
+    cls: GemmClassification,
+    *,
+    pad_contracting: bool,
+    backend: str,
+    gemm: str,
+) -> int:
+    if type(k_dim) is not int:
+        raise ComputeCompatibilityError(
+            backend,
+            gemm,
+            f"Contracting dimension must be a concrete integer, got {k_dim!r}",
+        )
+    rht_d = 1 if rht_cfg is None else rht_cfg.block_size
+    req_div = math.lcm(
+        _operand_contract_multiple(lhs_desc),
+        _operand_contract_multiple(rhs_desc),
+        rht_d,
+        cls.hw_contract_align,
+    )
+    if k_dim % req_div == 0:
+        return 0
+    if not pad_contracting:
+        raise ComputeCompatibilityError(
+            backend,
+            gemm,
+            f"Contracting dimension K={k_dim} is not divisible by required alignment "
+            f"{req_div} (set pad_contracting=True to auto-pad)",
+        )
+    return (-k_dim) % req_div
+
+
+def _frozen_backward_pass(
+    policy: Policy,
+    *,
+    gemm: str,
+    backend: str,
+    peer_canon_enc: Encoding | None,
+    peer_axes: tuple[int, int],
+) -> PassSpec:
+    """Resolve the frozen peer before constructing a quantizer pair on either backend."""
+    pass_spec = policy.grad_lhs if gemm == "grad_lhs" else policy.grad_rhs
+    peer_side = "rhs" if gemm == "grad_lhs" else "lhs"
+    if isinstance(pass_spec, HighPrecisionPass) or isinstance(
+        pass_spec.rhs, HighPrecisionPass
+    ):
+        return pass_spec
+    if peer_canon_enc is None or not _is_transposition_invariant_canonical(
+        peer_canon_enc,
+        num_free_axes=peer_axes[0],
+        num_contract_axes=peer_axes[1],
+    ):
+        if policy.qarray_bwd == "dequantize_hp":
+            return HIGH_PRECISION
+        raise ComputeCompatibilityError(
+            backend,
+            gemm,
+            f"frozen {peer_side} QArray is not transposition-invariant for {gemm}; "
+            "use Tensor()/square Block2D encoding or Policy(..., qarray_bwd='dequantize_hp')",
+        )
+    if pass_spec.rht is not None:
+        raise ComputeCompatibilityError(
+            backend,
+            gemm,
+            f"online RHT cannot be used on {gemm} when {peer_side} is a frozen QArray",
+        )
+    pairing = classify_gemm_operands(pass_spec.lhs, peer_canon_enc, backend)
+    if pairing.lowering == "unsupported":
+        raise ComputeCompatibilityError(
+            backend, gemm, pairing.reason or "unsupported frozen operand"
+        )
+    return pass_spec
 
 
 def _extract_explain_operand(
@@ -374,28 +461,25 @@ def _extract_explain_operand(
     raise TypeError(msg)
 
 
-def _check_free_axis_alignment(
-    desc: HighPrecisionPass | OperandSpec | Encoding,
-    free_dim: Any,
-) -> tuple[bool, str | None]:
+def _block_alignment_error(
+    desc: OperandSpec | Encoding,
+    dim: Any,
+    *,
+    axis: int,
+) -> str | None:
     if isinstance(desc, HighPrecisionPass):
-        return True, None
+        return None
     enc = desc if isinstance(desc, Encoding) else desc.encoding
-    gran = enc.scales[0].granularity
-    if not isinstance(gran, Block2D):
-        return True, None
-    free_blk, _ = _block2d_free_and_contract_sizes(gran)
-    if type(free_dim) is not int:
-        return (
-            False,
-            f"Block2D requires concrete int free axis divisible by {free_blk}, got {free_dim!r}",
-        )
-    if free_dim == 0 or free_dim % free_blk != 0:
-        return (
-            False,
-            f"Block2D free axis {free_dim} is not divisible by block size {free_blk}",
-        )
-    return True, None
+    size = _axis_block_size(enc, axis)
+    if size == 1:
+        return None
+    name = type(enc.scales[0].granularity).__name__
+    label = "batch" if axis == -3 else "free"
+    if type(dim) is not int or dim <= 0:
+        return f"{name} requires a positive concrete {label} axis, got {dim!r}"
+    if dim % size:
+        return f"{name} {label} axis {dim} is not divisible by block size {size}"
+    return None
 
 
 def _capabilities_support(
@@ -419,22 +503,25 @@ def _capabilities_support(
     return False
 
 
-def _resolve_explain_qarray_desc(
+def _resolve_qarray_desc(
     pass_slot: OperandSpec,
-    qa: QArray | None,
+    op: Any,
     q_canon: Encoding | None,
     q_err: str | None,
     *,
     backend: str,
+    gemm: str,
     side: str,
-) -> tuple[HighPrecisionPass | OperandSpec | Encoding | None, str | None]:
-    if qa is None or isinstance(pass_slot, HighPrecisionPass):
-        return pass_slot, None
-    if backend == "native":
-        if q_err is not None or q_canon is None:
-            return None, q_err or f"incompatible {side} QArray orientation"
-        return q_canon, None
-    return qa.encoding, None
+) -> OperandSpec | Encoding:
+    if not isinstance(op, QArray) or isinstance(pass_slot, HighPrecisionPass):
+        return pass_slot
+    if backend == "emulated":
+        return HIGH_PRECISION
+    if q_err is not None or q_canon is None:
+        raise ComputeCompatibilityError(
+            backend, gemm, q_err or f"incompatible {side} QArray orientation"
+        )
+    return q_canon
 
 
 def _explain_single_pass(
@@ -449,8 +536,7 @@ def _explain_single_pass(
     lhs_q_err: str | None,
     rhs_q_canon: Encoding | None,
     rhs_q_err: str | None,
-    is_peer_bwd_qarray: bool,
-    peer_qarray_transposition_ok: bool,
+    peer_axes: tuple[int, int] | None,
     policy: Policy,
     backend: str,
     caps: Capabilities | None,
@@ -462,7 +548,7 @@ def _explain_single_pass(
         lowering: LoweringKind,
         *,
         pad_k: int = 0,
-        free_aligned: bool = True,
+        misaligned_axes: tuple[_AlignmentAxis, ...] = (),
         hw_native: bool | None = None,
         error: str | None = None,
     ) -> GemmExplanation:
@@ -471,7 +557,9 @@ def _explain_single_pass(
             canonical_lhs_shape=lhs_shape_3d,
             canonical_rhs_shape=rhs_shape_3d,
             contracting_pad=pad_k,
-            free_axis_aligned=free_aligned,
+            free_axis_aligned="lhs_free" not in misaligned_axes
+            and "rhs_free" not in misaligned_axes,
+            misaligned_axes=misaligned_axes,
             lowering=lowering,
             hardware_native=hw_native,
             error=error,
@@ -491,21 +579,17 @@ def _explain_single_pass(
                 f"{side} QArray must be unpacked (packed=False); call unpack_tree() first"
             )
 
-    # Backward pass where peer operand is a frozen QArray: handle qarray_bwd rules.
-    pass_uses_peer_qarray = isinstance(pass_spec, GemmSpec) and not isinstance(
-        pass_spec.rhs, HighPrecisionPass
-    )
-    if (
-        is_peer_bwd_qarray
-        and pass_uses_peer_qarray
-        and not peer_qarray_transposition_ok
-    ):
-        if policy.qarray_bwd == "error":
-            return _unsupported(
-                f"frozen QArray operand in {gemm} is not transposition-invariant; "
-                "use Tensor()/square Block2D encoding or Policy(..., qarray_bwd='dequantize_hp')"
+    if peer_axes is not None and rhs_qarray is not None:
+        try:
+            pass_spec = _frozen_backward_pass(
+                policy,
+                gemm=gemm,
+                backend=backend,
+                peer_canon_enc=rhs_q_canon,
+                peer_axes=peer_axes,
             )
-        return _make_exp("high_precision", hw_native=None if caps is None else True)
+        except ComputeCompatibilityError as error:
+            return _unsupported(error.reason)
 
     # Online RHT cannot pair with a frozen QArray.
     if (
@@ -521,53 +605,58 @@ def _explain_single_pass(
         return _make_exp("high_precision", hw_native=None if caps is None else True)
 
     # Resolve effective descriptors (frozen QArray supplies its own encoding unless slot is HIGH_PRECISION).
-    lhs_desc, lhs_err = _resolve_explain_qarray_desc(
-        pass_spec.lhs, lhs_qarray, lhs_q_canon, lhs_q_err, backend=backend, side="lhs"
-    )
-    if lhs_desc is None:
-        return _unsupported(lhs_err)
-    rhs_desc, rhs_err = _resolve_explain_qarray_desc(
-        pass_spec.rhs, rhs_qarray, rhs_q_canon, rhs_q_err, backend=backend, side="rhs"
-    )
-    if rhs_desc is None:
-        return _unsupported(rhs_err)
+    try:
+        lhs_desc = _resolve_qarray_desc(
+            pass_spec.lhs,
+            lhs_qarray,
+            lhs_q_canon,
+            lhs_q_err,
+            backend=backend,
+            gemm=gemm,
+            side="lhs",
+        )
+        rhs_desc = _resolve_qarray_desc(
+            pass_spec.rhs,
+            rhs_qarray,
+            rhs_q_canon,
+            rhs_q_err,
+            backend=backend,
+            gemm=gemm,
+            side="rhs",
+        )
+    except ComputeCompatibilityError as error:
+        return _unsupported(error.reason)
 
     cls = classify_gemm_operands(lhs_desc, rhs_desc, backend)
     if cls.lowering == "unsupported":
         return _unsupported(cls.reason)
 
-    # Contracting alignment & padding check.
-    rht_d = 1 if pass_spec.rht is None else pass_spec.rht.block_size
-    req_div = math.lcm(
-        _operand_contract_multiple(lhs_desc),
-        _operand_contract_multiple(rhs_desc),
-        rht_d,
-        cls.hw_contract_align,
-    )
-
     errors: list[str] = []
-    pad_k = 0
-    if type(k_dim) is not int:
-        errors.append(
-            f"contracting dimension must be a concrete integer, got {k_dim!r}"
+    misaligned: list[_AlignmentAxis] = []
+    try:
+        pad_k = _compute_contracting_pad(
+            k_dim,
+            lhs_desc,
+            rhs_desc,
+            pass_spec.rht,
+            cls,
+            pad_contracting=policy.pad_contracting,
+            backend=backend,
+            gemm=gemm,
         )
-    elif k_dim > 0 and k_dim % req_div != 0:
-        if policy.pad_contracting:
-            pad_k = (-k_dim) % req_div
-        else:
-            errors.append(
-                f"contracting dim {k_dim} is not divisible by {req_div} "
-                "(set pad_contracting=True to auto-pad)"
-            )
+    except ComputeCompatibilityError as error:
+        pad_k = 0
+        errors.append(error.reason)
+        misaligned.append("contracting")
 
-    # Free-axis Block2D alignment checks.
-    free_l_ok, free_l_err = _check_free_axis_alignment(lhs_desc, m_dim)
-    free_r_ok, free_r_err = _check_free_axis_alignment(rhs_desc, n_dim)
-    free_aligned = free_l_ok and free_r_ok
-    if free_l_err is not None:
-        errors.append(f"lhs: {free_l_err}")
-    if free_r_err is not None:
-        errors.append(f"rhs: {free_r_err}")
+    for side, desc, free in (("lhs", lhs_desc, m_dim), ("rhs", rhs_desc, n_dim)):
+        if error := _block_alignment_error(desc, lhs_shape_3d[0], axis=-3):
+            errors.append(f"{side}: {error}")
+            if "batch" not in misaligned:
+                misaligned.append("batch")
+        if error := _block_alignment_error(desc, free, axis=-2):
+            errors.append(f"{side}: {error}")
+            misaligned.append("lhs_free" if side == "lhs" else "rhs_free")
 
     hw_native: bool | None = (
         None
@@ -589,7 +678,7 @@ def _explain_single_pass(
     return _make_exp(
         cls.lowering,
         pad_k=pad_k,
-        free_aligned=free_aligned,
+        misaligned_axes=tuple(misaligned),
         hw_native=hw_native,
         error="; ".join(errors) if errors else None,
     )
@@ -658,98 +747,57 @@ def explain_policy(
         lhs_q_err=lhs_q_err,
         rhs_q_canon=rhs_q_canon,
         rhs_q_err=rhs_q_err,
-        is_peer_bwd_qarray=False,
-        peer_qarray_transposition_ok=True,
+        peer_axes=None,
         policy=policy,
         backend=backend,
         caps=capabilities,
     )
 
-    # grad_lhs (dgrad): skipped when lhs is a frozen QArray.
-    if lhs_q is not None:
-        grad_lhs_exp = GemmExplanation(
-            gemm="grad_lhs",
-            canonical_lhs_shape=(b_dim, m_dim, n_dim),
-            canonical_rhs_shape=(b_dim, k_dim, n_dim),
-            contracting_pad=0,
-            free_axis_aligned=True,
-            lowering="skipped",
-            hardware_native=None,
-            error=None,
-        )
-    else:
-        rhs_t_ok = (
-            True
-            if rhs_q is None
-            else (
-                rhs_q_canon is not None
-                and _is_transposition_invariant_canonical(
-                    rhs_q_canon,
-                    num_free_axes=len(dims.rhs_free),
-                    num_contract_axes=len(dims.rhs_contract),
-                )
+    def backward(gemm: GemmRole) -> GemmExplanation:
+        if gemm == "grad_lhs":
+            target, peer = lhs_q, rhs_q
+            peer_enc, peer_err = rhs_q_canon, rhs_q_err
+            peer_axes = len(dims.rhs_free), len(dims.rhs_contract)
+            free, contract = m_dim, n_dim
+            spec = policy.grad_lhs
+        else:
+            target, peer = rhs_q, lhs_q
+            peer_enc, peer_err = lhs_q_canon, lhs_q_err
+            peer_axes = len(dims.lhs_free), len(dims.lhs_contract)
+            free, contract = n_dim, m_dim
+            spec = policy.grad_rhs
+        left_shape = (b_dim, free, contract)
+        right_shape = (b_dim, k_dim, contract)
+        if target is not None:
+            return GemmExplanation(
+                gemm=gemm,
+                canonical_lhs_shape=left_shape,
+                canonical_rhs_shape=right_shape,
+                contracting_pad=0,
+                free_axis_aligned=True,
+                lowering="skipped",
+                hardware_native=None,
+                error=None,
             )
-        )
-        grad_lhs_exp = _explain_single_pass(
-            gemm="grad_lhs",
-            pass_spec=policy.grad_lhs,
-            lhs_shape_3d=(b_dim, m_dim, n_dim),
-            rhs_shape_3d=(b_dim, k_dim, n_dim),
+        return _explain_single_pass(
+            gemm=gemm,
+            pass_spec=spec,
+            lhs_shape_3d=left_shape,
+            rhs_shape_3d=right_shape,
             lhs_qarray=None,
-            rhs_qarray=rhs_q,
+            rhs_qarray=peer,
             lhs_q_canon=None,
             lhs_q_err=None,
-            rhs_q_canon=rhs_q_canon,
-            rhs_q_err=rhs_q_err,
-            is_peer_bwd_qarray=(rhs_q is not None),
-            peer_qarray_transposition_ok=rhs_t_ok,
+            rhs_q_canon=peer_enc,
+            rhs_q_err=peer_err,
+            peer_axes=peer_axes,
             policy=policy,
             backend=backend,
             caps=capabilities,
         )
 
-    # grad_rhs (wgrad): skipped when rhs is a frozen QArray.
-    if rhs_q is not None:
-        grad_rhs_exp = GemmExplanation(
-            gemm="grad_rhs",
-            canonical_lhs_shape=(b_dim, n_dim, m_dim),
-            canonical_rhs_shape=(b_dim, k_dim, m_dim),
-            contracting_pad=0,
-            free_axis_aligned=True,
-            lowering="skipped",
-            hardware_native=None,
-            error=None,
-        )
-    else:
-        lhs_t_ok = (
-            True
-            if lhs_q is None
-            else (
-                lhs_q_canon is not None
-                and _is_transposition_invariant_canonical(
-                    lhs_q_canon,
-                    num_free_axes=len(dims.lhs_free),
-                    num_contract_axes=len(dims.lhs_contract),
-                )
-            )
-        )
-        grad_rhs_exp = _explain_single_pass(
-            gemm="grad_rhs",
-            pass_spec=policy.grad_rhs,
-            lhs_shape_3d=(b_dim, n_dim, m_dim),
-            rhs_shape_3d=(b_dim, k_dim, m_dim),
-            lhs_qarray=None,
-            rhs_qarray=lhs_q,
-            lhs_q_canon=None,
-            lhs_q_err=None,
-            rhs_q_canon=lhs_q_canon,
-            rhs_q_err=lhs_q_err,
-            is_peer_bwd_qarray=(lhs_q is not None),
-            peer_qarray_transposition_ok=lhs_t_ok,
-            policy=policy,
-            backend=backend,
-            caps=capabilities,
-        )
+    grad_lhs_exp = backward("grad_lhs")
+    grad_rhs_exp = backward("grad_rhs")
 
     all_errors = tuple(
         f"{p.gemm}: {p.error}"

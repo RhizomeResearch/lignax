@@ -6,6 +6,7 @@ import ast
 import functools
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -152,6 +153,28 @@ class TestExportOpsSeam:
         assert MIN_ONNX_OPSET["float4_e2m1fn"] == 23
         assert MIN_ONNX_OPSET["float8_e8m0fnu"] == 24
         assert MIN_ONNX_OPSET["int2"] == 25
+
+    def test_packed_affine_two_bit_grid_retains_its_export_dtype(self) -> None:
+        weight = QArray.from_parts(
+            jnp.array([0xE4], jnp.uint8),  # low lane first: 0, 1, 2, 3
+            jnp.array([0.5], jnp.float32),
+            spec.Encoding(
+                formats.get("uint2"), (spec.ScaleLevel(spec.Tensor(), symmetric=False),)
+            ),
+            zero_point=jnp.array([2], jnp.uint2),
+            packed=True,
+        )
+        for mode in ("default", "plain_onnx", "qdq"):
+            with lowering_context(mode=mode):
+                output = jax.jit(lambda q: q.dequantize())(weight)
+                np.testing.assert_array_equal(output, [-1.0, -0.5, 0.0, 0.5])
+                if mode == "qdq":
+                    graph = jax.make_jaxpr(lambda q: q.dequantize())(weight)
+                    dq = graph.jaxpr.eqns[-1]
+                    assert dq.primitive is dequantize_linear_p
+                    assert (
+                        dq.invars[0].aval.dtype == dq.invars[2].aval.dtype == jnp.uint2
+                    )
 
     def test_qdq_lowering_context_emits_primitives_and_vmap_batching(self) -> None:
         partial_qdq = functools.partial(
@@ -409,11 +432,11 @@ class TestExportOpsSeam:
             sym_ch_jaxpr = jax.make_jaxpr(lambda v: sq_ch(v))(sym_sds)
             assert sym_ch_jaxpr.jaxpr.eqns[0].params["axis"] == 2
 
-        view_sym = spec.compute_blocked_view(spec.Block(-1, 4), sym_shape)
+        view_sym = spec.compute_blocked_view(spec.Block(-1, 4), tuple(sym_shape))
         assert view_sym.scale_shape[1:] == (4, 2)
         with pytest.raises(ValueError, match="concrete int dimension"):
             spec.compute_blocked_view(
-                spec.Block(-1, 4), jax.export.symbolic_shape("4, B")
+                spec.Block(-1, 4), tuple(jax.export.symbolic_shape("4, B"))
             )
 
     def test_narrow_int_format_bounds_preserved_in_default_qdq(self) -> None:
@@ -515,10 +538,103 @@ class TestExportOpsSeam:
             assert float(out[1, 2]) == qmax
         assert bool(jnp.isnan(out[1, 3]))
 
+    @pytest.mark.parametrize(
+        "code_dtype", ["float4_e2m1fn", "float8_e4m3fn", "float8_e5m2"]
+    )
+    def test_plain_float_rounding_matches_native_conversions_at_every_boundary(
+        self, code_dtype: str
+    ) -> None:
+        # Enumerate finite levels with ml_dtypes, independently of Lignax's
+        # exponent arithmetic, including ties on either side of zero.
+        dtype = jnp.dtype(code_dtype)
+        codes = np.arange(
+            16 if code_dtype.startswith("float4") else 256, dtype=np.uint8
+        )
+        values = codes.view(dtype).astype(np.float32)
+        levels = np.unique(values[np.isfinite(values)])
+        mid = (levels[:-1] + levels[1:]) * 0.5
+        probes = np.stack(
+            (np.nextafter(mid, levels[:-1]), mid, np.nextafter(mid, levels[1:]))
+        )
+        expected = probes.astype(dtype).astype(np.float32)
+
+        def fn(x):
+            return export_ops.quantize_dequantize_linear(
+                x,
+                jnp.float32(1.0),
+                None,
+                qmin=float(levels[0]),
+                qmax=float(levels[-1]),
+                code_dtype=code_dtype,
+                axis=None,
+                block_size=None,
+            )
+
+        with lowering_context(mode="plain_onnx"):
+            np.testing.assert_array_equal(jax.jit(fn)(probes), expected)
+
+    def test_plain_e8m0_keeps_extreme_scales_and_propagates_invalid_codes(self):
+        scale = jax.lax.bitcast_convert_type(
+            jnp.array([0, 1, 127, 254, 255], dtype=jnp.uint8), jnp.float8_e8m0fnu
+        )
+        codes = jnp.array([4, 2, 1, 1, 1], dtype=jnp.float4_e2m1fn)
+        # The smallest E8M0 scale is subnormal in FP32, but the product is normal.
+        x = jnp.array([2**-125, 2**-125, 1.0, 2.0**127, 1.0], dtype=jnp.float32)
+        expected = np.array([2**-125, 2**-125, 1.0, 2.0**127, np.nan], np.float32)
+
+        def fn(x, codes, scale):
+            return (
+                export_ops.dequantize_linear(
+                    codes, scale, None, axis=0, block_size=None, out_dtype="float32"
+                ),
+                export_ops.quantize_dequantize_linear(
+                    x,
+                    scale,
+                    None,
+                    qmin=-6.0,
+                    qmax=6.0,
+                    code_dtype="float4_e2m1fn",
+                    axis=0,
+                    block_size=None,
+                ),
+            )
+
+        with lowering_context(mode="plain_onnx"):
+            for result in jax.jit(fn)(x, codes, scale):
+                np.testing.assert_array_equal(result, expected)
+
+    @pytest.mark.parametrize(
+        ("recipe", "limit", "spacing"),
+        [(presets.mxfp4, 6.0, 0.5), (presets.mxfp8, 448.0, 2.0**-9)],
+        ids=("mxfp4", "mxfp8"),
+    )
+    def test_plain_mx_scale_changes_at_the_exact_ceiling_boundary(
+        self, recipe, limit, spacing
+    ):
+        # A peak one ULP beyond the largest finite code doubles a ceiling
+        # scale. The smallest nonzero lane then lies exactly halfway to zero.
+        scales = np.ldexp(np.float32(1), np.arange(-100, 111))
+        peaks = limit * scales
+        x = np.zeros((2 * scales.size, 32), np.float32)
+        x[::2, 0] = peaks
+        x[1::2, 0] = np.nextafter(peaks, np.float32(np.inf))
+        x[:, 1] = spacing * np.repeat(scales, 2)
+        expected = x.copy()
+        expected[1::2, 0] = peaks
+        for rule in ("floor", "ceil"):
+            if rule == "ceil":
+                expected[1::2, 1] = 0.0
+            quantizer = DynamicQuantizer(
+                replace(recipe, range=spec.AbsMax(e8m0_rounding=rule))
+            )
+            with lowering_context(mode="plain_onnx"):
+                actual = jax.jit(quantizer)(x)
+            np.testing.assert_array_equal(actual, expected)
+
     def test_lowering_context_validation_errors(self) -> None:
         with (
             pytest.raises(ValueError, match="Unknown lowering mode"),
-            lowering_context(mode="invalid"),
+            lowering_context(mode="invalid"),  # ty: ignore[invalid-argument-type]
         ):
             pass
         with pytest.raises(TypeError):

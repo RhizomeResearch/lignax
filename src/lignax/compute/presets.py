@@ -7,6 +7,8 @@ from dataclasses import replace
 from lignax import formats
 from lignax import presets as core_presets
 from lignax.compute._policy import (
+    _F32_TINY,
+    _NVFP4_SCALE_FLOOR,
     FourOverSixQuantizer,
     GemmSpec,
     MsEdenQuantizer,
@@ -34,22 +36,18 @@ _FP8_E4_TENSOR = QSpec(
     ),
     range=absmax,
     rounding="nearest",
+    eps=_F32_TINY,
 )
-_FP8_E5_TENSOR = QSpec(
-    encoding=Encoding(
-        format=formats.get("fp8_e5m2"),
-        scales=(ScaleLevel(Tensor(), "float32", True),),
-    ),
-    range=absmax,
-    rounding="nearest",
+_FP8_E5_TENSOR = replace(
+    _FP8_E4_TENSOR,
+    encoding=replace(_FP8_E4_TENSOR.encoding, format=formats.get("fp8_e5m2")),
 )
-_FP8_E4_ROWWISE = QSpec(
-    encoding=Encoding(
-        format=formats.get("fp8_e4m3fn"),
+_FP8_E4_ROWWISE = replace(
+    _FP8_E4_TENSOR,
+    encoding=replace(
+        _FP8_E4_TENSOR.encoding,
         scales=(ScaleLevel(Channel((-1,)), "float32", True),),
     ),
-    range=absmax,
-    rounding="nearest",
 )
 
 fp8_tensorwise: Policy = Policy(
@@ -70,15 +68,16 @@ _MXFP8_E5_CEIL = replace(
     encoding=replace(_MXFP8_E4_CEIL.encoding, format=formats.get("fp8_e5m2")),
 )
 
-mxfp8: Policy = Policy(
-    fprop=GemmSpec(_MXFP8_E4_CEIL, _MXFP8_E4_CEIL),
-    grad_lhs=GemmSpec(_MXFP8_E5_CEIL, _MXFP8_E4_CEIL),
-    grad_rhs=GemmSpec(_MXFP8_E5_CEIL, _MXFP8_E4_CEIL),
-)
+# MXFP8 uses one E8M0 scale per 32 values. Transformer Engine defaults
+# to E4M3 in all three GEMMs, with HYBRID for higher-range cotangents.
+_MXFP8_E4 = GemmSpec(_MXFP8_E4_CEIL, _MXFP8_E4_CEIL)
+_MXFP8_HYBRID = GemmSpec(_MXFP8_E5_CEIL, _MXFP8_E4_CEIL)
+mxfp8: Policy = Policy(_MXFP8_E4, _MXFP8_E4, _MXFP8_E4)
+mxfp8_hybrid: Policy = Policy(_MXFP8_E4, _MXFP8_HYBRID, _MXFP8_HYBRID)
 
-_NVFP4_1D_RTN = core_presets.nvfp4
-_NVFP4_1D_SR = replace(core_presets.nvfp4, rounding="stochastic")
-_NVFP4_2D_RTN = core_presets.nvfp4_2d
+_NVFP4_1D_RTN = replace(core_presets.nvfp4, eps=_NVFP4_SCALE_FLOOR)
+_NVFP4_1D_SR = replace(_NVFP4_1D_RTN, rounding="stochastic")
+_NVFP4_2D_RTN = replace(core_presets.nvfp4_2d, eps=_NVFP4_SCALE_FLOOR)
 
 # NVIDIA arXiv:2509.25149: SR on dY gradients, RTN on activations and weights, 16x16 RHT on wgrad.
 nvfp4: Policy = Policy(
@@ -116,6 +115,7 @@ nvfp4_quartet_ii: Policy = Policy(
     fprop=GemmSpec(_FOS_1D_RTN, _FOS_1D_RTN),
     grad_lhs=GemmSpec(_MS_EDEN_128, _MS_EDEN_128, rht=RHTConfig(128)),
     grad_rhs=GemmSpec(_MS_EDEN_128, _MS_EDEN_128, rht=RHTConfig(128)),
+    backward_from_forward=True,
 )
 
 __all__ = [
@@ -123,6 +123,7 @@ __all__ = [
     "fp8_tensorwise",
     "mxfp4",
     "mxfp8",
+    "mxfp8_hybrid",
     "nvfp4",
     "nvfp4_four_over_six",
     "nvfp4_quartet_ii",

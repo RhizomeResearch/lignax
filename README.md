@@ -9,13 +9,14 @@ works standalone or in tandem with *Meristax* (*meristem*) and *Auxinax* (*auxin
 
 ## Installation
 
-Requires Python `>=3.12`.
+Lignax 0.3 requires Python `>=3.12`. Before publication, use the
+[source installation](docs/getting-started.md#installation). After publication, install the matching release.
 
 ```sh
-pip install lignax
+pip install "lignax>=0.3,<0.4"
 
 # Optional: exact multi-budget MILP mixed-precision solver (SciPy HiGHS)
-pip install 'lignax[milp]'
+pip install 'lignax[milp]>=0.3,<0.4'
 ```
 
 ## Quickstart

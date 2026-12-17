@@ -1,32 +1,31 @@
 # Calibration, Post-Training Quantization, and Mixed-Precision Allocation
 
-`lignax` `v0.2.0` ships three PEP 562 lazy submodules—`lignax.calibrate`, `lignax.ptq`, and `lignax.allocate`—for
-single-pass outlier-safe activation calibration, second-order matrix Post-Training Quantization (`GPTQ`, `GPTAQ`, and
-stateless `AdaRound` soft-rounding primitives), and hardware-agnostic mixed-precision bit allocation.
+Lignax loads the calibration, post-training quantization (PTQ) and allocation modules and their dependencies on demand.
+The examples below use the base [installation](getting-started.md#installation). Run the numerical examples in order.
+They use synthetic inputs, so you can skip the optional dataset helpers.
 
-Accessing `lignax.calibrate`, `lignax.ptq`, or `lignax.allocate` loads only the requested submodule, keeping base
-`import lignax` lightweight (`jax` + `ml_dtypes` only). Exact multi-budget Mixed-Integer Linear Programming
-(`allocate_milp`) uses SciPy's HiGHS solver via the optional `milp` extra:
+The single-budget solver (`allocate_lp_hull`) uses Python and NumPy. For multiple budgets, `allocate_milp` uses SciPy's
+HiGHS solver. Install the optional extra from the Lignax checkout.
 
 ```sh
-pip install 'lignax[milp]'
+uv pip install --python .venv/bin/python -e '.[milp]'
 ```
-
-Single-budget allocation (`allocate_lp_hull`) runs in pure Python/NumPy with zero SciPy dependency.
 
 ## Loading and Streaming Calibration Datasets
 
-Both `lignax.calibrate.Histogram` and `lignax.ptq.InputStats` are associative, commutative, bounded-memory monoids
-backed by split-`uint32` 64-bit counters (safe beyond $2^{32}$ elements even under JAX's default
-`jax_enable_x64=False`). You only need a single-pass Python iterator yielding batches—never cache full activation
-tensors in RAM or HBM.
+Stream batches into `lignax.calibrate.Histogram` or `lignax.ptq.InputStats` without keeping past activations in memory.
+Both use split `uint32` counters to count exactly beyond $2^{32}$ with `jax_enable_x64=False`. Compatible histograms
+merge integer bin counts exactly within the 64-bit range. `InputStats` adds FP32 Gram matrices, sums and absolute sums.
+Those can depend on batch boundaries and merge order. For reproducible comparisons, reuse the same batches and merge
+order, and compare floating-point results with tolerances.
 
 ### Text / LLM Calibration (`allenai/c4` and `Salesforce/wikitext`)
 
-Standard `GPTQ` and activation-range calibration typically stream 128–512 sequences of 2,048 tokens from **C4**
-(`allenai/c4`, `"en"`) or **WikiText-2** (`Salesforce/wikitext`, `"wikitext-2-raw-v1"`). When sequences are padded, pass
-the boolean token mask (`shape == (batch, seq_len)`) as `valid_mask` to `InputStats.observe` and
-`valid_mask=mask[..., None]` to `Histogram.observe` so padding tokens never skew range tails or Hessian diagonals:
+For a first calibration run, sample 128 sequences of up to 2,048 tokens from representative text. The helper uses
+Hugging Face `datasets` and a tokenizer with a configured padding token. It reads consecutive examples from C4
+(`allenai/c4`, `"en"`) or WikiText-2 (`Salesforce/wikitext`, `"wikitext-2-raw-v1"`). Shuffle or stratify the stream for
+your deployment domain. Pass the boolean token mask (`shape == (batch, seq_len)`) to
+`InputStats.observe(..., valid_mask=mask)` and `Histogram.observe(..., valid_mask=mask[..., None])` to exclude padding.
 
 ```python
 from collections.abc import Iterator
@@ -85,8 +84,9 @@ To switch from C4 to WikiText-2, pass `dataset_name="Salesforce/wikitext", datas
 
 ### Vision / ViT Calibration (`ILSVRC/imagenet-1k` or Grain Iterators)
 
-For Vision Transformers and CNNs (`AdaRound`, `RepQ-ViT`, `HAWQ-V3`, `FIMA-Q`), stream 256–1,024 preprocessed validation
-or training images from **ImageNet-1K** (`ILSVRC/imagenet-1k`) or a local Grain / Parquet shard iterator:
+Use the preprocessing and image layout expected by your model. The helper below assumes access to the ImageNet-1K
+training split through `datasets`. You can also stream batches from a local Grain or Parquet iterator. Keep evaluation
+samples separate.
 
 ```python
 from collections.abc import Iterator
@@ -121,9 +121,10 @@ def stream_imagenet_batches(
 
 ## Single-Pass Outlier-Safe Range Calibration (`lignax.calibrate`)
 
-`Histogram.observe` defaults to `layout="log_linear"`, partitioning IEEE-754 exponents $[2^{-20}, 2^{16})$ with 5
-mantissa bits (`2,305` monotonic signed bins, `1.56%–3.125%` relative bin width) plus fused parallel zero-bin extraction
-so post-ReLU exact zeros cause zero GPU atomic contention.
+`Histogram.observe` defaults to `layout="log_linear"`. Its 2,305 signed bins use five mantissa bits for magnitudes in
+$[2^{-20}, 2^{16})$. Exact zeros are counted separately to reduce contention in sparse activations. Smaller and larger
+nonzero magnitudes land in the corresponding edge bins. Check the underflow and overflow counts in the diagnostics when
+choosing `exp_min` and `exp_max`.
 
 ```python
 import jax
@@ -135,7 +136,7 @@ from lignax import calibrate
 hist: calibrate.Histogram | None = None
 for step in range(8):
     acts = jax.random.normal(jax.random.key(step), (4, 128, 256), dtype=jnp.bfloat16)
-    acts = acts.at[0, 0, 0].set(500.0)  # rare 500x activation spike
+    acts = acts.at[0, 0, 0].set(500.0)  # one outlier per batch
     token_mask = jnp.ones((4, 128), dtype=jnp.bool_).at[:, 120:].set(False)
 
     batch_h = calibrate.Histogram.observe(
@@ -148,17 +149,21 @@ for step in range(8):
 
 assert hist is not None
 
-# Solve format-exact minimum-MSE (or percentile / minmax) clipping range
+# Search candidate ranges using estimated error from the histogram.
 cal = calibrate.mse(hist, lignax.presets.a8_static_per_tensor)
+assert bool(jnp.all(cal.diagnostics.valid))
 print("Clipped range:", float(cal.r_min), float(cal.r_max))
 print("Clipped fraction:", float(cal.diagnostics.clipping_fraction))
 
-# Bridge to a frozen StaticQuantizer (0D scale for Tensor(), ready for mode='qdq' ONNX export)
+# Freeze a scalar activation scale for inference or Q/DQ export.
 static_q = cal.to_static_quantizer(lignax.presets.a8_static_per_tensor)
 
-# Or warm-start a trainable LSQ/LSQ+ LearnedQuantizer for QAT
+# Or initialize a trainable symmetric scale for QAT.
 learned_q = cal.to_learned_quantizer(lignax.presets.a8_learned_per_tensor)
 ```
+
+`a8_learned_per_tensor` learns one scale with no gradient multiplier. To opt in to LSQ gradient scaling, see
+[learnable scales and asymmetric zero points](plans-and-qat.md#learnable-scales-and-asymmetric-zero-points).
 
 For multi-host calibration, gather device histograms to CPU and call `calibrate.Histogram.merge_host(host_histograms)`
 (pure NumPy `uint64`, zero JAX device dispatch). For weight presets with `range=Learned()` (such as
@@ -167,9 +172,18 @@ For multi-host calibration, gather device histograms to CPU and call `calibrate.
 
 ## Second-Order Matrix PTQ and `GPTQ` (`lignax.ptq`)
 
-`lignax.ptq` implements single-reversed-Cholesky `factor_hessian` ($U^\top U = H_{\text{damped}}^{-1}$ in `float32`
-`Precision.HIGHEST`, avoiding double-Cholesky condition squaring) and a static-shape left-looking `jax.lax.scan` `gptq`
-solver across all Lignax formats (`int4`, `uint4`, `nf4`, `mxfp4`, `nvfp4`, `nvfp4_2d`).
+Use `factor_hessian` to compute $U^\top U = H_{\text{damped}}^{-1}$ in FP32, in the chosen column order with dead
+columns decoupled. One reversed Cholesky and a triangular solve avoid factoring an explicitly rounded inverse, which can
+lose positive definiteness. The static-shape, left-looking `gptq` solver uses `jax.lax.scan` and supports INT4, UINT4,
+NF4, MXFP4 and NVFP4, including NVFP4 2D.
+
+For exact replay, save the fitted `QArray` values, scales, zero points and format metadata. A seed fixes the inputs, but
+two fresh GPU compilations can accumulate the same FP32 products in different orders even with `Precision.HIGHEST`.
+Small differences in the input second moment can change discrete codes. To investigate, compare the Hessians and factors
+before comparing the codes and scales. For a controlled refit on the same hardware and software, start a fresh process
+with `XLA_FLAGS="--xla_gpu_autotune_level=0 --xla_gpu_exclude_nondeterministic_ops"` and
+`JAX_ENABLE_COMPILATION_CACHE=false`. These [OpenXLA settings](https://openxla.org/xla/determinism) can slow execution
+or reject a program that lacks a deterministic kernel. Measure deployment performance separately.
 
 ### Single-Layer `GPTQ` and `OIHW` Conv `gptq_conv`
 
@@ -191,6 +205,7 @@ assert stats is not None
 
 # 2. Factor once and reuse across sibling projections (e.g. q_proj / k_proj / v_proj)
 h_factor = ptq.factor_hessian(stats, percdamp=0.01, actorder=True)
+assert bool(h_factor.status.converged)
 
 w_q = jax.random.normal(jax.random.key(10), (128, 128), dtype=jnp.bfloat16)
 w_k = jax.random.normal(jax.random.key(11), (64, 128), dtype=jnp.bfloat16)
@@ -202,61 +217,82 @@ q_wk = ptq.gptq(w_k, h_factor, lignax.presets.w4_per_channel)
 health = lignax.quantizer_health({"q": q_wq, "k": q_wk}, include_qarray=True)
 ```
 
-For N-D convolution weights (such as Equinox `OIHW` `(C_out, C_in, kH, kW)` or Flax `HWIO`) paired with unfolded
-`im2col` patch `InputStats` of width `d_in = C_in * kH * kW`, call `ptq.gptq_conv(w_conv, stats, spec, out_axis=0)`.
+Call `ptq.gptq_conv(w_conv, stats, spec, out_axis=...)` with `InputStats` from flattened input patches of width
+`C_in * kH * kW`. Flatten each patch in the same order as the kernel's input axes. Matching the width alone can silently
+pair the wrong features.
+
+| Kernel layout  | `out_axis` | Patch order before flattening | Per-output scale granularity |
+| -------------- | ---------- | ----------------------------- | ---------------------------- |
+| Equinox `OIHW` | `0`        | channel, height, width        | `Channel((-3, -2, -1))`      |
+| Flax `HWIO`    | `-1`       | height, width, channel        | `Channel((-4, -3, -2))`      |
+
+For a custom column order, call `factor_hessian` with a concrete permutation before tracing the solve. This checks each
+index and rejects duplicates.
 
 ### Bounded-Memory Model PTQ with `quantize_plan`
 
-`ptq.quantize_plan` applies `"gptq"`, `"mse"`, or `"rtn"` across a `QuantPlan` or `PlanManifest`. Supplying a lazy
-`Callable[[str], InputStats | None]` provider and `stats_groups` keeps peak HBM bounded to **one** active
-$O(d_{\text{in}}^2)$ `HessianFactor` at a time while factoring shared inputs once per sibling group:
+`ptq.quantize_plan` applies `"gptq"`, `"mse"`, or `"rtn"` across a `QuantPlan` or `PlanManifest`. Here both projections
+receive the same activations. Give them one statistics key so GPTQ requests the statistics and factors the Hessian once.
+Share a key only when the inputs agree, including their feature order.
 
 ```python
-plan = lignax.QuantPlan(
-    rules=[
-        lignax.Rule(pattern="**.bias", skip=True),
-        lignax.Rule(min_ndim=2, spec=lignax.presets.w4_per_channel),
-    ]
-)
-
-stats_groups = {
-    "blocks.0.attn.q_proj": "blocks.0.attn_in",
-    "blocks.0.attn.k_proj": "blocks.0.attn_in",
-    "blocks.0.attn.v_proj": "blocks.0.attn_in",
-}
+model = {"attn": {"q": w_q, "k": w_k}}
+plan = lignax.QuantPlan(rules=[lignax.Rule(pattern="attn.*", spec=lignax.presets.w4_per_channel)])
+stats_groups = {"attn.q": "attn_in", "attn.k": "attn_in"}
+stats_store = {"attn_in": stats}
 
 q_model, ptq_report = ptq.quantize_plan(
     model,
     plan,
-    lambda group_key: load_saved_input_stats(group_key),  # lazy per-group loader
+    stats_store.get,
     stats_groups=stats_groups,
     method="gptq",
     actorder=True,
 )
-print(ptq_report)  # JSON-serializable via ptq_report.to_json()
+assert all(isinstance(weight, lignax.QArray) for weight in q_model["attn"].values())
+print(ptq_report)
 ```
 
-Under GSPMD multi-GPU Tensor Parallelism, `gptq` and `magr` execute row-sharded `P("tp", None)` weights with zero
-inner-loop collectives and automatically reshard eager column-sharded `P(None, "tp")` or 2D `P("fsdp", "tp")` weights
-transiently to row-sharded layout during the solve before restoring output shardings.
+For larger models, replace `stats_store.get` with a loader that reads one group at a time. GPTQ releases its
+$O(d_{\text{in}}^2)$ factor between groups. Budget separately for the model, outputs, solver workspace and any
+statistics retained by your loader.
+
+Pass a `QuantPlan` to retain rounding choices such as `floor`. A `PlanManifest` records encodings and compute dtypes and
+uses nearest rounding for a new fit. Review the magnitude of any `regression_warnings`. The fitted and RTN losses use
+different FP32 calculations. Even identical codes can give a small difference.
+
+For multi-GPU solves, use row-sharded weights with `P("tp", None)`. GPTQ counts nonfinite entries locally during the
+scan. Frozen and per-row dynamic grids need no communication between shards inside the column loop. A shared dynamic
+grid requires a reduction per group. Eager `gptq` and `magr` move column-sharded weights to divisible row partitions or
+replicate them, then restore each output's compatible axes. Call `gptq` outside an enclosing `jax.jit` to also keep the
+diagnostic RTN solve local to the row owners.
 
 ### Researcher Building Blocks: Soft-Rounding (`AdaRound`), `QEP` / `GPTAQ`, and `MagR`
 
-`lignax.ptq` exposes stateless primitives for external block-reconstruction loops (Nagel et al., ICML 2020), asymmetric
-upstream-drift compensation (Arai et al., 2025 `QEP`; Li et al., ICML 2025 `GPTAQ`), and single-leaf proximal
-$\ell_\infty$ weight-magnitude preprocessing (Zhang et al., NeurIPS 2024 `MagR`, *Provisional*):
+For [AdaRound](https://proceedings.mlr.press/v119/nagel20a.html), optimize `v_param` in your block reconstruction loop.
+Use the interpolation fractions for the rounding penalty, then harden the learned decisions.
 
 ```python
-# 1. Stateless rectified-sigmoid soft rounding (zero-NaN VJP at saturated outliers)
 brackets = ptq.grid_brackets(w_q, lignax.presets.w4_per_channel)
 v_param = ptq.soft_round_init(w_q, brackets)
-w_soft = ptq.soft_round(v_param, brackets)  # plug into an external block-reconstruction loss
+fraction = ptq.rectified_sigmoid(v_param)
+w_soft = ptq.soft_round(v_param, brackets)
+```
 
-# 2. Asymmetric pre-shift (float32) + optional MagR preprocessing before GPTQ
-# G = (X_tilde^T @ (X - X_tilde)) / N, H_tilde = (X_tilde^T @ X_tilde) / N
+For asymmetric compensation, collect paired layer inputs from the float and quantized upstream networks. Use the same
+valid rows in the same order for both second moments. Here per-token fake quantization of one unpadded batch simulates
+upstream error. Use `alpha=1.0` for the full [GPTAQ](https://proceedings.mlr.press/v267/li25dn.html) correction or a
+value between zero and one for a partial [QEP](https://arxiv.org/abs/2504.09629) correction.
+
+```python
+x = x_batch.reshape(-1, w_q.shape[1]).astype(jnp.float32)
+x_tilde = lignax.fake_quant(x, lignax.presets.a8_dynamic_per_token)
+h_tilde = ptq.InputStats.observe(x_tilde).hessian()
+cross_cov_g = jnp.matmul(x_tilde.T, x - x_tilde, precision=jax.lax.Precision.HIGHEST) / x.shape[0]
 h_tilde_factor = ptq.factor_hessian(h_tilde, actorder=True)
+assert bool(h_tilde_factor.status.converged)
 w_target = ptq.asymmetric_weight_target(w_q, cross_cov_g, h_tilde_factor, alpha=1.0)
-w_target = ptq.magr(w_target, h_tilde, alpha=1e-4)
+w_target = ptq.magr(w_target, h_tilde, alpha=1e-4)  # optional
 q_gptaq = ptq.gptq(
     w_target,
     h_tilde_factor,
@@ -265,19 +301,34 @@ q_gptaq = ptq.gptq(
 )
 ```
 
+[MagR](https://arxiv.org/abs/2406.00800) is an optional per-row proximal solve. Start with `alpha=1e-4`, `ridge=1e-4`
+and `num_iters=200` for empirical second moments, then measure the deployed error. The
+[author implementation](https://github.com/AozhongZhang/MagR/blob/main/MagR.py) normalizes its activations. Here the
+penalty uses the supplied Gram's units. If you multiply that Gram by a constant, multiply both `alpha` and `ridge` by
+the same constant. A finite power iteration only estimates the step size. The solver rejects a row that increases its
+FP32 objective. This check alone cannot guarantee an improvement after quantization.
+
+For CLoQ, use `ptq.factor_hessian(h, keep_root=True)` to retain the triangular whitening factor as well as its inverse.
+Each retained root costs another `4 * d_in**2` bytes. Leave it off for GPTQ alone.
+
 ## Mixed-Precision Sensitivity Scoring and Allocation (`lignax.allocate`)
 
 `lignax.allocate` separates additive per-group sensitivity scoring (`SensitivityTable` JSON) from knapsack solving:
 
-1. **Score candidate encodings** with strictly additive metrics (`score_sse`, `score_hessian_trace`, or
-   `score_fisher_diagonal`) and exact storage costs (`candidate_storage_bits`, including `encoding=None` for
-   `"keep_float"` baselines). Sharded scoring jobs can merge disjoint layer tables via `SensitivityTable.merge_groups`
-   or data-parallel shards via `SensitivityTable.merge_samples`.
-1. **Solve the bit budget** using zero-SciPy `allocate_lp_hull` (millisecond Sinha-Zoltners lower-hull solver reporting
-   an exact continuous LP `lower_bound` and `optimality_gap`), multi-budget `allocate_milp` (`lignax[milp]`), or
-   validation-driven `bisect_budget`.
+1. **Score candidate encodings** with additive proxies (`score_sse`, `score_hessian_trace`, or `score_fisher_diagonal`)
+   and exact storage costs (`candidate_storage_bits`, including `encoding=None` for `"keep_float"` baselines). Sharded
+   scoring jobs can merge disjoint layer tables via `SensitivityTable.merge_groups` or data-parallel shards via
+   `SensitivityTable.merge_samples`. The latter requires a positive `sample_count` per group and computes a
+   sample-weighted mean. Supply per-sample averages for the same candidates across shards.
+1. **Solve the bit budget** using `allocate_lp_hull` (a continuous LP lower bound and a feasible discrete assignment
+   when possible), multi-budget `allocate_milp` (`lignax[milp]`), or validation-driven `bisect_budget`.
 1. **Compile to a `QuantPlan`** via `result.to_quant_plan(table, choice_specs)` and pass directly to `ptq.quantize_plan`
    or `lignax.prepare`.
+
+Check `result.report.status` and `exact_budget_slack` before using the plan. For MILP, `mip_rel_gap` controls when HiGHS
+may stop. A verified assignment can still have a positive gap, especially when competing losses differ by many orders of
+magnitude. `feasible_time_limit` includes a checked assignment. A timeout without an incumbent raises `TimeoutError`. A
+missing gap can mean an unrepresentably large ratio, so inspect the two damage bounds.
 
 ```python
 import lignax
@@ -291,24 +342,37 @@ choice_specs = {
 
 groups = []
 total_params = 0
-for path, w in [("attn.qkv", w_q), ("mlp.down", w_k)]:
+for name, w in model["attn"].items():
+    path = f"attn.{name}"
     total_params += w.size
     cands = []
     for cid, spec in choice_specs.items():
         q_cand = w if spec is None else ptq.gptq(w, h_factor, spec)
-        dmg = 0.0 if spec is None else float(allocate.score_hessian_trace(w, q_cand, stats))
+        dmg = (
+            0.0
+            if spec is None
+            else float(allocate.score_hessian_trace(w, q_cand, stats))
+        )
         bits = allocate.candidate_storage_bits(
             [(w.shape, w.dtype)], None if spec is None else spec.encoding
         )
-        cands.append(allocate.CandidateScore(cid, dmg, {"storage_bits": float(bits)}))
-    groups.append(allocate.GroupSensitivity(group_id=path, members=(path,), candidates=tuple(cands)))
+        cands.append(allocate.CandidateScore(cid, dmg, {"storage_bits": bits}))
+    groups.append(
+        allocate.GroupSensitivity(
+            group_id=path, members=(path,), candidates=tuple(cands)
+        )
+    )
 
 table = allocate.SensitivityTable(groups=tuple(groups), metric="hessian_trace")
 
-# Target 5.0 average bits per parameter with zero SciPy import
-budget_bits = allocate.budget_from_avg_bits(total_params, avg_bits=5.0)
+# Budget for one W8 and one NF4 projection, including the scales.
+budget_bits = allocate.budget_from_avg_bits(total_params, avg_bits=6.25)
 result = allocate.allocate_lp_hull(table, budget=budget_bits)
+assert result.report.status != "infeasible"
 print(result.report)
 
 mixed_plan = result.to_quant_plan(table, choice_specs)
+coverage = lignax.explain(model, mixed_plan)
+assert set(coverage.matched) == set(stats_groups)
+assert coverage.quantized_bits <= budget_bits
 ```

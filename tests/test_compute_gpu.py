@@ -8,10 +8,12 @@ from typing import Any
 import jax
 import jax.export
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
+from tests.conftest import assert_int4_scan_gradient
 
 from lignax import compute, formats
 from lignax.compute import (
@@ -43,6 +45,99 @@ def _rel_norm_err(actual: jax.Array, expected: jax.Array) -> float:
 
 
 class TestComputeGpuHardwareQualification:
+    def test_vmapped_gradients_are_independent_across_examples(self) -> None:
+        rng = np.random.default_rng(44)
+        x = jnp.asarray(rng.normal(size=(3, 197, 64)), dtype=jnp.bfloat16)
+        w = jnp.asarray(rng.normal(size=(48, 64)), dtype=jnp.bfloat16)
+
+        def loss(a, b):
+            y = linear(a, b, policy=presets.fp8_rowwise, backend="emulated")
+            return jnp.square(y.astype(jnp.float32)).sum()
+
+        # Keep GEMM geometry fixed so a different reduction order cannot
+        # obscure interference from the other examples.
+        grad = jax.jit(jax.vmap(jax.grad(loss, argnums=(0, 1)), in_axes=(0, None)))
+        for actual, changed in zip(
+            grad(x, w), grad(x.at[1:].multiply(1000), w), strict=True
+        ):
+            np.testing.assert_array_equal(actual[0], changed[0])
+
+    @pytest.mark.parametrize("rowwise", [False, True])
+    def test_fp8_accumulation_matches_decoded_product(self, rowwise: bool) -> None:
+        if not _gpu_caps().native_fp8:
+            pytest.skip("Device lacks native FP8 support")
+        rng = np.random.default_rng(11)
+        x = jnp.asarray(rng.normal(size=(32, 64)), dtype=jnp.bfloat16)
+        w = jnp.asarray(rng.normal(size=(48, 64)), dtype=jnp.bfloat16)
+        policy = presets.fp8_rowwise if rowwise else presets.fp8_tensorwise
+
+        def decoded(a):
+            values = np.asarray(a, np.float32)
+            scale = (
+                np.max(np.abs(values), axis=-1 if rowwise else None, keepdims=True)
+                / 448
+            )
+            # Transformer Engine uses a multiplicative FP32 cast factor.
+            factor = np.reciprocal(scale)
+            codes = (values * factor).astype(ml_dtypes.float8_e4m3fn)
+            return codes.astype(np.float64) * scale
+
+        product = jax.jit(
+            lambda a, b: linear(
+                a,
+                b,
+                policy=policy,
+                backend="native",
+                require_hardware=True,
+                preferred_element_type=jnp.float32,
+            )
+        )(x, w)
+        assert _rel_norm_err(product, decoded(x) @ decoded(w).T) <= 2e-4
+
+    @pytest.mark.parametrize(
+        "policy",
+        [
+            "fp8_tensorwise",
+            "fp8_rowwise",
+            "mxfp8",
+            "mxfp8_hybrid",
+            "nvfp4",
+            "nvfp4_quartet_ii",
+        ],
+    )
+    def test_coalesced_forward_and_each_pullback_match_emulation(
+        self, policy: str
+    ) -> None:
+        rng = np.random.default_rng(31)
+        x = jnp.asarray(rng.normal(size=(4, 32, 64)), dtype=jnp.bfloat16)
+        w = jnp.asarray(rng.normal(size=(48, 64)), dtype=jnp.bfloat16)
+        key = jax.random.key(31)
+
+        def batched(a, b, backend):
+            return jax.vmap(
+                lambda xi: linear(
+                    xi, b, policy=getattr(presets, policy), backend=backend, key=key
+                )
+            )(a)
+
+        # A one-ULP difference in a forward reduction can change stochastic
+        # rounding decisions. Feed both pullbacks the same loss derivative.
+        ref = batched(x, w, "emulated")
+        dy = (ref.astype(jnp.float32) * (2 / ref.size)).astype(ref.dtype)
+
+        def evaluate(backend):
+            @jax.jit
+            def product(a, b, gradient):
+                y, pullback = jax.vjp(lambda u, v: batched(u, v, backend), a, b)
+                return y, *pullback(gradient)
+
+            return product(x, w, dy)
+
+        for actual, expected in zip(
+            evaluate("native"), evaluate("emulated"), strict=True
+        ):
+            assert _rel_norm_err(actual, expected) <= 2e-3
+
     def test_fp8_native_hlo_lowering_one_row_guard_and_vmap_single_gemm(self) -> None:
         caps = _gpu_caps()
         if not caps.native_fp8:
@@ -205,9 +300,7 @@ class TestComputeGpuHardwareQualification:
                 return jnp.sum(xf.astype(jnp.float32) ** 2)
 
             gx_stacked = jax.jit(jax.grad(_scan_stacked))(x0)
-            assert gx_stacked.shape == x0.shape and bool(
-                jnp.all(jnp.isfinite(gx_stacked))
-            )
+            assert_int4_scan_gradient(gx_stacked, x0, ws_stacked, signed=sym)
 
             ws_odd = jnp.asarray(rng.normal(size=(3, 13, 13)), dtype=jnp.bfloat16)
 
@@ -222,7 +315,7 @@ class TestComputeGpuHardwareQualification:
                 return jnp.sum(xf.astype(jnp.float32) ** 2)
 
             gx_odd = jax.jit(jax.grad(_scan_odd_residual))(x0)
-            assert gx_odd.shape == x0.shape and bool(jnp.all(jnp.isfinite(gx_odd)))
+            assert_int4_scan_gradient(gx_odd, x0, ws_odd, signed=sym)
 
         # Emulated int2 (jax>=0.12.1; jaxlib<0.12.1 mispacks int2 fused with a reduction),
         # int4, and fp4_e2m1fn codes match CPU when program also returns a reduction.

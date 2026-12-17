@@ -176,15 +176,8 @@ def convert(
         if not isinstance(leaf, FakeQuantized):
             return leaf
         leaf._check_integrity(path=path)
-        q = leaf.quantizer
-        qspec = q.spec
-
-        if qspec.rounding == "stochastic" and key is None:
-            eff_spec = replace(qspec, rounding="nearest")
-            leaf_key: Array | None = None
-        elif qspec.rounding == "stochastic":
-            assert key is not None
-            eff_spec = qspec
+        leaf_key = None
+        if key is not None and leaf.quantizer.spec.rounding == "stochastic":
             leaf_key = derive_leaf_key(
                 key,
                 path,
@@ -192,33 +185,13 @@ def convert(
                 layer_index=layer_index,
                 partition_axes=partition_axes,
             )
-        else:
-            eff_spec = qspec
-            leaf_key = None
-
-        if isinstance(q, DynamicQuantizer):
-            return quantize(
-                leaf.weight, eff_spec, key=leaf_key, compute_dtype=leaf.compute_dtype
-            )
-        if isinstance(q, StaticQuantizer):
-            return quantize(
-                leaf.weight,
-                eff_spec,
-                scale=q.scale,
-                zero_point=q.zero_point,
-                global_scale=q.global_scale,
-                key=leaf_key,
-                compute_dtype=leaf.compute_dtype,
-            )
-        assert isinstance(q, LearnedQuantizer)
-        s = q.scale(n_group=None)
-        zp_f32 = q.zero_point(n_group=None)
-        zp = None if zp_f32 is None else qspec.encoding.format.encode(zp_f32)
+        spec, scale, zp, gs = leaf._freeze_params(leaf_key)
         return quantize(
             leaf.weight,
-            eff_spec,
-            scale=s,
+            spec,
+            scale=scale,
             zero_point=zp,
+            global_scale=gs,
             key=leaf_key,
             compute_dtype=leaf.compute_dtype,
         )
@@ -300,6 +273,7 @@ def converted_template(
             compute_dtype=layout.compute_dtype,
             packed=layout.packed,
             pad_last=layout.pad_last,
+            unpacked_tail_shape=layout.unpacked_tail_shape,
         )
 
     return apply_plan(abstract_model, manifest, _make_qarray)

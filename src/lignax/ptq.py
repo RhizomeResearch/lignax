@@ -18,6 +18,7 @@ import numpy as np
 
 from lignax import calibrate, formats, numerics
 from lignax.errors import _safe_getattr
+from lignax.packing import _to_whole_bytes
 from lignax.paths import _is_real_float_leaf, iter_tree_leaves, map_tree_leaves
 from lignax.plan import (
     ManifestEntry,
@@ -35,6 +36,8 @@ from lignax.rounding import (
     _canonicalize_zero_f32,
     _check_real_floating,
     _hard_clip,
+    _scale_input,
+    round_to,
 )
 from lignax.spec import (
     Block,
@@ -76,25 +79,8 @@ def _reraise_with_context(exc: Exception, msg: str) -> NoReturn:
     raise exc
 
 
-def _sum_1d_mask_u64(mask_1d: Array) -> tuple[Array, Array]:
-    n = mask_1d.shape[0]
-    if n == 0:
-        return jnp.uint32(0), jnp.uint32(0)
-    chunk = 1 << 30
-    if n <= chunk:
-        return jnp.sum(mask_1d.astype(jnp.uint32), dtype=jnp.uint32), jnp.uint32(0)
-    lo = jnp.uint32(0)
-    hi = jnp.uint32(0)
-    for start in range(0, n, chunk):
-        part = jnp.sum(
-            mask_1d[start : start + chunk].astype(jnp.uint32), dtype=jnp.uint32
-        )
-        lo, hi = calibrate._add_u64(lo, hi, part, jnp.uint32(0))
-    return lo, hi
-
-
 # ---------------------------------------------------------------------------
-# InputStats Running-Sum Monoid
+# InputStats
 # ---------------------------------------------------------------------------
 
 
@@ -138,9 +124,13 @@ def _validate_input_stats(st: InputStats) -> int:
     return d_in
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class InputStats:
-    """Associative running-sum monoid accumulating per-site second-order Gram sums and moments."""
+    """Per-site FP32 Gram and activation sums with exact 64-bit row counts.
+
+    Floating-point sums can vary with partitioning and merge order.
+    """
 
     _lignax_frozen_stat_node: ClassVar[bool] = True
 
@@ -201,8 +191,8 @@ class InputStats:
         xxt = jnp.matmul(x_clean.T, x_clean, precision=jax.lax.Precision.HIGHEST)
         x_sum = jnp.sum(x_clean, axis=0, dtype=jnp.float32)
         act_abs_sum = jnp.sum(jnp.abs(x_clean), axis=0, dtype=jnp.float32)
-        s_lo, s_hi = _sum_1d_mask_u64(valid_rows)
-        nf_lo, nf_hi = _sum_1d_mask_u64(nonfinite_rows)
+        s_lo, s_hi = calibrate._sum_mask_u64(valid_rows)
+        nf_lo, nf_hi = calibrate._sum_mask_u64(nonfinite_rows)
 
         return cls(
             xxt=xxt,
@@ -216,7 +206,7 @@ class InputStats:
 
     @classmethod
     def merge(cls, a: InputStats, b: InputStats) -> InputStats:
-        """Associative device merge of two ``InputStats`` summaries."""
+        """Merge two compatible ``InputStats`` summaries on device."""
         if not isinstance(a, InputStats) or not isinstance(b, InputStats):
             msg = "InputStats.merge requires two InputStats instances"
             raise TypeError(msg)
@@ -275,9 +265,9 @@ class InputStats:
                 raise ValueError(msg)
             _validate_input_stats(st)
             cur_xxt = np.asarray(st.xxt, dtype=np.float32)
-            acc_xxt = acc_xxt + cur_xxt
-            acc_xsum = acc_xsum + np.asarray(st.x_sum, dtype=np.float32)
-            acc_abssum = acc_abssum + np.asarray(st.act_abs_sum, dtype=np.float32)
+            acc_xxt += cur_xxt
+            acc_xsum += np.asarray(st.x_sum, dtype=np.float32)
+            acc_abssum += np.asarray(st.act_abs_sum, dtype=np.float32)
             acc_sample = np.uint64(
                 acc_sample
                 + np.uint64(
@@ -325,7 +315,9 @@ class InputStats:
                 msg = "InputStats has zero valid samples (sample_count == 0)"
                 raise ValueError(msg)
             return jnp.float32(float(n_u64))
-        return calibrate._u64_to_f32(s_lo, s_hi)
+        # A compiled factorization must also reject a partly corrupt batch.
+        valid = ((s_hi | s_lo) != 0) & ((nf_hi | nf_lo) == 0)
+        return jnp.where(valid, calibrate._u64_to_f32(s_lo, s_hi), jnp.float32(jnp.nan))
 
     def hessian(self) -> Array:
         """Return normalized empirical Hessian ``(X^T X) / N`` in ``float32``."""
@@ -347,25 +339,12 @@ class InputStats:
         return f"InputStats(xxt_shape={sh})"
 
 
-calibrate._register_simple_pytree(
-    InputStats,
-    (
-        "xxt",
-        "x_sum",
-        "act_abs_sum",
-        "sample_count_lo",
-        "sample_count_hi",
-        "nonfinite_count_lo",
-        "nonfinite_count_hi",
-    ),
-)
-
-
 # ---------------------------------------------------------------------------
 # Damped Single Reversed-Cholesky and HessianFactor
 # ---------------------------------------------------------------------------
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class CholeskyStatus:
     """Device telemetry PyTree emitted by ``damped_cholesky`` and ``factor_hessian``."""
@@ -383,18 +362,7 @@ class CholeskyStatus:
         return f"CholeskyStatus(converged={conv})"
 
 
-calibrate._register_simple_pytree(
-    CholeskyStatus,
-    (
-        "converged",
-        "effective_damping",
-        "damp_retries",
-        "dead_columns",
-        "nonfinite_input",
-    ),
-)
-
-
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class HessianFactor:
     """Reusable upper-triangular inverse Cholesky factor ``U`` (``U^T U = H_damped^{-1}``)."""
@@ -406,18 +374,12 @@ class HessianFactor:
     inv_perm: Any
     dead_mask: Any
     status: Any
-    is_permuted: bool | None = None
+    is_permuted: bool | None = field(default=None, metadata={"static": True})
+    root: Any = None
 
     def __repr__(self) -> str:
         sh = _safe_getattr(self.u_inv, "shape")
         return f"HessianFactor(shape={sh})"
-
-
-calibrate._register_simple_pytree(
-    HessianFactor,
-    ("u_inv", "perm", "inv_perm", "dead_mask", "status"),
-    ("is_permuted",),
-)
 
 
 def _validate_hessian_factor(factor: HessianFactor, d_in: int) -> bool:
@@ -484,10 +446,12 @@ def _validate_hessian_factor(factor: HessianFactor, d_in: int) -> bool:
             )
             raise ValueError(msg)
         actual = not np.array_equal(p_np, ident_np)
-        if factor.is_permuted is not None and factor.is_permuted != actual:
+        # A compiled argsort can produce the identity for an already ordered
+        # diagonal. Only skipping a required gather would change the result.
+        if factor.is_permuted is False and actual:
             msg = f"HessianFactor.is_permuted ({factor.is_permuted}) disagrees with concrete perm"
             raise ValueError(msg)
-        return actual
+        return actual if factor.is_permuted is None else factor.is_permuted
     return True if factor.is_permuted is None else factor.is_permuted
 
 
@@ -544,11 +508,11 @@ def _damped_cholesky_core(
         )
 
     def _on_finite() -> tuple[Array, CholeskyStatus]:
-        h_sym = h_f32 if already_symmetric else jnp.float32(0.5) * (h_f32 + h_f32.T)
+        h_sym = h_f32 if already_symmetric else _symmetrize(h_f32)
         diag = jnp.diag(h_sym)
         dead = diag <= jnp.float32(0.0)
         active = ~dead
-        n_dead = jnp.sum(dead.astype(jnp.int32))
+        n_dead = jnp.sum(dead, dtype=jnp.int32)
 
         def _all_dead() -> tuple[Array, CholeskyStatus]:
             return (
@@ -570,15 +534,15 @@ def _damped_cholesky_core(
                 .set(jnp.where(active, diag, jnp.float32(1.0)))
             )
             n_active = jnp.float32(d) - n_dead.astype(jnp.float32)
-            mean_active = jnp.sum(jnp.where(active, diag, jnp.float32(0.0))) / n_active
+            mean_active = jnp.sum(jnp.where(active, diag / n_active, jnp.float32(0.0)))
             lam0 = jnp.maximum(pdamp * mean_active, jnp.float32(1e-30))
 
             def _try_factor(lam: Array) -> tuple[Array, Array]:
                 h_damped = h_dec.at[idx, idx].add(
                     jnp.where(active, lam, jnp.float32(0.0))
                 )
-                l_mat = jnp.linalg.cholesky(h_damped)
-                ok = jnp.all(jnp.isfinite(l_mat) & (jnp.diag(l_mat) > jnp.float32(0.0)))
+                l_mat = jnp.linalg.cholesky(h_damped, symmetrize_input=False)
+                ok = jnp.all(jnp.isfinite(l_mat)) & jnp.all(jnp.diag(l_mat) > 0.0)
                 return l_mat, ok
 
             if eff_retries == 0:
@@ -632,7 +596,18 @@ def _damped_cholesky_core(
 
         return jax.lax.cond(n_dead == jnp.int32(d), _all_dead, _some_active)
 
-    return jax.lax.cond(jnp.all(jnp.isfinite(h_f32)), _on_finite, _on_nonfinite)
+    valid = jnp.all(jnp.isfinite(h_f32)) & jnp.isfinite(pdamp) & (pdamp > 0)
+    return jax.lax.cond(valid, _on_finite, _on_nonfinite)
+
+
+def _symmetrize(matrix: Array) -> Array:
+    # Scaling the summands protects a large Gram diagonal, but halves
+    # near the smallest normal flush to zero. Add tiny pairs first.
+    tiny = jnp.abs(matrix) < jnp.float32(2**-125)
+    add_first = tiny | tiny.T
+    summand = jnp.where(add_first, matrix, matrix * jnp.float32(0.5))
+    total = summand + summand.T
+    return jnp.where(add_first, total * jnp.float32(0.5), total)
 
 
 def damped_cholesky(
@@ -666,8 +641,17 @@ def factor_hessian(
     max_damp_retries: int = 6,
     actorder: bool = False,
     perm: Array | None = None,
+    keep_root: bool = False,
 ) -> HessianFactor:
-    """Compute reusable upper-triangular inverse Cholesky factor ``U`` in one reversed Cholesky."""
+    """Compute the upper-triangular inverse Cholesky factor ``U`` in one reversed Cholesky.
+
+    With ``keep_root=True``, also retain the upper-triangular ``root = U⁻¹`` so a
+    solver can whiten residuals without another triangular solve. In permuted
+    coordinates ``root @ root.T`` is the damped Hessian with dead columns decoupled.
+    The default avoids storing that second square matrix for GPTQ alone.
+    """
+    if type(keep_root) is not bool:
+        raise ValueError(f"keep_root must be a bool, got {keep_root!r}")
     if type(actorder) is not bool:
         msg = f"actorder must be a bool, got {actorder!r}"
         raise ValueError(msg)
@@ -683,13 +667,14 @@ def factor_hessian(
 
     d_in = h_raw.shape[0]
     h_f32 = h_raw.astype(jnp.float32)
-    h_sym = jnp.float32(0.5) * (h_f32 + h_f32.T)
+    h_sym = _symmetrize(h_f32)
     orig_diag = jnp.diag(h_sym)
     dead_mask = jnp.isfinite(orig_diag) & (orig_diag <= jnp.float32(0.0))
 
     ident = jnp.arange(d_in, dtype=jnp.int32)
     if perm is not None:
-        perm_arr = jnp.asarray(perm)
+        # With x64 disabled, a host index of 2**32 would narrow to zero.
+        perm_arr = perm if isinstance(perm, np.ndarray) else jnp.asarray(perm)
         if (
             jnp.issubdtype(perm_arr.dtype, jnp.bool_)
             or not jnp.issubdtype(perm_arr.dtype, jnp.integer)
@@ -705,7 +690,7 @@ def factor_hessian(
             is_perm_flag = not np.array_equal(p_np, np.arange(d_in, dtype=np.int64))
         else:
             is_perm_flag = True
-        perm_i32 = perm_arr.astype(jnp.int32)
+        perm_i32 = jnp.asarray(perm_arr, dtype=jnp.int32)
         inv_perm = jnp.zeros((d_in,), dtype=jnp.int32).at[perm_i32].set(ident)
         h_perm = h_sym[perm_i32, :][:, perm_i32] if is_perm_flag else h_sym
     elif actorder:
@@ -749,6 +734,7 @@ def factor_hessian(
         dead_mask=dead_mask,
         status=status,
         is_permuted=is_perm_flag,
+        root=l_rev[::-1, ::-1] if keep_root else None,
     )
 
 
@@ -757,6 +743,7 @@ def factor_hessian(
 # ---------------------------------------------------------------------------
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class GPTQDiagnostics:
     """Device telemetry PyTree emitted when ``gptq(..., return_info=True)``."""
@@ -778,74 +765,43 @@ class GPTQDiagnostics:
         return f"GPTQDiagnostics(hessian_loss_after={after})"
 
 
-calibrate._register_simple_pytree(
-    GPTQDiagnostics,
-    (
-        "rtn_hessian_loss",
-        "hessian_loss_after",
-        "dead_columns",
-        "effective_damping",
-        "damp_retries",
-        "cholesky_converged",
-        "fell_back_to_rtn",
-        "nonfinite_input",
-        "nonfinite_output_count",
-    ),
-)
-
-
-# XLA cannot compile a ``lax.scan`` on CUDA if the slices it stacks end inside a byte, so
-# sub-byte codes leave the GPTQ kernel in these dtypes, which represent all their values.
-_BYTE_DTYPES: dict[str, str] = {
-    "int2": "int8",
-    "uint2": "uint8",
-    "int4": "int8",
-    "uint4": "uint8",
-    "float4_e2m1fn": "float8_e4m3fn",
-}
-
-
-def _to_whole_bytes(codes: Array) -> Array:
-    """Widen sub-byte codes so that every slice of them ends at a byte."""
-    return codes.astype(_BYTE_DTYPES.get(codes.dtype.name, codes.dtype))
-
-
 def _quantize_single_col(
     w_col: Array,
     s_col: Array,
     zp_col: Array | None,
     gs_scalar: Array | None,
-    fmt: formats.Format,
+    spec: QSpec,
     is_valid_col: Array,
 ) -> tuple[Array, Array, Array]:
     """Quantize one ``(d_out,)`` float32 column using Layer 1 primitives, counting pre-encode non-finites.
 
     The codes take whole bytes, because callers stack them in ``lax.scan``.
     """
+    fmt = spec.encoding.format
     if s_col.dtype == _E8M0_DTYPE:
         _is_min, s_hi, pre_mul, post_mul = numerics._decode_e8m0_scale_parts(s_col)
-        v_col = (w_col * pre_mul) / s_hi
+        v_col = _scale_input(w_col, s_hi, fmt, pre_mul=pre_mul)
     else:
         eff_s = (
             s_col.astype(jnp.float32)
             if gs_scalar is None
             else s_col.astype(jnp.float32) * gs_scalar.astype(jnp.float32)
         )
-        v_col = w_col / eff_s
+        v_col = _scale_input(w_col, eff_s, fmt)
 
     if isinstance(fmt, formats.CodebookFormat):
-        codes_col = fmt._encode_scaled(v_col, "nearest", None)
+        codes_col = fmt._encode_scaled(v_col, spec.rounding, None)
         q_f32 = fmt.decode(codes_col)
     elif zp_col is None:
-        q_f32 = fmt.quantize_elements(v_col, "nearest", None)
+        q_f32 = fmt.quantize_elements(v_col, spec.rounding, None)
         if not fmt.is_floating:
             q_f32 = _canonicalize_zero_f32(q_f32)
         codes_col = fmt.encode(q_f32)
     else:
-        zp_f32 = zp_col.astype(jnp.float32)
+        zp_f32 = formats._widen_codes(zp_col).astype(jnp.float32)
         q_shifted = _canonicalize_zero_f32(
             _hard_clip(
-                jnp.rint(v_col) + zp_f32,
+                round_to(v_col, spec.rounding) + zp_f32,
                 jnp.float32(fmt.qmin),
                 jnp.float32(fmt.qmax),
             )
@@ -856,15 +812,15 @@ def _quantize_single_col(
     if s_col.dtype == _E8M0_DTYPE:
         w_hat_col = (q_f32 * s_hi) * post_mul
     else:
-        w_hat_col = q_f32 * eff_s
+        w_hat_col = q_f32 * s_col.astype(jnp.float32)
+        if gs_scalar is not None:
+            w_hat_col = w_hat_col * gs_scalar.astype(jnp.float32)
 
     bad_elems = (
         (~jnp.isfinite(w_col)) | (~jnp.isfinite(v_col)) | (~jnp.isfinite(w_hat_col))
     )
-    nonfinite_cnt = jnp.where(
-        is_valid_col, jnp.sum(bad_elems.astype(jnp.int32)), jnp.int32(0)
-    )
-    return _to_whole_bytes(codes_col), w_hat_col, nonfinite_cnt
+    bad_rows = (is_valid_col & bad_elems).astype(jnp.int32)
+    return _to_whole_bytes(codes_col), w_hat_col, bad_rows
 
 
 def _damped_hessian_loss_from_u(
@@ -874,21 +830,32 @@ def _damped_hessian_loss_from_u(
     converged: Array,
     *,
     is_permuted: bool,
+    rhs_sharding: jax.sharding.NamedSharding | None,
 ) -> Array:
     delta_p = delta_w[:, perm] if is_permuted else delta_w
-    y = jax.scipy.linalg.solve_triangular(u_inv, delta_p.T, lower=False, trans="T")
+    solve = functools.partial(jax.scipy.linalg.solve_triangular, lower=False, trans="T")
+    if rhs_sharding is not None:
+        # Each output row is a separate right-hand side. The default SPMD
+        # lowering gathers them all on every shard before the solve.
+        solve = jax.shard_map(
+            solve,
+            mesh=rhs_sharding.mesh,
+            in_specs=(jax.sharding.PartitionSpec(), rhs_sharding.spec),
+            out_specs=rhs_sharding.spec,
+        )
+    y = solve(u_inv, delta_p.T)
     return jnp.where(converged, jnp.sum(y * y, dtype=jnp.float32), jnp.float32(jnp.nan))
 
 
 @functools.partial(
     jax.jit,
     static_argnames=(
-        "encoding",
-        "eps",
+        "spec",
         "block_size",
         "dynamic_groups",
         "is_permuted",
         "return_info",
+        "rhs_sharding",
     ),
 )
 def _gptq_2d_kernel(
@@ -901,12 +868,12 @@ def _gptq_2d_kernel(
     zp_init: Array | None,
     gs_init: Array | None,
     *,
-    encoding: Encoding,
-    eps: float,
+    spec: QSpec,
     block_size: int,
     dynamic_groups: bool,
     is_permuted: bool,
     return_info: bool,
+    rhs_sharding: jax.sharding.NamedSharding | None,
 ) -> tuple[
     Array,
     Array,
@@ -915,241 +882,135 @@ def _gptq_2d_kernel(
     GPTQDiagnostics | None,
 ]:
     d_out, d_in = weight.shape
-    fmt = encoding.format
+    encoding = spec.encoding
     inner = encoding.scales[0]
     w_f32 = weight.astype(jnp.float32)
 
     n_blocks = (d_in + block_size - 1) // block_size
     d_pad = n_blocks * block_size
     pad_cols = d_pad - d_in
-
     w_perm = w_f32[:, perm] if is_permuted else w_f32
-    if pad_cols > 0:
-        w_pad = jnp.pad(w_perm, ((0, 0), (0, pad_cols)))
+    if pad_cols:
+        w_perm = jnp.pad(w_perm, ((0, 0), (0, pad_cols)))
         u_pad = jnp.pad(u_inv, ((0, pad_cols), (0, pad_cols)))
-        u_pad = u_pad.at[d_in:, d_in:].set(jnp.eye(pad_cols, dtype=jnp.float32))
-        perm_pad = jnp.pad(perm, (0, pad_cols), constant_values=0)
     else:
-        w_pad = w_perm
         u_pad = u_inv
-        perm_pad = perm
 
-    block_starts = jnp.arange(n_blocks, dtype=jnp.int32) * jnp.int32(block_size)
-
-    if not dynamic_groups:
-        assert scale_init is not None
-        s_rows, s_cols = scale_init.shape
-        row_repeat = 1 if (s_rows == 1 or s_rows == d_out) else (d_out // s_rows)
-        col_group = d_in if s_cols == 1 else (d_in // s_cols)
-        gs_scalar = None if gs_init is None else gs_init.reshape(())
-
-        def _index_frozen_col_param(
-            param_2d: Array | None, orig_col: Array
-        ) -> Array | None:
-            if param_2d is None:
-                return None
-            c_idx = jnp.int32(0) if s_cols == 1 else (orig_col // jnp.int32(col_group))
-            col_vec = param_2d[:, c_idx]
-            if row_repeat > 1:
-                return jnp.repeat(col_vec, row_repeat, axis=0)
-            return col_vec
-
-        def _outer_step_frozen(
-            carry: tuple[Array, Array],
-            c0: Array,
-        ) -> tuple[tuple[Array, Array], Array]:
-            err_mat, nf_acc = carry
-            w_blk_init = jax.lax.dynamic_slice(w_pad, (0, c0), (d_out, block_size))
-            u_col_blk = jax.lax.dynamic_slice(u_pad, (0, c0), (d_pad, block_size))
-            pull = jax.lax.dot_general(
-                err_mat,
-                u_col_blk,
-                (((1,), (0,)), ((), ())),
-                precision=jax.lax.Precision.HIGHEST,
-            )
-            w_blk0 = w_blk_init - pull
-            u_bb = jax.lax.dynamic_slice(u_col_blk, (c0, 0), (block_size, block_size))
-            u_upper = jnp.triu(u_bb, k=1)
-            u_diag = jnp.diag(u_bb)
-            js = jnp.arange(block_size, dtype=jnp.int32)
-
-            def _inner_col(
-                inner_carry: tuple[Array, Array],
-                col_inputs: tuple[Array, Array, Array],
-            ) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
-                w_blk_cur, nf_cur = inner_carry
-                j, u_d, u_row = col_inputs
-                g_col = c0 + j
-                is_valid = g_col < jnp.int32(d_in)
-                orig_col = (
-                    perm_pad[g_col]
-                    if is_permuted
-                    else jnp.minimum(g_col, jnp.int32(d_in - 1))
-                )
-                s_col = _index_frozen_col_param(scale_init, orig_col)
-                assert s_col is not None
-                zp_col = _index_frozen_col_param(zp_init, orig_col)
-                w_j = w_blk_cur[:, j]
-                q_j, w_hat_j, nf_j = _quantize_single_col(
-                    w_j, s_col, zp_col, gs_scalar, fmt, is_valid
-                )
-                safe_d = jnp.where(
-                    is_valid & (u_d > jnp.float32(0.0)), u_d, jnp.float32(1.0)
-                )
-                err_j = jnp.where(is_valid, (w_j - w_hat_j) / safe_d, jnp.float32(0.0))
-                w_blk_next = w_blk_cur - err_j[:, None] * u_row[None, :]
-                return (w_blk_next, nf_cur + nf_j), (q_j, err_j)
-
-            (_w_end, nf_blk_end), (q_cols, err_cols) = jax.lax.scan(
-                _inner_col, (w_blk0, nf_acc), (js, u_diag, u_upper)
-            )
-            q_blk = q_cols.T
-            err_blk = err_cols.T
-            err_next = jax.lax.dynamic_update_slice(err_mat, err_blk, (0, c0))
-            return (err_next, nf_blk_end), q_blk
-
-        init_carry = (
-            jnp.zeros((d_out, d_pad), dtype=jnp.float32),
-            jnp.int32(0),
-        )
-        (_err_final, nf_total), q_blks = jax.lax.scan(
-            _outer_step_frozen, init_carry, block_starts
-        )
-        q_perm = q_blks.transpose(1, 0, 2).reshape(d_out, d_pad)[:, :d_in]
-        codes_out = q_perm[:, inv_perm] if is_permuted else q_perm
-        scale_out = scale_init
-        zp_out = zp_init
-        gs_out = gs_init
-    else:
+    if dynamic_groups:
         assert isinstance(inner.granularity, Block)
-        grp_size = inner.granularity.size
-        grps_per_blk = block_size // grp_size
-        est_spec = QSpec(encoding=encoding, range=fixed, rounding="nearest", eps=eps)
+        group_size = inner.granularity.size
+    else:
+        group_size = block_size
+    gs_scalar = None if gs_init is None else gs_init.reshape(())
 
-        def _outer_step_dynamic(
-            carry: tuple[Array, Array],
-            c0: Array,
-        ) -> tuple[tuple[Array, Array], tuple[Array, Array, Array | None]]:
-            err_mat, nf_acc = carry
-            w_blk_init = jax.lax.dynamic_slice(w_pad, (0, c0), (d_out, block_size))
-            u_col_blk = jax.lax.dynamic_slice(u_pad, (0, c0), (d_pad, block_size))
-            pull = jax.lax.dot_general(
-                err_mat,
-                u_col_blk,
-                (((1,), (0,)), ((), ())),
-                precision=jax.lax.Precision.HIGHEST,
+    def frozen_param(param: Array | None, col: Array) -> Array | None:
+        if param is None:
+            return None
+        rows, groups = param.shape
+        idx = 0 if groups == 1 else col // (d_in // groups)
+        vals = param[:, idx]
+        return vals if rows in (1, d_out) else jnp.repeat(vals, d_out // rows)
+
+    # Keep one column contiguous for the sequential update. Frozen and
+    # dynamic groups use exactly the same error feedback and code packing.
+    def solve_block(carry: tuple[Array, Array], c0: Array):
+        errors, nonfinite = carry
+        w_block = jax.lax.dynamic_slice_in_dim(w_perm, c0, block_size, axis=1).T
+        u_columns = jax.lax.dynamic_slice_in_dim(u_pad, c0, block_size, axis=1)
+        if n_blocks > 1:
+            w_block = w_block - jnp.matmul(
+                u_columns.T, errors, precision=jax.lax.Precision.HIGHEST
             )
-            w_blk0 = w_blk_init - pull
-            u_bb = jax.lax.dynamic_slice(u_col_blk, (c0, 0), (block_size, block_size))
-            u_upper = jnp.triu(u_bb, k=1)
-            u_diag = jnp.diag(u_bb)
-            g_indices = jnp.arange(grps_per_blk, dtype=jnp.int32)
+        u_block = jax.lax.dynamic_slice_in_dim(u_columns, c0, block_size, axis=0)
+        diagonal = jnp.diag(u_block)
+        upper = jnp.triu(u_block, k=1)
 
-            def _grp_step(
-                grp_carry: tuple[Array, Array],
-                g_idx: Array,
-            ) -> tuple[
-                tuple[Array, Array],
-                tuple[Array, Array, Array, Array | None],
-            ]:
-                w_blk_g, nf_g = grp_carry
-                j_base = g_idx * jnp.int32(grp_size)
-                w_sub = jax.lax.dynamic_slice_in_dim(w_blk_g, j_base, grp_size, axis=1)
-                cal = calibrate.estimate_scales(w_sub, est_spec, eps=eps)
-                s_g = cal.scale[:, 0]
-                zp_g = None if cal.zero_point is None else cal.zero_point[:, 0]
-
-                ms = jnp.arange(grp_size, dtype=jnp.int32)
-                u_d_sub = jax.lax.dynamic_slice_in_dim(u_diag, j_base, grp_size, axis=0)
-                u_r_sub = jax.lax.dynamic_slice_in_dim(
-                    u_upper, j_base, grp_size, axis=0
+        def solve_group(state: tuple[Array, Array], start: Array):
+            group_scale = group_zp = None
+            if dynamic_groups:
+                group = jax.lax.dynamic_slice_in_dim(
+                    state[0], start, group_size, axis=0
                 )
+                scales, zps, _ = calibrate._estimate_params(group.T, spec, spec.eps)
+                group_scale = scales[:, 0]
+                group_zp = None if zps is None else zps[:, 0]
 
-                def _sub_col(
-                    col_carry: tuple[Array, Array],
-                    sub_in: tuple[Array, Array, Array],
-                ) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
-                    w_cur, nf_cur = col_carry
-                    m_off, u_d, u_row = sub_in
-                    j = j_base + m_off
-                    g_col = c0 + j
-                    is_valid = g_col < jnp.int32(d_in)
-                    w_j = jax.lax.dynamic_index_in_dim(w_cur, j, axis=1, keepdims=False)
-                    q_j, w_hat_j, nf_j = _quantize_single_col(
-                        w_j, s_g, zp_g, None, fmt, is_valid
-                    )
-                    safe_d = jnp.where(
-                        is_valid & (u_d > jnp.float32(0.0)), u_d, jnp.float32(1.0)
-                    )
-                    err_j = jnp.where(
-                        is_valid, (w_j - w_hat_j) / safe_d, jnp.float32(0.0)
-                    )
-                    w_next = w_cur - err_j[:, None] * u_row[None, :]
-                    return (w_next, nf_cur + nf_j), (q_j, err_j)
-
-                (w_blk_after_g, nf_after_g), (q_sub, err_sub) = jax.lax.scan(
-                    _sub_col, (w_blk_g, nf_g), (ms, u_d_sub, u_r_sub)
+            def solve_column(current: tuple[Array, Array], j: Array):
+                block, count = current
+                col = c0 + j
+                valid = col < d_in if pad_cols else jnp.bool_(True)
+                if dynamic_groups:
+                    scale, zp = group_scale, group_zp
+                else:
+                    idx = jnp.minimum(col, d_in - 1) if pad_cols else col
+                    if is_permuted:
+                        idx = perm[idx]
+                    scale = frozen_param(scale_init, idx)
+                    zp = frozen_param(zp_init, idx)
+                assert scale is not None
+                w = block[j]
+                q, decoded, bad = _quantize_single_col(
+                    w, scale, zp, gs_scalar, spec, valid
                 )
-                zp_out_g = None if zp_g is None else _to_whole_bytes(zp_g)
-                return (w_blk_after_g, nf_after_g), (q_sub, err_sub, s_g, zp_out_g)
+                d = diagonal[j]
+                error = jnp.where(valid, (w - decoded) / jnp.where(d > 0, d, 1.0), 0.0)
+                updated = block - upper[j, :, None] * error[None, :]
+                return (updated, count + bad), (q, error)
 
-            (_w_end, nf_blk_end), (q_grps, err_grps, s_grps, zp_grps) = jax.lax.scan(
-                _grp_step, (w_blk0, nf_acc), g_indices
+            columns = start + jnp.arange(group_size, dtype=jnp.int32)
+            next_state, (codes, errs) = jax.lax.scan(solve_column, state, columns)
+            zp_bytes = None if group_zp is None else _to_whole_bytes(group_zp)
+            return next_state, (codes, errs, group_scale, zp_bytes)
+
+        initial = (w_block, nonfinite)
+        if dynamic_groups:
+            starts = jnp.arange(0, block_size, group_size, dtype=jnp.int32)
+            (_, count), (q, err, scales, zps) = jax.lax.scan(
+                solve_group, initial, starts
             )
-            q_blk = q_grps.reshape(block_size, d_out).T
-            err_blk = err_grps.reshape(block_size, d_out).T
-            s_blk = s_grps.T
-            zp_blk = None if zp_grps is None else zp_grps.T
-            err_next = jax.lax.dynamic_update_slice(err_mat, err_blk, (0, c0))
-            return (err_next, nf_blk_end), (q_blk, s_blk, zp_blk)
+        else:
+            (_, count), (q, err, scales, zps) = solve_group(initial, jnp.int32(0))
+        errors = jax.lax.dynamic_update_slice_in_dim(
+            errors, err.reshape(block_size, d_out), c0, axis=0
+        )
+        return (errors, count), (q, scales, zps)
 
-        init_carry = (
-            jnp.zeros((d_out, d_pad), dtype=jnp.float32),
-            jnp.int32(0),
-        )
-        (_err_final, nf_total), (q_blks, s_blks, zp_blks) = jax.lax.scan(
-            _outer_step_dynamic, init_carry, block_starts
-        )
-        n_real_groups = d_in // grp_size
-        codes_out = q_blks.transpose(1, 0, 2).reshape(d_out, d_pad)[:, :d_in]
-        s_rows_dyn = s_blks.shape[1]
-        scale_out = s_blks.transpose(1, 0, 2).reshape(s_rows_dyn, d_pad // grp_size)[
-            :, :n_real_groups
-        ]
-        zp_out = (
-            None
-            if zp_blks is None
-            else zp_blks.transpose(1, 0, 2).reshape(s_rows_dyn, d_pad // grp_size)[
-                :, :n_real_groups
-            ]
-        )
-        gs_out = None
+    starts = jnp.arange(0, d_pad, block_size, dtype=jnp.int32)
+    # A scalar count would force an all-reduce per column on row shards.
+    initial = (jnp.zeros_like(w_perm.T), jnp.zeros_like(w_perm[:, 0], dtype=jnp.int32))
+    (errors, bad_by_row), (codes, scales, zps) = jax.lax.scan(
+        solve_block, initial, starts
+    )
+    codes_out = codes.reshape(d_pad, d_out)[:d_in].T
+    if is_permuted:
+        codes_out = codes_out[:, inv_perm]
+    if dynamic_groups:
+        assert scales is not None
+        groups = d_in // group_size
+        # A block that also reduces axis -2 shares one grid across output rows.
+        rows = scales.shape[-1]
+        scale_out = scales.reshape(-1, rows)[:groups].T
+        zp_out = None if zps is None else zps.reshape(-1, rows)[:groups].T
+    else:
+        assert scale_init is not None
+        scale_out, zp_out = scale_init, zp_init
 
     if not return_info:
-        return codes_out, scale_out, zp_out, gs_out, None
+        return codes_out, scale_out, zp_out, gs_init, None
 
-    # Compute damped Hessian losses directly from U without storing raw H.
-    w_hat_gptq = numerics.dequantize(
-        codes_out.astype(fmt.native_dtype),
-        scale_out,
-        zp_out,
-        encoding=encoding,
-        out_dtype=jnp.float32,
-        global_scale=gs_out,
+    # In the permuted basis W - Q = E U. Since U.T @ U = inv(H),
+    # the damped loss is ||E||². Reuse the scan errors and solve only
+    # for the round-to-nearest baseline.
+    loss_after = jnp.where(
+        status.converged, jnp.sum(jnp.square(errors)), jnp.float32(jnp.nan)
     )
-    loss_after = _damped_hessian_loss_from_u(
-        w_f32 - w_hat_gptq, u_inv, perm, status.converged, is_permuted=is_permuted
-    )
-
-    rtn_spec = QSpec(encoding=encoding, range=fixed, rounding="nearest", eps=eps)
     if dynamic_groups:
-        cal_rtn = calibrate.estimate_scales(w_f32, rtn_spec, eps=eps)
-        s_rtn, zp_rtn, gs_rtn = cal_rtn.scale, cal_rtn.zero_point, cal_rtn.global_scale
+        s_rtn, zp_rtn, gs_rtn = calibrate._estimate_params(w_f32, spec, spec.eps)
     else:
-        assert scale_init is not None
         s_rtn, zp_rtn, gs_rtn = scale_init, zp_init, gs_init
+    assert s_rtn is not None
     codes_rtn, _, _, _ = numerics.quantize_raw(
-        w_f32, rtn_spec, scale=s_rtn, zero_point=zp_rtn, global_scale=gs_rtn
+        w_f32, spec, scale=s_rtn, zero_point=zp_rtn, global_scale=gs_rtn
     )
     w_hat_rtn = numerics.dequantize(
         codes_rtn,
@@ -1160,7 +1021,12 @@ def _gptq_2d_kernel(
         global_scale=gs_rtn,
     )
     loss_rtn = _damped_hessian_loss_from_u(
-        w_f32 - w_hat_rtn, u_inv, perm, status.converged, is_permuted=is_permuted
+        w_f32 - w_hat_rtn,
+        u_inv,
+        perm,
+        status.converged,
+        is_permuted=is_permuted,
+        rhs_sharding=rhs_sharding,
     )
 
     nonfinite_in = status.nonfinite_input | (~jnp.all(jnp.isfinite(w_f32)))
@@ -1174,9 +1040,9 @@ def _gptq_2d_kernel(
         cholesky_converged=status.converged,
         fell_back_to_rtn=fell_back,
         nonfinite_input=nonfinite_in,
-        nonfinite_output_count=nf_total,
+        nonfinite_output_count=jnp.sum(bad_by_row, dtype=jnp.int32),
     )
-    return codes_out, scale_out, zp_out, gs_out, diag
+    return codes_out, scale_out, zp_out, gs_init, diag
 
 
 def _axes_tuple(entry: Any) -> tuple[str, ...]:
@@ -1215,7 +1081,7 @@ def _constrain_2d_child_sharding(
         )
         else None
     )
-    return jax.lax.with_sharding_constraint(
+    return jax.device_put(
         arr,
         jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(out_p0, out_p1)),
     )
@@ -1306,10 +1172,10 @@ def gptq(
             msg = "gptq does not support stochastic rounding"
             raise ValueError(msg)
         enc = spec_or_encoding.encoding
-        eff_eps = spec_or_encoding.eps
+        spec = spec_or_encoding
     elif isinstance(spec_or_encoding, Encoding):
         enc = spec_or_encoding
-        eff_eps = 1e-7
+        spec = QSpec(enc, fixed)
     else:
         msg = f"Expected QSpec or Encoding, got {type(spec_or_encoding).__name__}"
         raise TypeError(msg)
@@ -1377,10 +1243,15 @@ def gptq(
     zp_work = zero_point
     gs_work = global_scale
 
+    rhs_sharding = None
     if sharding_plan is not None:
         mesh, p0, p1, row_mesh_size, tp_size, comp_p0, comp_row_size = sharding_plan
+        if return_info and comp_row_size > 1:
+            rhs_sharding = jax.sharding.NamedSharding(
+                mesh, jax.sharding.PartitionSpec(None, comp_p0)
+            )
         if tp_size > 1:
-            weight_work = jax.lax.with_sharding_constraint(
+            weight_work = jax.device_put(
                 weight,
                 jax.sharding.NamedSharding(
                     mesh, jax.sharding.PartitionSpec(comp_p0, None)
@@ -1397,9 +1268,7 @@ def gptq(
             if gs_work is not None and gs_work.ndim == 2:
                 gs_work = _constrain_2d_child_sharding(gs_work, mesh, None, 1, None, 1)
         rep_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-        factor = jtu.tree_map(
-            lambda leaf: jax.lax.with_sharding_constraint(leaf, rep_sharding), factor
-        )
+        factor = jax.device_put(factor, rep_sharding)
 
     if dynamic_groups:
         s_init: Array | None = None
@@ -1414,10 +1283,9 @@ def gptq(
         w_for_scale = jnp.where(
             jnp.isfinite(weight_work), weight_work, jnp.zeros_like(weight_work)
         )
-        cal_init = calibrate.estimate_scales(w_for_scale, spec_or_encoding, eps=eff_eps)
-        s_init = cal_init.scale
-        zp_init = cal_init.zero_point
-        gs_init = cal_init.global_scale
+        s_init, zp_init, gs_init = calibrate._estimate_params(
+            w_for_scale.astype(jnp.float32), spec, spec.eps
+        )
     else:
         numerics._validate_external_scales(enc, zp_work, gs_work)
         s_arr = jnp.asarray(scale_work)
@@ -1449,12 +1317,7 @@ def gptq(
             if tuple(zp_arr.shape) != tuple(layout.scale.shape):
                 msg = f"zero_point shape {tuple(zp_arr.shape)} does not match expected layout {layout.scale.shape}"
                 raise ValueError(msg)
-            expected_zp_dt = jnp.dtype(enc.format.native_dtype)
-            zp_init = (
-                zp_arr
-                if zp_arr.dtype == expected_zp_dt
-                else enc.format.encode(zp_arr.astype(jnp.float32))
-            )
+            zp_init = numerics._encode_zero_point(enc.format, zp_arr)
         else:
             zp_init = None
 
@@ -1480,12 +1343,12 @@ def gptq(
         s_init,
         zp_init,
         gs_init,
-        encoding=enc,
-        eps=eff_eps,
-        block_size=block_size,
+        spec=spec,
+        block_size=min(block_size, d_in),
         dynamic_groups=dynamic_groups,
         is_permuted=is_permuted,
         return_info=return_info,
+        rhs_sharding=rhs_sharding,
     )
     # Outside of the kernel: XLA can pack 2-bit codes wrongly on CUDA if it fuses this
     # conversion with the computation of the losses.
@@ -1632,18 +1495,22 @@ def unfold_qarray_nd(
         raise ValueError(msg)
 
     norm_out = out_axis if out_axis >= 0 else ndim + out_axis
-    _adapt_encoding_to_2d(orig_encoding, orig_shape, norm_out)
+    expected = _adapt_encoding_to_2d(orig_encoding, orig_shape, norm_out)
+    if qarray.encoding != expected:
+        raise ValueError(
+            "Folded QArray encoding does not match orig_encoding and out_axis"
+        )
     orig_layout = orig_encoding.layout(orig_shape, qarray.compute_dtype, packed=False)
 
-    was_packed = qarray.packed
-    unpacked = qarray.unpack() if was_packed else qarray
     d_out = orig_shape[norm_out]
     in_dims = tuple(orig_shape[i] for i in range(ndim) if i != norm_out)
     d_in = math.prod(in_dims)
-    if unpacked.logical_shape != (d_out, d_in):
-        msg = f"Folded QArray logical_shape {unpacked.logical_shape} does not match expected ({d_out}, {d_in})"
+    if qarray.logical_shape != (d_out, d_in):
+        msg = f"Folded QArray logical_shape {qarray.logical_shape} does not match expected ({d_out}, {d_in})"
         raise ValueError(msg)
 
+    was_packed = qarray.packed
+    unpacked = qarray.unpack() if was_packed else qarray
     moved_val_shape = (d_out, *in_dims)
     vals_nd = jnp.moveaxis(unpacked.values.reshape(moved_val_shape), 0, norm_out)
 
@@ -1745,6 +1612,7 @@ def gptq_conv(
 # ---------------------------------------------------------------------------
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class GridBrackets:
     """Lower/upper quantization grid neighbor container for soft-rounding loops."""
@@ -1758,65 +1626,12 @@ class GridBrackets:
     scale: Any
     zero_point: Any
     global_scale: Any
-    encoding: Encoding
+    encoding: Encoding = field(metadata={"static": True})
 
     def __repr__(self) -> str:
         fmt_name = _safe_getattr(_safe_getattr(self.encoding, "format", None), "name")
         sh = _safe_getattr(self.x_lo, "shape")
         return f"GridBrackets(format={fmt_name!r}, shape={sh})"
-
-
-def _gb_flatten_with_keys(
-    node: GridBrackets,
-) -> tuple[list[tuple[jtu.GetAttrKey, Any]], tuple[Encoding]]:
-    children: list[tuple[jtu.GetAttrKey, Any]] = [
-        (jtu.GetAttrKey("x_lo"), node.x_lo),
-        (jtu.GetAttrKey("x_hi"), node.x_hi),
-        (jtu.GetAttrKey("q_lo"), node.q_lo),
-        (jtu.GetAttrKey("q_hi"), node.q_hi),
-        (jtu.GetAttrKey("scale"), node.scale),
-    ]
-    if not node.encoding.scales[0].symmetric:
-        children.append((jtu.GetAttrKey("zero_point"), node.zero_point))
-    if len(node.encoding.scales) == 2:
-        children.append((jtu.GetAttrKey("global_scale"), node.global_scale))
-    return children, (node.encoding,)
-
-
-def _gb_flatten(node: GridBrackets) -> tuple[list[Any], tuple[Encoding]]:
-    children = [node.x_lo, node.x_hi, node.q_lo, node.q_hi, node.scale]
-    if not node.encoding.scales[0].symmetric:
-        children.append(node.zero_point)
-    if len(node.encoding.scales) == 2:
-        children.append(node.global_scale)
-    return children, (node.encoding,)
-
-
-def _gb_unflatten(aux: tuple[Encoding], children: Any) -> GridBrackets:
-    (encoding,) = aux
-    it = iter(children)
-    x_lo = next(it)
-    x_hi = next(it)
-    q_lo = next(it)
-    q_hi = next(it)
-    scale = next(it)
-    zero_point = None if encoding.scales[0].symmetric else next(it)
-    global_scale = None if len(encoding.scales) < 2 else next(it)
-    return GridBrackets(
-        x_lo=x_lo,
-        x_hi=x_hi,
-        q_lo=q_lo,
-        q_hi=q_hi,
-        scale=scale,
-        zero_point=zero_point,
-        global_scale=global_scale,
-        encoding=encoding,
-    )
-
-
-jtu.register_pytree_with_keys(
-    GridBrackets, _gb_flatten_with_keys, _gb_unflatten, _gb_flatten
-)
 
 
 def grid_brackets(
@@ -1864,11 +1679,7 @@ def grid_brackets(
         zp_arr = (
             None
             if zero_point is None
-            else (
-                jnp.asarray(zero_point)
-                if jnp.asarray(zero_point).dtype == jnp.dtype(enc.format.native_dtype)
-                else enc.format.encode(jnp.asarray(zero_point, dtype=jnp.float32))
-            )
+            else numerics._encode_zero_point(enc.format, jnp.asarray(zero_point))
         )
         if global_scale is not None:
             gs_arr = jnp.asarray(global_scale)
@@ -1893,11 +1704,16 @@ def grid_brackets(
 
     if s_arr.dtype == _E8M0_DTYPE:
         _is_min, s_hi, pre_mul, _post_mul = numerics._decode_e8m0_scale_parts(s_arr)
-        v = (x_view * pre_mul.reshape(s_view_shape)) / s_hi.reshape(s_view_shape)
+        v = _scale_input(
+            x_view,
+            s_hi.reshape(s_view_shape),
+            enc.format,
+            pre_mul=pre_mul.reshape(s_view_shape),
+        )
     else:
         assert scale_view is not None
         eff_scale = scale_view if gs_view is None else scale_view * gs_view
-        v = x_view / eff_scale
+        v = _scale_input(x_view, eff_scale, enc.format)
 
     fmt = enc.format
     if isinstance(fmt, formats.IntFormat):
@@ -2041,6 +1857,24 @@ def _validate_grid_brackets(
     return brackets.x_lo.astype(jnp.float32), brackets.x_hi.astype(jnp.float32)
 
 
+def rectified_sigmoid(
+    v_param: Array,
+    *,
+    gamma: float = -0.1,
+    zeta: float = 1.1,
+) -> Array:
+    """Return AdaRound's FP32 fraction h(V) for interpolation and regularization."""
+    _check_real_floating(v_param, name="v_param")
+    _validate_rectified_sigmoid_params(gamma, zeta)
+    return jnp.clip(
+        jax.nn.sigmoid(v_param.astype(jnp.float32))
+        * jnp.float32(float(zeta) - float(gamma))
+        + jnp.float32(gamma),
+        jnp.float32(0.0),
+        jnp.float32(1.0),
+    )
+
+
 def soft_round(
     v_param: Array,
     brackets: GridBrackets,
@@ -2049,19 +1883,8 @@ def soft_round(
     zeta: float = 1.1,
 ) -> Array:
     """Rectified-sigmoid soft interpolation ``x_lo + h(V) * (x_hi - x_lo)`` (Nagel et al., ICML 2020, Eq. 23)."""
-    _check_real_floating(v_param, name="v_param")
-    _validate_rectified_sigmoid_params(gamma, zeta)
-    v_f32 = v_param.astype(jnp.float32)
-    x_lo, x_hi = _validate_grid_brackets(
-        brackets, tuple(v_f32.shape), input_name="v_param"
-    )
-
-    h = jnp.clip(
-        jax.nn.sigmoid(v_f32) * jnp.float32(float(zeta) - float(gamma))
-        + jnp.float32(gamma),
-        jnp.float32(0.0),
-        jnp.float32(1.0),
-    )
+    h = rectified_sigmoid(v_param, gamma=gamma, zeta=zeta)
+    x_lo, x_hi = _validate_grid_brackets(brackets, tuple(h.shape), input_name="v_param")
     eq = (x_hi == x_lo) | (~jnp.isfinite(x_lo)) | (~jnp.isfinite(x_hi))
     lo_safe = jnp.where(eq, jnp.float32(0.0), x_lo)
     hi_safe = jnp.where(eq, jnp.float32(0.0), x_hi)
@@ -2132,6 +1955,8 @@ def asymmetric_weight_target(
 
     is_perm = _validate_hessian_factor(h_tilde_factor, d_in)
     w_f32 = weight.astype(jnp.float32)
+    if alpha == 0:
+        return w_f32
     g_f32 = cross_cov.astype(jnp.float32)
     u = jnp.asarray(h_tilde_factor.u_inv, dtype=jnp.float32)
     wg = jnp.matmul(w_f32, g_f32.T, precision=jax.lax.Precision.HIGHEST)
@@ -2152,35 +1977,21 @@ def asymmetric_weight_target(
 
 
 def _moreau_l1_ball_rows(z: Array, tau: Array) -> tuple[Array, Array]:
-    """Return ``(collapse_to_zero, l1_ball_projection)`` for row-wise ``prox_{tau ||.||_inf}``.
+    """Project rows onto the L1 ball for the Moreau step in MagR.
 
-    Computes telescoping non-negative water-filling volumes
-    ``W_k = sum_{j < k} (j + 1) * (u_j - u_{j+1})`` so tied maxima have ``W_k == 0``
-    and small ``tau < 0.5 * ulp(u_0)`` suffers zero float32 cancellation against ``cumsum(u)``.
+    For descending magnitudes u and peak m, subtract the threshold
+    m - min_k (tau + sum_{i<=k}(m - u_i)) / k. Centering at m preserves
+    a sub-ULP radius even when several coordinates tie for the maximum.
     """
-    d_out, d_in = z.shape
-    abs_z = jnp.abs(z)
-    u = jnp.sort(abs_z, axis=-1)[:, ::-1]
-    row_l1 = jnp.sum(u, axis=-1)
-    if d_in == 1:
-        water = jnp.zeros_like(u)
-    else:
-        steps = (u[:, :-1] - u[:, 1:]) * jnp.arange(1, d_in, dtype=jnp.float32)[None, :]
-        water = jnp.concatenate(
-            [jnp.zeros((d_out, 1), dtype=jnp.float32), jnp.cumsum(steps, axis=-1)],
-            axis=-1,
-        )
-    idx_i32 = jnp.arange(d_in, dtype=jnp.int32)[None, :]
-    rho_idx = jnp.max(jnp.where(water < tau, idx_i32, jnp.int32(0)), axis=-1)
-    u_rho = jnp.take_along_axis(u, rho_idx[:, None], axis=-1)[:, 0]
-    w_rho = jnp.take_along_axis(water, rho_idx[:, None], axis=-1)[:, 0]
-    rem = (tau - w_rho) / (rho_idx.astype(jnp.float32) + jnp.float32(1.0))
-    proj_mag = jnp.clip(
-        (abs_z - u_rho[:, None]) + rem[:, None], jnp.float32(0.0), abs_z
-    )
-    collapse = row_l1 <= tau
-    proj = jnp.where(collapse[:, None], z, jnp.sign(z) * proj_mag)
-    return collapse, proj
+    magnitudes = jnp.abs(z)
+    ordered = jnp.sort(magnitudes, axis=-1, descending=True, stable=False)
+    peak = ordered[:, :1]
+    k = jnp.arange(1, z.shape[1] + 1, dtype=jnp.float32)
+    gaps = jnp.cumsum(peak - ordered, axis=-1)
+    radius = jnp.min((tau + gaps) / k, axis=-1, keepdims=True)
+    projected = jnp.clip(radius - (peak - magnitudes), 0.0, magnitudes)
+    collapse = jnp.sum(ordered, axis=-1) <= tau
+    return collapse, jnp.where(collapse[:, None], z, jnp.sign(z) * projected)
 
 
 @functools.partial(jax.jit, static_argnames=("num_iters",))
@@ -2200,8 +2011,13 @@ def _magr_kernel(
 
     def _solve() -> Array:
         idx = jnp.arange(d_in, dtype=jnp.int32)
-        h_sym = jnp.float32(0.5) * (h_f32 + h_f32.T)
-        h_reg = h_sym.at[idx, idx].add(ridge_f32)
+        # Change units for the whole objective before iterating. A power
+        # iteration on the raw Gram can overflow when squaring H @ v.
+        peak = jnp.maximum(jnp.max(jnp.abs(h_f32)), ridge_f32)
+        divisor = calibrate._normalizer(peak)
+        scaled = h_f32 / divisor
+        h_reg = (scaled + scaled.T) * 0.5
+        h_reg = h_reg.at[idx, idx].add(ridge_f32 / divisor)
 
         # Non-uniform deterministic unit seed avoids constant-vector nullspaces (e.g. centered features
         # where H @ 1 = 0), paired with ||H_reg v||_2 and max(diag(H_reg)) lower bounds.
@@ -2219,17 +2035,11 @@ def _magr_kernel(
 
         v_top = jax.lax.fori_loop(0, 15, _power_step, v0)
         hv_top = jnp.matmul(h_reg, v_top, precision=jax.lax.Precision.HIGHEST)
-        rayleigh = jnp.sum(v_top * hv_top, dtype=jnp.float32)
-        hv_norm = jnp.linalg.norm(hv_top)
-        spectral_est = jnp.where(
-            jnp.isfinite(hv_norm), jnp.maximum(rayleigh, hv_norm), rayleigh
-        )
-        lam_max = jnp.maximum(
-            jnp.maximum(spectral_est, jnp.max(jnp.diag(h_reg))),
-            jnp.float32(1e-8),
-        )
-        eta = jnp.float32(0.95) / lam_max
-        tau = eta * alpha_f32
+        lam_max = jnp.maximum(jnp.linalg.norm(hv_top), jnp.max(jnp.diag(h_reg)))
+        eta = jnp.float32(0.95) / jnp.where(lam_max > 0, lam_max, 1)
+        penalty = alpha_f32 / divisor
+        # A zero Gram with a positive penalty has the exact minimizer zero.
+        tau = jnp.where(peak > 0, eta * penalty, jnp.finfo(jnp.float32).max)
 
         # Iterate on displacement dw = W_t - W_0 so sub-ULP proximal steps accumulate at full FP32 precision.
         def _prox_step(_t: Array, dw: Array) -> Array:
@@ -2239,13 +2049,18 @@ def _magr_kernel(
             return jnp.where(collapse[:, None], -w0, d_step - proj)
 
         dw_final = jax.lax.fori_loop(0, num_iters, _prox_step, jnp.zeros_like(w0))
-        return w0 + dw_final
+        # A power estimate is not a certified upper bound. Keep only
+        # proposals that do not increase the row objective.
+        result = w0 + dw_final
+        reduction = jnp.max(jnp.abs(w0), axis=1) - jnp.max(jnp.abs(result), axis=1)
+        projected = jnp.matmul(dw_final, h_reg, precision=jax.lax.Precision.HIGHEST)
+        cost = 0.5 * jnp.sum(projected * dw_final, axis=1)
+        return jnp.where((cost <= penalty * reduction)[:, None], result, w0)
 
     w_solved = jax.lax.cond(inputs_ok, _solve, lambda: w0)
     w_cast = w_solved.astype(orig_dtype)
-    valid_out = (
-        inputs_ok & jnp.all(jnp.isfinite(w_solved)) & jnp.all(jnp.isfinite(w_cast))
-    )
+    # Reduce both checks together so each shard only sends one output validity bit.
+    valid_out = inputs_ok & jnp.all(jnp.isfinite(w_solved) & jnp.isfinite(w_cast))
     return jnp.where(valid_out, w_cast, weight)
 
 
@@ -2257,7 +2072,13 @@ def magr(
     num_iters: int = 200,
     ridge: float = 1e-4,
 ) -> Array:
-    """Provisional single-leaf L-infinity weight-magnitude preprocessor (Zhang et al., NeurIPS 2024)."""
+    """Apply row-wise MagR proximal updates (Zhang et al., NeurIPS 2024).
+
+    Each row minimizes a quadratic reconstruction cost under the supplied
+    Hessian plus a diagonal ridge, with an L-infinity penalty of strength
+    ``alpha``. Multiply all three by the same factor when changing units.
+    The fixed iteration budget gives an approximate solution.
+    """
     _check_real_floating(weight, name="weight")
     if weight.ndim != 2 or weight.shape[0] == 0 or weight.shape[1] == 0:
         msg = f"magr requires a non-empty 2D (d_out, d_in) weight matrix, got shape {tuple(weight.shape)}"
@@ -2299,13 +2120,13 @@ def magr(
     if sharding_plan is not None:
         mesh, p0, p1, row_mesh_size, tp_size, comp_p0, _comp_row_size = sharding_plan
         if tp_size > 1:
-            w_work = jax.lax.with_sharding_constraint(
+            w_work = jax.device_put(
                 w_arr,
                 jax.sharding.NamedSharding(
                     mesh, jax.sharding.PartitionSpec(comp_p0, None)
                 ),
             )
-        h_work = jax.lax.with_sharding_constraint(
+        h_work = jax.device_put(
             h_arr,
             jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
         )
@@ -3029,6 +2850,7 @@ __all__ = [
     "grid_brackets",
     "magr",
     "quantize_plan",
+    "rectified_sigmoid",
     "soft_round",
     "soft_round_init",
     "unfold_qarray_nd",

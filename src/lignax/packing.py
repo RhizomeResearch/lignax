@@ -17,12 +17,15 @@ from lignax.formats import (
     CodebookFormat,
     Format,
     IntFormat,
+    _widen_codes,
     compute_pad_last,
     lanes_per_byte,
 )
 
 if TYPE_CHECKING:
     from jax import Array
+
+    from lignax.spec import EncodingLayout
 
 _MAX_NPY_HEADER_LEN = 65536
 
@@ -159,9 +162,74 @@ def validate_codes_host(codes: np.ndarray, fmt: Format) -> None:
         return
 
 
-def pack_values_host(values: np.ndarray, fmt: Format) -> tuple[np.ndarray, bool, int]:
+_BYTE_DTYPES: dict[str, str] = {
+    "int2": "int8",
+    "uint2": "uint8",
+    "int4": "int8",
+    "uint4": "uint8",
+    "float4_e2m1fn": "float8_e4m3fn",
+}
+
+
+def _whole_byte_dtype(dtype: np.dtype[Any]) -> np.dtype[Any]:
+    return jnp.dtype(_BYTE_DTYPES.get(dtype.name, dtype.name))
+
+
+def _to_whole_bytes(codes: Array) -> Array:
+    """CUDA scans require byte-aligned slices for GPTQ and saved GEMM operands."""
+    return _widen_codes(codes).astype(_whole_byte_dtype(codes.dtype))
+
+
+def _unpacked_shape(
+    shape: tuple[int, ...],
+    fmt: Format,
+    pad_last: int,
+    tail: tuple[int, ...],
+    *,
+    row_ndim: int,
+) -> tuple[int, ...]:
+    lanes = lanes_per_byte(fmt.bits)
+    if not shape:
+        raise ValueError("packed=True is not valid for 0D scalar QArray")
+    if type(pad_last) is not int or not (0 <= pad_last < lanes):
+        raise ValueError(
+            f"pad_last must satisfy 0 <= pad_last < {lanes}, got {pad_last}"
+        )
+    width = shape[-1] * lanes - pad_last
+    if width < 0:
+        raise ValueError(f"Invalid packed shape {shape} with pad_last={pad_last}")
+    if row_ndim == 1 and tail == ():
+        return (*shape[:-1], width)
+    if (
+        type(tail) is not tuple
+        or row_ndim == 1
+        or len(tail) != row_ndim
+        or any(type(d) is not int or d <= 0 for d in tail)
+        or math.prod(tail) != width
+    ):
+        raise ValueError(
+            f"Invalid unpacked_tail_shape={tail!r} for packed width {width}"
+        )
+    return (*shape[:-1], *tail)
+
+
+def _host_logical_shape(layout: EncodingLayout, fmt: Format) -> tuple[int, ...]:
+    if not layout.packed:
+        return layout.values.shape
+    if fmt.bits > 4:
+        raise ValueError("Invalid packed layout")
+    tail = layout.unpacked_tail_shape
+    return _unpacked_shape(
+        layout.values.shape, fmt, layout.pad_last, tail, row_ndim=len(tail) or 1
+    )
+
+
+def pack_values_host(
+    values: np.ndarray, fmt: Format, *, layout: EncodingLayout | None = None
+) -> tuple[np.ndarray, bool, int]:
     """Pack sub-byte native ml_dtypes codes into last-axis LSB-first uint8 lanes in pure NumPy.
 
+    Pass the target packed ``layout`` to flatten a multi-axis row before encoding.
     Formats with ``bits >= 5`` and 0D scalars are no-ops returning ``(values, False, 0)``.
     """
     if not isinstance(values, np.ndarray):
@@ -171,6 +239,14 @@ def pack_values_host(values: np.ndarray, fmt: Format) -> tuple[np.ndarray, bool,
     if values.dtype != expected_dt:
         msg = f"pack_values_host expected values.dtype={expected_dt} for format {fmt.name!r}, got {values.dtype}"
         raise ValueError(msg)
+    if layout is not None:
+        if layout.packed != (
+            fmt.bits <= 4 and values.ndim > 0
+        ) or values.shape != _host_logical_shape(layout, fmt):
+            raise ValueError("Values shape or packing does not match target layout")
+        tail = layout.unpacked_tail_shape
+        if tail:
+            values = values.reshape((*layout.values.shape[:-1], math.prod(tail)))
     if fmt.bits >= 5 or values.ndim == 0:
         return values, False, 0
     if fmt.native_dtype not in _SUBBYTE_HOST_DTYPES:
@@ -208,14 +284,12 @@ def pack_values_host(values: np.ndarray, fmt: Format) -> tuple[np.ndarray, bool,
     return packed, True, pad_last
 
 
-def unpack_values_host(
+def _check_packed_host(
     packed_values: np.ndarray,
     fmt: Format,
     pad_last: int,
-    *,
-    align_bytes: int = 64,
-) -> np.ndarray:
-    """Unpack last-axis LSB-first uint8 lanes into an aligned pure-NumPy ml_dtypes array."""
+    layout: EncodingLayout | None,
+) -> None:
     if not isinstance(packed_values, np.ndarray):
         msg = f"unpack_values_host requires a numpy.ndarray, got {type(packed_values).__name__}"
         raise TypeError(msg)
@@ -238,6 +312,80 @@ def unpack_values_host(
     if packed_values.ndim == 0:
         msg = "Cannot unpack a 0D array"
         raise ValueError(msg)
+    flat_last = packed_values.shape[-1] * lanes
+    if pad_last > flat_last:
+        msg = f"pad_last ({pad_last}) exceeds unpacked lane count ({flat_last})"
+        raise ValueError(msg)
+
+    if layout is not None:
+        if (
+            not layout.packed
+            or layout.pad_last != pad_last
+            or packed_values.shape != layout.values.shape
+        ):
+            raise ValueError("Packed values shape or padding does not match layout")
+        _host_logical_shape(layout, fmt)
+    if pad_last > 0 and packed_values.size > 0:
+        pad_mask = np.uint8(0xFF & (0xFF << ((lanes - pad_last) * (8 // lanes))))
+        with np.nditer(
+            packed_values[..., -1],
+            flags=["external_loop", "buffered"],
+            buffersize=_VALIDATE_CHUNK_SIZE,
+        ) as chunks:
+            while not chunks.finished:
+                if np.any(chunks[0] & pad_mask):
+                    raise ValueError(
+                        f"Non-zero trailing padding bits detected in packed_values for format {fmt.name!r} (pad_last={pad_last})"
+                    )
+                chunks.iternext()
+
+
+def validate_packed_values_host(
+    packed_values: np.ndarray,
+    fmt: Format,
+    pad_last: int,
+    *,
+    layout: EncodingLayout | None = None,
+) -> None:
+    """Validate packed rows without materializing the unpacked tensor.
+
+    Pass the expected packed layout to reject truncated or mis-shaped buffers.
+    Padding is checked per row independently of the 64 KiB validation chunks.
+    """
+    _check_packed_host(packed_values, fmt, pad_last, layout)
+    lanes = lanes_per_byte(fmt.bits)
+    width = 8 // lanes
+    if packed_values.size == 0:
+        return
+    if isinstance(fmt, IntFormat):
+        if fmt.bits == width and not fmt.narrow:
+            return
+    elif not isinstance(fmt, CodebookFormat) or len(fmt.levels) == 1 << width:
+        return
+    mask = np.uint8((1 << width) - 1)
+    dtype = _SUBBYTE_HOST_DTYPES[fmt.native_dtype]
+    with np.nditer(
+        packed_values,
+        flags=["external_loop", "buffered"],
+        buffersize=_VALIDATE_CHUNK_SIZE,
+    ) as chunks:
+        while not chunks.finished:
+            for k in range(lanes):
+                codes = (chunks[0] >> np.uint8(k * width)) & mask
+                validate_codes_host(codes.view(dtype), fmt)
+            chunks.iternext()
+
+
+def unpack_values_host(
+    packed_values: np.ndarray,
+    fmt: Format,
+    pad_last: int,
+    *,
+    align_bytes: int = 64,
+    layout: EncodingLayout | None = None,
+) -> np.ndarray:
+    """Unpack LSB-first lanes, restoring the logical tail from the supplied packed layout."""
+    _check_packed_host(packed_values, fmt, pad_last, layout)
     if (
         type(align_bytes) is not int
         or align_bytes < 1
@@ -246,23 +394,11 @@ def unpack_values_host(
         msg = f"align_bytes must be a positive power-of-two int, got {align_bytes!r}"
         raise ValueError(msg)
 
+    lanes = lanes_per_byte(fmt.bits)
     flat_last = packed_values.shape[-1] * lanes
-    if pad_last > flat_last:
-        msg = f"pad_last ({pad_last}) exceeds unpacked lane count ({flat_last})"
-        raise ValueError(msg)
-
     w = 8 // lanes
     lane_mask = np.uint8((1 << w) - 1)
     valid_lanes = lanes - pad_last
-    if pad_last > 0 and packed_values.size > 0:
-        pad_mask = np.uint8(0xFF & ~((1 << (valid_lanes * w)) - 1))
-        if bool(np.any(packed_values[..., -1] & pad_mask)):
-            msg = (
-                f"Non-zero trailing padding bits detected in packed_values for "
-                f"format {fmt.name!r} (pad_last={pad_last})"
-            )
-            raise ValueError(msg)
-
     out_shape = (*packed_values.shape[:-1], flat_last - pad_last)
     out_u8 = _empty_aligned_u8(out_shape, align_bytes)
     if packed_values.size > 0:
@@ -277,7 +413,7 @@ def unpack_values_host(
 
     out = out_u8.view(_SUBBYTE_HOST_DTYPES[fmt.native_dtype])
     validate_codes_host(out, fmt)
-    return out
+    return out if layout is None else out.reshape(_host_logical_shape(layout, fmt))
 
 
 def pack_values(values: Array, fmt: Format) -> tuple[Array, bool, int]:
@@ -294,14 +430,17 @@ def pack_values(values: Array, fmt: Format) -> tuple[Array, bool, int]:
         raise ValueError(msg)
 
     lanes = lanes_per_byte(fmt.bits)
-    w = 8 // lanes
-    lane_mask = (1 << w) - 1
     pad_last = compute_pad_last(values.shape[-1], fmt.bits)
+    return _pack_lanes(values, lanes, pad_last), True, pad_last
 
-    if fmt.native_dtype == "float4_e2m1fn":
+
+@jax.jit(static_argnames=("lanes", "pad_last"), inline=True)
+def _pack_lanes(values: Array, lanes: int, pad_last: int) -> Array:
+    lane_mask = (1 << (8 // lanes)) - 1
+    if values.dtype == jnp.float4_e2m1fn:
         u = jax.lax.bitcast_convert_type(values, jnp.uint4).astype(jnp.uint8)
     else:
-        u = (values.astype(jnp.int32) & jnp.int32(lane_mask)).astype(jnp.uint8)
+        u = _widen_codes(values).astype(jnp.uint8) & jnp.uint8(lane_mask)
 
     if pad_last > 0:
         pad_width = (*(((0, 0),) * (u.ndim - 1)), (0, pad_last))
@@ -317,11 +456,20 @@ def pack_values(values: Array, fmt: Format) -> tuple[Array, bool, int]:
             | (grouped[..., 2] << jnp.uint8(4))
             | (grouped[..., 3] << jnp.uint8(6))
         )
-    return packed, True, pad_last
+    return packed
 
 
+@jax.jit(static_argnames=("fmt", "pad_last"), inline=True)
 def unpack_values(packed_values: Array, fmt: Format, pad_last: int) -> Array:
     """Unpack last-axis LSB-first uint8 lanes back to native ml_dtypes codes."""
+    return _unpack_for_decode(packed_values, fmt, pad_last).astype(
+        jnp.dtype(fmt.native_dtype)
+    )
+
+
+@jax.jit(static_argnames=("fmt", "pad_last"), inline=True)
+def _unpack_for_decode(packed_values: Array, fmt: Format, pad_last: int) -> Array:
+    """Keep two-bit integer lanes in bytes to avoid materializing a widened buffer on CUDA."""
     if fmt.bits >= 5:
         msg = f"Cannot unpack format {fmt.name!r} with bits={fmt.bits} >= 5"
         raise ValueError(msg)
@@ -338,16 +486,10 @@ def unpack_values(packed_values: Array, fmt: Format, pad_last: int) -> Array:
 
     w = 8 // lanes
     lane_mask = jnp.uint8((1 << w) - 1)
-    if lanes == 2:
-        lanes_u8 = jnp.stack(
-            [packed_values & lane_mask, (packed_values >> jnp.uint8(4)) & lane_mask],
-            axis=-1,
-        )
-    else:
-        lanes_u8 = jnp.stack(
-            [(packed_values >> jnp.uint8(2 * k)) & lane_mask for k in range(4)],
-            axis=-1,
-        )
+    # Extract all lanes together. Stacking separate slices lets GPU XLA
+    # propagate sub-byte layouts through a uint8 reshape during autodiff.
+    shifts = jnp.arange(lanes, dtype=jnp.uint8) * jnp.uint8(w)
+    lanes_u8 = (packed_values[..., None] >> shifts) & lane_mask
 
     flat_last = packed_values.shape[-1] * lanes
     if pad_last > flat_last:
@@ -361,11 +503,14 @@ def unpack_values(packed_values: Array, fmt: Format, pad_last: int) -> Array:
         return jax.lax.bitcast_convert_type(
             unpacked_u8.astype(jnp.uint4), jnp.float4_e2m1fn
         )
-    if isinstance(fmt, IntFormat) and fmt.signed:
-        sign_bit = jnp.int32(1 << (w - 1))
-        signed_i32 = (unpacked_u8.astype(jnp.int32) ^ sign_bit) - sign_bit
-        return signed_i32.astype(jnp.dtype(fmt.native_dtype))
-    return unpacked_u8.astype(jnp.dtype(fmt.native_dtype))
+    codes = unpacked_u8
+    if isinstance(fmt, IntFormat):
+        if fmt.signed:
+            sign_bit = jnp.int8(1 << (w - 1))
+            codes = (codes.astype(jnp.int8) ^ sign_bit) - sign_bit
+        if fmt.bits == 2:
+            return codes
+    return codes.astype(jnp.dtype(fmt.native_dtype))
 
 
 def _read_exact(f: BinaryIO, n: int) -> bytes:
@@ -554,4 +699,5 @@ __all__ = [
     "unpack_values",
     "unpack_values_host",
     "validate_codes_host",
+    "validate_packed_values_host",
 ]

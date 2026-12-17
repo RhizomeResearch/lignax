@@ -21,6 +21,7 @@ from lignax.formats import (
     compute_pad_last,
     lanes_per_byte,
 )
+from lignax.packing import _to_whole_bytes
 from lignax.spec import Encoding, ScaleLevel, Tensor
 
 
@@ -212,6 +213,13 @@ class TestFloatFormatOracleConformance:
         assert enc_fp4.dtype == jnp.dtype("float4_e2m1fn")
         _assert_f32_bitwise_equal(fp4.decode(enc_fp4), expected_fp4_enc)
 
+        for fmt, values, expected in (
+            (fp4, vals_fp4, expected_fp4_enc),
+            (e4m3, vals, expected_e4m3),
+            (e5m2, vals_e5, expected_e5),
+        ):
+            _assert_f32_bitwise_equal(fmt.decode(jax.jit(fmt.encode)(values)), expected)
+
     def test_floor_and_unbiased_stochastic_subnormal_and_normal(self) -> None:
         fp4 = formats.get("fp4_e2m1fn")
         assert isinstance(fp4, FloatFormat)
@@ -319,6 +327,64 @@ class TestIntFormatAndRegistry:
             np.asarray(i4n.decode(encoded)), np.array([0.0, -7.0, 7.0, -7.0, 7.0, 0.0])
         )
 
+    @pytest.mark.parametrize("name", ["int2", "uint2"])
+    def test_two_bit_casts_can_share_a_program_with_reductions(self, name: str) -> None:
+        # Fusing either side of the cast with a reduction has corrupted CUDA
+        # input and output buffers on small matrices.
+        fmt = formats.get(name)
+        x = np.random.default_rng(42).standard_normal((12, 8), dtype=np.float32) * 1.5
+        expected = np.clip(np.rint(x), fmt.qmin, fmt.qmax)
+        codes, total = jax.jit(lambda a: (fmt.encode(jnp.rint(a)), jnp.sum(a)))(
+            jnp.asarray(x)
+        )
+        np.testing.assert_array_equal(np.asarray(codes, np.int8), expected)
+        np.testing.assert_allclose(total, x.sum(), atol=1e-5)
+        decoded_sum = jax.jit(lambda c: jnp.sum(fmt.decode(c)))(codes)
+        assert float(decoded_sum) == expected.sum()
+
+        # A channel scale and a boolean reduction exercise a different
+        # CUDA kernel from summing the decoded values directly.
+        @jax.jit
+        def finite(codes, scale):
+            return jnp.all(jnp.isfinite(fmt.decode(codes) * scale))
+
+        matrix = jnp.tile(codes[:8], (2, 8))
+        scale = jnp.ones((16, 1), dtype=jnp.float32)
+        assert finite(matrix, scale)
+        assert not finite(matrix, scale.at[-1, 0].set(jnp.inf))
+
+    @pytest.mark.parametrize(
+        ("width", "whole_bytes"),
+        [(3, False), (7, True), (16, False), (64, False)],
+    )
+    def test_fused_matrix_vector_products_read_both_signed_nibbles(
+        self, width, whole_bytes
+    ):
+        fmt = formats.get("int4")
+        rng = np.random.default_rng(16)
+        weights = rng.integers(-8, 8, (2, width, width), dtype=np.int8)
+        scales = rng.choice([0.5, 1.0], (2, width, 1)).astype(np.float32)
+        row = rng.integers(-1, 2, (1, width)).astype(np.float32)
+        target = rng.integers(-2, 3, (1, width)).astype(np.float32)
+
+        def decode(codes):
+            if whole_bytes:
+                return _to_whole_bytes(codes).astype(jnp.float32)
+            return fmt.decode(codes)
+
+        @jax.jit
+        def loss(a, b, sa, sb, x, y):
+            hidden = x @ (decode(a) * sa).T
+            prediction = hidden @ (decode(b) * sb).T
+            return jnp.square(prediction - y).mean()
+
+        first, second = weights * scales
+        expected = np.square(row @ first.T @ second.T - target).mean()
+        actual = loss(
+            *(jnp.asarray(w, jnp.int4) for w in weights), *scales, row, target
+        )
+        np.testing.assert_allclose(actual, expected, rtol=2e-6)
+
     def test_from_native_dtype_disambiguation(self) -> None:
         assert formats.from_native_dtype("int8") == formats.get("int8")
         assert formats.from_native_dtype(
@@ -387,6 +453,21 @@ class TestIntFormatAndRegistry:
             np.asarray(codes, dtype=np.int32), np.arange(16, dtype=np.int32)
         )
         _assert_f32_bitwise_equal(nf4.decode(codes), lvls)
+
+        # Test both sides of each FP32 decision, including boundaries that
+        # move by one ULP when the exact midpoint is stored in float32.
+        values = np.asarray(NF4_LEVELS, np.float32)
+        mids = (values[:-1] + values[1:]) / 2
+        probes = np.stack(
+            [np.nextafter(mids, -np.inf), mids, np.nextafter(mids, np.inf)]
+        )
+        distances = np.abs(probes[..., None] - values)
+        nearest = distances == distances.min(axis=-1, keepdims=True)
+        # An exact tie chooses the even code.
+        expected = np.argmax(nearest * (2 - (np.arange(16) % 2)), axis=-1)
+        np.testing.assert_array_equal(
+            jax.jit(nf4.encode)(jnp.asarray(probes)).astype(jnp.int32), expected
+        )
 
         # Tie-breaking toward even index
         cb = CodebookFormat("sym4", (-1.0, -0.5, 0.5, 1.0))

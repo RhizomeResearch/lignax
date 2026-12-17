@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field, replace
+from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import jax
@@ -14,7 +15,7 @@ import numpy as np
 from lignax import formats, numerics, paths
 from lignax.formats import Format
 from lignax.qarray import QArray
-from lignax.rounding import _hard_clip
+from lignax.rounding import _grid_divide, _hard_clip
 from lignax.spec import (
     Block,
     Block2D,
@@ -52,7 +53,10 @@ _VALID_QARRAY_BWD: frozenset[str] = frozenset({"error", "dequantize_hp"})
 _VALID_VMAP_AXES: frozenset[str] = frozenset({"coalesce", "independent"})
 _VALID_RHT_BLOCK_SIZES: frozenset[int] = frozenset({16, 32, 64, 128})
 _FP8_FORMAT_NAMES: frozenset[str] = frozenset({"fp8_e4m3fn", "fp8_e5m2"})
+_FP8_CONTRACTING_ALIGNMENT = 16
 _F32_TINY = float(np.finfo(np.float32).tiny)
+# Even the smallest micro-scale must leave the combined FP32 scale normal.
+_NVFP4_SCALE_FLOOR = _F32_TINY / numerics._FP8_E4M3_SCALE_MIN
 _FP4_FORMAT = formats.get("fp4_e2m1fn")
 _OUTER_TENSOR_F32 = ScaleLevel(Tensor(), "float32", True)
 
@@ -199,12 +203,13 @@ class ShardAxes:
 # ---------------------------------------------------------------------------
 
 
-def _contracting_multiple_from_encoding(encoding: Encoding) -> int:
+def _axis_block_size(encoding: Encoding, axis: int) -> int:
+    """Find a tile along one canonical (batch, free, contracting) axis."""
     gran = encoding.scales[0].granularity
     if isinstance(gran, Block):
-        return gran.size if gran.axis == -1 else 1
-    if isinstance(gran, Block2D) and -1 in gran.axes:
-        return gran.sizes[gran.axes.index(-1)]
+        return gran.size if gran.axis == axis else 1
+    if isinstance(gran, Block2D) and axis in gran.axes:
+        return gran.sizes[gran.axes.index(axis)]
     return 1
 
 
@@ -214,7 +219,7 @@ def _operand_contract_multiple(
     if isinstance(op, HighPrecisionPass):
         return 1
     if isinstance(op, Encoding):
-        return _contracting_multiple_from_encoding(op)
+        return _axis_block_size(op, -1)
     return op.contracting_multiple
 
 
@@ -234,34 +239,26 @@ def _is_nvfp4_block_granularity(gran: Any) -> bool:
     return False
 
 
-def _block2d_free_and_contract_sizes(gran: Block2D) -> tuple[int, int]:
-    """Return ``(free_block_size, contract_block_size)`` for a canonical ``{-2, -1}`` Block2D."""
-    idx_free = gran.axes.index(-2)
-    idx_contract = gran.axes.index(-1)
-    return gran.sizes[idx_free], gran.sizes[idx_contract]
-
-
 def _nvfp4_global_scale_and_view(
     x_canon: Array,
     encoding: Encoding,
     *,
     global_scale_headroom: float,
 ) -> tuple[BlockedViewSpec, Array, Array, Array]:
-    """Compute NVFP4 global scale, normalized blocked view ``z_view``, and normalized block absmax ``ab``."""
+    """Return layout, global scale, unscaled blocks and block peaks in global units."""
     x_f32 = x_canon.astype(jnp.float32)
     inner_view = compute_blocked_view(encoding.scales[0].granularity, x_f32.shape)
     amax_b = numerics._reduce_blocked_absmax(x_f32, inner_view)
     amax_g = jnp.max(amax_b, keepdims=True)
-    tiny = jnp.float32(_F32_TINY)
+    scale = numerics._peak_scale(amax_g, 6.0 * global_scale_headroom)
     s_global = jnp.where(
         amax_g == jnp.float32(0.0),
         jnp.float32(1.0),
-        jnp.maximum(amax_g / jnp.float32(6.0 * global_scale_headroom), tiny),
+        jnp.maximum(scale, jnp.float32(_NVFP4_SCALE_FLOOR)),
     )
     x_view = x_f32.reshape(inner_view.x_view_shape)
-    z_view = x_view / s_global.reshape((1,) * x_view.ndim)
-    ab = amax_b / s_global
-    return inner_view, s_global, z_view, ab
+    # The normalized peaks feed E4M3 midpoint decisions in both quantizers.
+    return inner_view, s_global, x_view, _grid_divide(amax_b, s_global)
 
 
 def _quantize_positive_e4m3_scale(
@@ -305,7 +302,7 @@ class QSpecQuantizer:
 
     @property
     def contracting_multiple(self) -> int:
-        return _contracting_multiple_from_encoding(self.spec.encoding)
+        return _axis_block_size(self.spec.encoding, -1)
 
     def quantize_operand(
         self,
@@ -382,36 +379,46 @@ class FourOverSixQuantizer:
         key: Array | None,
         ctx: QuantizeContext,
     ) -> QArray:
-        inner_view, s_global, z_view, ab = _nvfp4_global_scale_and_view(
+        inner_view, s_global, x_view, ab = _nvfp4_global_scale_and_view(
             x_canon, self.encoding, global_scale_headroom=256.0
         )
-        s6_code, s6_f32 = _quantize_positive_e4m3_scale(ab / jnp.float32(6.0), ctx)
+        s6_code, s6_f32 = _quantize_positive_e4m3_scale(
+            numerics._peak_scale(ab, 6.0), ctx
+        )
         s4_code, s4_f32 = _quantize_positive_e4m3_scale(ab / jnp.float32(4.0), ctx)
 
         s6_view = s6_f32.reshape(inner_view.scale_view_shape)
         s4_view = s4_f32.reshape(inner_view.scale_view_shape)
 
         # Probe both candidates with deterministic RTN so stochastic draws never bias argmin.
-        q6_code = ctx.quantize(z_view / s6_view, "fp4_e2m1fn", rounding="nearest")
-        q4_code = ctx.quantize(z_view / s4_view, "fp4_e2m1fn", rounding="nearest")
+        # Divide by the combined scale once. Two divisions can move exact
+        # FP4 midpoints across the tie when XLA fuses the global division.
+        g = s_global.reshape(())
+        q6_code = ctx.quantize(_grid_divide(x_view, s6_view * g), "fp4_e2m1fn")
+        q4_code = ctx.quantize(_grid_divide(x_view, s4_view * g), "fp4_e2m1fn")
         q6_f32 = ctx.decode(q6_code, "fp4_e2m1fn")
         q4_f32 = ctx.decode(q4_code, "fp4_e2m1fn")
 
-        tiny = jnp.float32(_F32_TINY)
-        safe_ab = jnp.where(ab > tiny, ab, jnp.float32(1.0))
-        inv_ab = jnp.where(
-            ab > tiny, jnp.float32(1.0) / safe_ab, jnp.float32(0.0)
-        ).reshape(inner_view.scale_view_shape)
-        err6 = (z_view - s6_view * q6_f32) * inv_ab
-        err4 = (z_view - s4_view * q4_f32) * inv_ab
-        mse6 = jnp.sum(
-            err6 * err6, axis=inner_view.view_reduce_axes, keepdims=True
-        ).reshape(inner_view.scale_shape)
-        mse4 = jnp.sum(
-            err4 * err4, axis=inner_view.view_reduce_axes, keepdims=True
-        ).reshape(inner_view.scale_shape)
-
-        use_four = mse4 < mse6
+        # Compare squared errors via (a - b) * (a + b - 2x), so equal
+        # contributions cancel before rounding two separate sums. Shift
+        # both operands by the same power of two to keep the cross terms
+        # in FP32 range even at the smallest and largest tensor scales.
+        a = s4_view * q4_f32
+        b = s6_view * q6_f32
+        scale = jnp.where(g > 1, jnp.float32(2.0**-64), jnp.float32(2.0**64))
+        # Splitting the shifted global scale retains low-order terms when
+        # the leading product cancels against twice the input.
+        g_scaled = g * scale
+        high = jax.lax.reduce_precision(g_scaled, 8, 11)
+        low = g_scaled - high
+        total = a + b
+        delta = (a - b) * (total * high - x_view * (2 * scale) + total * low)
+        use_four = (
+            jnp.sum(delta, axis=inner_view.view_reduce_axes, keepdims=True).reshape(
+                inner_view.scale_shape
+            )
+            < 0
+        )
         s_best_code = jnp.where(use_four, s4_code, s6_code)
         if self.rounding == "nearest":
             use_four_view = use_four.reshape(inner_view.scale_view_shape)
@@ -426,7 +433,10 @@ class FourOverSixQuantizer:
                 inner_view.scale_view_shape
             )
             q_best_code = ctx.quantize(
-                z_view / s_best_view, "fp4_e2m1fn", rounding="stochastic", key=key
+                _grid_divide(x_view, s_best_view * g),
+                "fp4_e2m1fn",
+                rounding="stochastic",
+                key=key,
             ).reshape(x_canon.shape)
 
         return QArray.from_parts(
@@ -446,6 +456,18 @@ class FourOverSixQuantizer:
             "encoding": self.encoding.to_dict(),
             "rounding": self.rounding,
         }
+
+
+# A valid block size divides a supported RHT group, so at most seven encodings exist.
+@cache
+def _ms_eden_encoding(block_size: int) -> Encoding:
+    return Encoding(
+        format=_FP4_FORMAT,
+        scales=(
+            ScaleLevel(Block(-1, block_size), "float8_e4m3fn", True),
+            _OUTER_TENSOR_F32,
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -488,13 +510,7 @@ class MsEdenQuantizer:
 
     @property
     def encoding(self) -> Encoding:
-        return Encoding(
-            format=_FP4_FORMAT,
-            scales=(
-                ScaleLevel(Block(-1, self.block_size), "float8_e4m3fn", True),
-                _OUTER_TENSOR_F32,
-            ),
-        )
+        return _ms_eden_encoding(self.block_size)
 
     @property
     def requires_key(self) -> bool:
@@ -522,36 +538,36 @@ class MsEdenQuantizer:
             )
             raise ValueError(msg)
         enc = self.encoding
-        inner_view, s_global, z_view, ab = _nvfp4_global_scale_and_view(
+        inner_view, s_global, x_view, ab = _nvfp4_global_scale_and_view(
             x_canon, enc, global_scale_headroom=self.global_scale_headroom
         )
-        _s_j_code, s_j_f32 = _quantize_positive_e4m3_scale(ab / jnp.float32(6.0), ctx)
+        _s_j_code, s_j_f32 = _quantize_positive_e4m3_scale(
+            numerics._peak_scale(ab, 6.0), ctx
+        )
         s_j_view = s_j_f32.reshape(inner_view.scale_view_shape)
 
-        q_codes = ctx.quantize(z_view / s_j_view, "fp4_e2m1fn", rounding="nearest")
+        g = s_global.reshape(())
+        q_codes = ctx.quantize(_grid_divide(x_view, s_j_view * g), "fp4_e2m1fn")
         q_f32 = ctx.decode(q_codes, "fp4_e2m1fn")
         z_hat_view = s_j_view * q_f32
 
         n_groups = k_flat // self.rht_group_size
         blocks_per_group = self.rht_group_size // self.block_size
-        z_chunk = z_view.reshape((b_flat, free_dim, n_groups, self.rht_group_size))
+        z_chunk = (x_view / g).reshape(
+            (b_flat, free_dim, n_groups, self.rht_group_size)
+        )
         z_hat_chunk = z_hat_view.reshape(
             (b_flat, free_dim, n_groups, self.rht_group_size)
         )
 
-        chunk_ab = jnp.max(jnp.abs(z_chunk), axis=-1, keepdims=True)
-        tiny = jnp.float32(_F32_TINY)
-        safe_chunk_ab = jnp.where(chunk_ab > tiny, chunk_ab, jnp.float32(1.0))
-        inv_c = jnp.where(
-            chunk_ab > tiny, jnp.float32(1.0) / safe_chunk_ab, jnp.float32(0.0)
-        )
-        u = z_chunk * inv_c
-        v = z_hat_chunk * inv_c
-        uu = jnp.sum(u * u, axis=-1, keepdims=True)
-        uv = jnp.sum(u * v, axis=-1, keepdims=True)
-        eps_norm = jnp.float32(self.eps)
-        safe_uv = jnp.where(uv > eps_norm, uv, jnp.float32(1.0))
-        gamma_group = jnp.where(uv > eps_norm, uu / safe_uv, jnp.float32(1.0))
+        # The common normalization cancels in the ratio. Scale the guard
+        # instead, reusing block peaks for the rotation group's maximum.
+        peaks = ab.reshape(b_flat, free_dim, n_groups, blocks_per_group)
+        chunk_ab = jnp.max(peaks, axis=-1, keepdims=True)
+        uu = jnp.sum(z_chunk * z_chunk, axis=-1, keepdims=True)
+        uv = jnp.sum(z_chunk * z_hat_chunk, axis=-1, keepdims=True)
+        valid = uv > jnp.float32(self.eps) * jnp.square(chunk_ab)
+        gamma_group = jnp.where(valid, uu / jnp.where(valid, uv, 1.0), 1.0)
         gamma_block = jnp.broadcast_to(
             gamma_group, (b_flat, free_dim, n_groups, blocks_per_group)
         ).reshape(inner_view.scale_shape)
@@ -741,13 +757,19 @@ def _pass_from_dict(d: Any) -> PassSpec:
 
 @dataclass(frozen=True)
 class Policy:
-    """Hardware-agnostic, JSON-serializable 3-GEMM low-precision compute policy."""
+    """Hardware-agnostic, JSON-serializable 3-GEMM low-precision compute policy.
+
+    Set ``backward_from_forward=True`` to transpose the decoded forward
+    operands before applying backward transforms and quantizers. Requires
+    deterministic forward casts. Full HIGH_PRECISION passes use originals.
+    """
 
     fprop: PassSpec
     grad_lhs: PassSpec
     grad_rhs: PassSpec
     pad_contracting: bool = field(default=True, kw_only=True)
     qarray_bwd: QArrayBwdMode = field(default="error", kw_only=True)
+    backward_from_forward: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         for field_name in ("fprop", "grad_lhs", "grad_rhs"):
@@ -762,6 +784,12 @@ class Policy:
                 raise ValueError(msg)
         if type(self.pad_contracting) is not bool:
             msg = f"Policy.pad_contracting must be a bool, got {self.pad_contracting!r}"
+            raise ValueError(msg)
+        if type(self.backward_from_forward) is not bool:
+            msg = "Policy.backward_from_forward must be a bool"
+            raise ValueError(msg)
+        if self.backward_from_forward and self.fprop.requires_key:
+            msg = "Policy.backward_from_forward requires deterministic forward casts without RHT"
             raise ValueError(msg)
         if type(self.qarray_bwd) is not str or self.qarray_bwd not in _VALID_QARRAY_BWD:
             msg = (
@@ -802,32 +830,35 @@ class Policy:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": 1,
+        # Preserve fingerprints of explicit independent-cast policies.
+        data = {
+            "schema_version": 2 if self.backward_from_forward else 1,
             "fprop": self.fprop.to_dict(),
             "grad_lhs": self.grad_lhs.to_dict(),
             "grad_rhs": self.grad_rhs.to_dict(),
             "pad_contracting": self.pad_contracting,
             "qarray_bwd": self.qarray_bwd,
         }
+        if self.backward_from_forward:
+            data["backward_from_forward"] = True
+        return data
 
     @classmethod
     def from_dict(cls, d: Any) -> Policy:
-        _require_exact_keys(
-            d,
-            {
-                "schema_version",
-                "fprop",
-                "grad_lhs",
-                "grad_rhs",
-                "pad_contracting",
-                "qarray_bwd",
-            },
-            "Policy descriptor",
-        )
+        fields = {
+            "schema_version",
+            "fprop",
+            "grad_lhs",
+            "grad_rhs",
+            "pad_contracting",
+            "qarray_bwd",
+        }
+        if isinstance(d, dict) and d.get("schema_version") == 2:
+            fields.add("backward_from_forward")
+        _require_exact_keys(d, fields, "Policy descriptor")
         sv = d["schema_version"]
-        if type(sv) is not int or sv != 1:
-            msg = f"Unsupported Policy schema_version {sv!r}; expected 1"
+        if type(sv) is not int or sv not in (1, 2):
+            msg = f"Unsupported Policy schema_version {sv!r}, expected 1 or 2"
             raise ValueError(msg)
         return cls(
             fprop=_pass_from_dict(d["fprop"]),
@@ -835,6 +866,7 @@ class Policy:
             grad_rhs=_pass_from_dict(d["grad_rhs"]),
             pad_contracting=d["pad_contracting"],
             qarray_bwd=d["qarray_bwd"],
+            backward_from_forward=d.get("backward_from_forward", False),
         )
 
     def to_json(self) -> str:
@@ -1017,7 +1049,7 @@ def classify_gemm_operands(
                 1,
                 reason="fp8_e5m2 x fp8_e5m2 GEMMs are not supported on native FP8 Tensor Cores",
             )
-        return GemmClassification("xla_fp8", 16)
+        return GemmClassification("xla_fp8", _FP8_CONTRACTING_ALIGNMENT)
 
     if _is_mxfp8_operand(enc_l) and _is_mxfp8_operand(enc_r):
         if both_e5m2:

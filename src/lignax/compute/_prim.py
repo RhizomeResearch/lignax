@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -19,36 +20,42 @@ except ImportError:  # pragma: no cover
 from lignax import numerics
 from lignax.compute._backends import (
     _apply_rht_operand,
-    _compute_contracting_pad,
     _dequantize_canonical_qarray,
     _draw_rht_signs,
     _exec_emulated,
     _exec_high_precision,
+    _exec_scaled_matmul,
     _exec_xla_fp8,
     _execute_canonical_gemm,
     _expand_block2d_scale,
     _get_quantize_context,
+    _pad_float_operand,
     _pad_native_qarray_contracting,
     _prepare_operand_3d,
     _quantize_prepared_3d,
+    _rescale_product,
     _resolve_and_classify_pass,
-    _validate_free_axis_block2d,
+    _validate_free_axis,
 )
+from lignax.compute._capabilities import _compute_contracting_pad
 from lignax.compute._policy import (
     BackendName,
     GemmRole,
     GemmSpec,
     HighPrecisionPass,
+    OperandQuantizer,
+    OperandSpec,
     PassSpec,
     ShardAxes,
     VmapAxesMode,
-    _block2d_free_and_contract_sizes,
+    _axis_block_size,
     _derive_role_key,
     _prod_dims,
 )
 from lignax.errors import ComputeCompatibilityError
+from lignax.packing import _to_whole_bytes, _whole_byte_dtype
 from lignax.qarray import QArray
-from lignax.spec import Block2D, Encoding
+from lignax.spec import Encoding
 
 if TYPE_CHECKING:
     from jax import Array
@@ -57,25 +64,6 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Sub-byte Residual Widening & Static Leaf Packing Descriptors
 # ---------------------------------------------------------------------------
-
-_BYTE_DTYPES: dict[str, str] = {
-    "int2": "int8",
-    "uint2": "uint8",
-    "int4": "int8",
-    "uint4": "uint8",
-    "float4_e2m1fn": "float8_e4m3fn",
-}
-
-
-def _to_whole_bytes(arr: Array) -> Array:
-    """Widen sub-byte arrays to whole-byte dtypes so CUDA lax.scan can stack residuals."""
-    target = _BYTE_DTYPES.get(arr.dtype.name)
-    return arr if target is None else arr.astype(jnp.dtype(target))
-
-
-def _from_whole_bytes(arr: Array, native_dtype: str) -> Array:
-    dt = jnp.dtype(native_dtype)
-    return arr if arr.dtype == dt else arr.astype(dt)
 
 
 @dataclass(frozen=True)
@@ -88,11 +76,12 @@ class _OperandLeafSpec:
     has_zp: bool = False
     has_gs: bool = False
     widened_subbyte: bool = False
-    # When True, QArray is stored in its original (non-canonical) shape and must be
-    # dequantized via numerics.dequantize before permuting into canonical (B_flat, Free, K).
-    raw_qarray_perm: tuple[int, ...] = ()
+    # None means canonical. A raw scalar has a valid empty permutation.
+    raw_qarray_perm: tuple[int, ...] | None = None
     raw_qarray_b_ndim: int = 0
     raw_qarray_f_ndim: int = 0
+    forward_quantizer: OperandQuantizer | None = None
+    forward_pad: int = 0
 
     @property
     def num_leaves(self) -> int:
@@ -117,7 +106,7 @@ def _pack_operand(
     op: Array | QArray,
     *,
     widen_subbyte: bool = False,
-    raw_qarray_perm: tuple[int, ...] = (),
+    raw_qarray_perm: tuple[int, ...] | None = None,
     raw_qarray_b_ndim: int = 0,
     raw_qarray_f_ndim: int = 0,
 ) -> tuple[list[Array], _OperandLeafSpec]:
@@ -153,23 +142,15 @@ def _unpack_operand(
     if not spec.is_qarray:
         return leaves[0]
     assert spec.encoding is not None
-    native_dt = spec.encoding.format.native_dtype
-    idx = 0
-    vals = leaves[idx]
-    idx += 1
+    parts = iter(leaves)
+    vals, scale = next(parts), next(parts)
+    zp = next(parts) if spec.has_zp else None
+    gs = next(parts) if spec.has_gs else None
     if spec.widened_subbyte:
-        vals = _from_whole_bytes(vals, native_dt)
-    scale = leaves[idx]
-    idx += 1
-    zp: Array | None = None
-    if spec.has_zp:
-        zp = leaves[idx]
-        idx += 1
-        if spec.widened_subbyte:
-            zp = _from_whole_bytes(zp, native_dt)
-    gs: Array | None = None
-    if spec.has_gs:
-        gs = leaves[idx]
+        native = jnp.dtype(spec.encoding.format.native_dtype)
+        vals = vals.astype(native)
+        if zp is not None:
+            zp = zp.astype(native)
     return QArray(
         values=vals,
         scale=scale,
@@ -198,6 +179,7 @@ def _materialize_raw_qarray_to_canon_f32(
         global_scale=q.global_scale,
     )
     perm = spec.raw_qarray_perm
+    assert perm is not None
     if perm != tuple(range(arr.ndim)):
         arr = jnp.transpose(arr, perm)
     b_n = spec.raw_qarray_b_ndim
@@ -213,7 +195,7 @@ def _canonical_shape_of_operand(
 ) -> tuple[Any, Any, Any]:
     """Return canonical ``(B_flat, Free, Contracting)`` trailing 3D shape of an operand."""
     shape = aval_or_arr.shape[batch_ndim:]
-    if spec.is_qarray and spec.raw_qarray_perm:
+    if spec.is_qarray and spec.raw_qarray_perm is not None:
         perm_shape = tuple(shape[i] for i in spec.raw_qarray_perm)
         b_n = spec.raw_qarray_b_ndim
         f_n = spec.raw_qarray_f_ndim
@@ -319,7 +301,7 @@ def _dequantize_batched_qarray(
     q_flat = _reshape_qarray_leading(q_batched, (b_total,), n_c)
 
     def _dq_one(q_one: QArray) -> Array:
-        if spec.raw_qarray_perm:
+        if spec.raw_qarray_perm is not None:
             return _materialize_raw_qarray_to_canon_f32(
                 q_one, spec, out_dtype=out_dtype
             )
@@ -328,29 +310,85 @@ def _dequantize_batched_qarray(
     return jax.vmap(_dq_one)(q_flat)
 
 
+def _coalesced_row_padding(
+    desc: OperandSpec | Encoding,
+    rows: Any,
+    *,
+    backend: BackendName,
+    gemm: GemmRole,
+) -> int:
+    """Pad each example separately so a free-axis tile never spans lanes."""
+    if isinstance(desc, HighPrecisionPass):
+        return 0
+    enc = desc if isinstance(desc, Encoding) else desc.encoding
+    block = _axis_block_size(enc, -2)
+    if block == 1:
+        return 0
+    if type(rows) is not int or rows <= 0:
+        raise ComputeCompatibilityError(
+            backend,
+            gemm,
+            f"blocked lhs requires a positive concrete row count, got {rows!r}",
+        )
+    return -rows % block
+
+
+def _replay_forward_cast(
+    operand: Array,
+    spec: _OperandLeafSpec,
+    backend: BackendName,
+    *,
+    coalesced: bool = False,
+) -> Array:
+    """Rematerialize a deterministic forward cast without saving a second weight buffer."""
+    assert spec.forward_quantizer is not None
+    pad_free = (
+        _coalesced_row_padding(
+            spec.forward_quantizer, operand.shape[-2], backend=backend, gemm="fprop"
+        )
+        if coalesced
+        else 0
+    )
+    padded = _pad_float_operand(operand, spec.forward_pad, pad_free=pad_free)
+    q = spec.forward_quantizer.quantize_operand(
+        padded, key=None, ctx=_get_quantize_context(backend)
+    )
+    return _dequantize_canonical_qarray(q, jnp.float32)[
+        ..., : operand.shape[-2], : operand.shape[-1]
+    ]
+
+
 def _transpose_bwd_peer(
     peer_obj: Array | QArray,
     peer_spec: _OperandLeafSpec,
     *,
-    dequantize_hp: bool,
     backend: BackendName,
-    eff_pass: PassSpec,
+    pass_spec: PassSpec,
     out_dt: Any,
 ) -> Array | QArray:
     """Prepare transposed peer operand ``(B, K, Free)`` for backward ``dgrad`` or ``wgrad``."""
     if not isinstance(peer_obj, QArray):
+        if peer_spec.forward_quantizer is not None:
+            peer_obj = _replay_forward_cast(peer_obj, peer_spec, backend)
+        elif (
+            backend == "native"
+            and isinstance(pass_spec, GemmSpec)
+            and not isinstance(pass_spec.rhs, HighPrecisionPass)
+            and _axis_block_size(pass_spec.rhs.encoding, -2) > 1
+        ):
+            # On square block grids, XLA can share forward and transposed
+            # quantization intermediates across the entire backward pass.
+            # Reuse the original weight, without retaining full-size casts.
+            peer_obj = jax.lax.optimization_barrier(peer_obj)
         return jnp.swapaxes(peer_obj, -2, -1)
     if (
-        dequantize_hp
-        or backend == "emulated"
-        or isinstance(eff_pass, HighPrecisionPass)
+        backend == "emulated"
+        or peer_spec.forward_quantizer is not None
+        or isinstance(pass_spec, HighPrecisionPass)
+        or isinstance(pass_spec.rhs, HighPrecisionPass)
     ):
-        dq_dt = (
-            out_dt
-            if (dequantize_hp or isinstance(eff_pass, HighPrecisionPass))
-            else jnp.float32
-        )
-        if peer_spec.raw_qarray_perm:
+        dq_dt = out_dt if isinstance(pass_spec, HighPrecisionPass) else jnp.float32
+        if peer_spec.raw_qarray_perm is not None:
             canon = _materialize_raw_qarray_to_canon_f32(
                 peer_obj, peer_spec, out_dtype=dq_dt
             )
@@ -389,7 +427,7 @@ def _execute_coalesced_lhs_gemm(
     n_c = len(coalesced_batch_dims)
 
     # Materialize any original-shape QArray (emulated or dequantize_hp) per example.
-    if isinstance(lhs_batched, QArray) and lhs_spec.raw_qarray_perm:
+    if isinstance(lhs_batched, QArray) and lhs_spec.raw_qarray_perm is not None:
         dq_dt = jnp.float32 if backend == "emulated" else out_dt
         lhs_4d: Array | QArray = _dequantize_batched_qarray(
             lhs_batched, lhs_spec, b_total=b_total, n_c=n_c, out_dtype=dq_dt
@@ -402,7 +440,7 @@ def _execute_coalesced_lhs_gemm(
         lhs_4d = lhs_batched.reshape((b_total, *lhs_batched.shape[n_c:]))
         lhs_is_q = False
 
-    if isinstance(rhs_unbatched, QArray) and rhs_spec.raw_qarray_perm:
+    if isinstance(rhs_unbatched, QArray) and rhs_spec.raw_qarray_perm is not None:
         dq_dt = jnp.float32 if backend == "emulated" else out_dt
         rhs_3d: Array | QArray = _materialize_raw_qarray_to_canon_f32(
             rhs_unbatched, rhs_spec, out_dtype=dq_dt
@@ -461,59 +499,26 @@ def _execute_coalesced_lhs_gemm(
         gemm=gemm,
     )
     k_pad = k_dim + pad_k
-    _validate_free_axis_block2d(rhs_desc, n_dim, backend=backend, gemm=gemm, side="rhs")
+    _validate_free_axis(rhs_desc, n_dim, backend=backend, gemm=gemm, side="rhs")
 
-    # Per-example Block2D T-padding along free axis T when T % free_blk != 0.
-    pad_t = 0
-    if not isinstance(lhs_desc, HighPrecisionPass):
-        lhs_enc = lhs_desc if isinstance(lhs_desc, Encoding) else lhs_desc.encoding
-        lhs_gran = lhs_enc.scales[0].granularity
-        if isinstance(lhs_gran, Block2D):
-            free_blk, _ = _block2d_free_and_contract_sizes(lhs_gran)
-            if type(t_dim) is not int or t_dim == 0:
-                raise ComputeCompatibilityError(
-                    backend,
-                    gemm,
-                    f"lhs Block2D requires positive concrete int T, got {t_dim!r}",
-                )
-            if t_dim % free_blk != 0:
-                if lhs_is_q:
-                    raise ComputeCompatibilityError(
-                        backend,
-                        gemm,
-                        f"frozen QArray Block2D free axis {t_dim} is not divisible by {free_blk}",
-                    )
-                pad_t = (-t_dim) % free_blk
+    pad_t = _coalesced_row_padding(lhs_desc, t_dim, backend=backend, gemm=gemm)
     t_pad = t_dim + pad_t
-
-    # Prepare lhs_4d (dequantize QArray on emulated/HP; pad T and K) and rhs_3d.
-    lhs_work: Array | QArray
     if isinstance(lhs_4d, QArray) and (
         backend == "emulated" or isinstance(pass_spec.lhs, HighPrecisionPass)
     ):
-        lhs_dq = jax.vmap(lambda q: _dequantize_canonical_qarray(q, jnp.float32))(
+        lhs_4d = jax.vmap(lambda q: _dequantize_canonical_qarray(q, jnp.float32))(
             lhs_4d
         )
-        lhs_work = (
-            jnp.pad(lhs_dq, ((0, 0), (0, 0), (0, pad_t), (0, pad_k)))
-            if (pad_t or pad_k)
-            else lhs_dq
-        )
-        lhs_is_preq = False
-    elif isinstance(lhs_4d, QArray):
-        lhs_work = jax.vmap(
+    if isinstance(lhs_4d, QArray):
+        if pad_t:
+            _validate_free_axis(lhs_desc, t_dim, backend=backend, gemm=gemm, side="lhs")
+        lhs_work: Array | QArray = jax.vmap(
             lambda q: _pad_native_qarray_contracting(q, pad_k, gemm=gemm)
         )(lhs_4d)
-        lhs_is_preq = True
     else:
-        lhs_work = (
-            jnp.pad(lhs_4d, ((0, 0), (0, 0), (0, pad_t), (0, pad_k)))
-            if (pad_t or pad_k)
-            else lhs_4d
-        )
-        lhs_is_preq = False
+        lhs_work = _pad_float_operand(lhs_4d, pad_k, pad_free=pad_t)
 
-    rhs_work, rhs_is_preq = _prepare_operand_3d(
+    rhs_work = _prepare_operand_3d(
         rhs_3d, pass_spec.rhs, pad_k=pad_k, backend=backend, gemm=gemm
     )
 
@@ -538,7 +543,6 @@ def _execute_coalesced_lhs_gemm(
     rhs_exec = _quantize_prepared_3d(
         rhs_work,
         pass_spec.rhs,
-        is_preq=rhs_is_preq,
         orig_is_q=rhs_is_q,
         ctx=ctx,
         gemm=gemm,
@@ -548,7 +552,7 @@ def _execute_coalesced_lhs_gemm(
     )
 
     lhs_exec_4d: QArray | Array
-    if lhs_is_preq or isinstance(pass_spec.lhs, HighPrecisionPass) or lhs_is_q:
+    if isinstance(pass_spec.lhs, HighPrecisionPass) or lhs_is_q:
         lhs_exec_4d = lhs_work
     else:
         assert not isinstance(lhs_work, QArray)
@@ -561,105 +565,42 @@ def _execute_coalesced_lhs_gemm(
             lambda x_i: pass_spec.lhs.quantize_operand(x_i, key=k_lhs, ctx=ctx)
         )(lhs_work)
 
-    # Execute ONE single coalesced hardware GEMM over (B_flat, B_total * T_pad, K_pad).
+    def flatten_rows(arr: Array) -> Array:
+        return jnp.swapaxes(arr, 0, 1).reshape((b_flat, b_total * t_pad, arr.shape[-1]))
+
+    # A tensor scale belongs to an example, even when we run one GEMM
+    # across all examples. Apply it in FP32 before the only output cast.
+    scales = (None, None)
     if cls.lowering == "xla_fp8":
         assert isinstance(lhs_exec_4d, QArray) and isinstance(rhs_exec, QArray)
-        v_flat = jnp.swapaxes(lhs_exec_4d.values, 0, 1).reshape(
-            (b_flat, b_total * t_pad, k_pad)
-        )
-        s4 = lhs_exec_4d.scale  # (B_total, s_b, s_m, 1)
-        if s4.shape[2] == 1:
-            # Per-example Tensor() outer scale: apply in (B_total, B_flat, T_pad, N) FP32 epilogue.
-            q_lhs_flat = QArray(
-                values=v_flat,
-                scale=jnp.ones((1, 1, 1), dtype=jnp.float32),
-                zero_point=None,
-                global_scale=None,
-                encoding=lhs_exec_4d.encoding,
-                compute_dtype=lhs_exec_4d.compute_dtype,
-                packed=False,
-                pad_last=0,
-            )
-            out_f32_flat = _exec_xla_fp8(
-                q_lhs_flat,
-                rhs_exec,
-                preferred_element_type=out_dt,
-                return_f32=True,
-                apply_lhs_scale=False,
-            )
-            out_4d = jnp.swapaxes(
-                out_f32_flat.reshape((b_flat, b_total, t_pad, n_dim)), 0, 1
-            )
-            out_4d = (out_4d * s4.astype(jnp.float32)).astype(out_dt)
-        else:
-            # Rowwise Channel((-1,)) scale: flatten s4 to (B_flat, B_total * T_pad, 1).
-            s_bcast = (
-                jnp.broadcast_to(s4, (b_total, b_flat, t_pad, 1))
-                if s4.shape[1] != b_flat
-                else s4
-            )
-            s_flat = jnp.swapaxes(s_bcast, 0, 1).reshape((b_flat, b_total * t_pad, 1))
-            q_lhs_flat = QArray(
-                values=v_flat,
-                scale=s_flat,
-                zero_point=None,
-                global_scale=None,
-                encoding=lhs_exec_4d.encoding,
-                compute_dtype=lhs_exec_4d.compute_dtype,
-                packed=False,
-                pad_last=0,
-            )
-            out_flat = _exec_xla_fp8(
-                q_lhs_flat,
-                rhs_exec,
-                preferred_element_type=out_dt,
-                return_f32=False,
-                apply_lhs_scale=True,
-            )
-            out_4d = jnp.swapaxes(
-                out_flat.reshape((b_flat, b_total, t_pad, n_dim)), 0, 1
-            )
+        scales = (lhs_exec_4d.scale, rhs_exec.scale)
+        out_flat = _exec_xla_fp8(flatten_rows(lhs_exec_4d.values), rhs_exec.values)
     elif cls.lowering == "scaled_matmul":
         assert isinstance(lhs_exec_4d, QArray) and isinstance(rhs_exec, QArray)
-        v_flat = jnp.swapaxes(lhs_exec_4d.values, 0, 1).reshape(
-            (b_flat, b_total * t_pad, k_pad)
+        scales = (lhs_exec_4d.global_scale, rhs_exec.global_scale)
+        block_scales = jax.vmap(_expand_block2d_scale)(lhs_exec_4d)
+        out_flat = _exec_scaled_matmul(
+            flatten_rows(lhs_exec_4d.values), flatten_rows(block_scales), rhs_exec
         )
-        s_exp_4d = jax.vmap(_expand_block2d_scale)(lhs_exec_4d)
-        s_flat = jnp.swapaxes(s_exp_4d, 0, 1).reshape(
-            (b_flat, b_total * t_pad, s_exp_4d.shape[-1])
+    elif cls.lowering == "high_precision":
+        assert not isinstance(lhs_exec_4d, QArray) and not isinstance(rhs_exec, QArray)
+        out_flat = _exec_high_precision(
+            flatten_rows(lhs_exec_4d),
+            rhs_exec,
+            preferred_element_type=out_dt,
+            precision=jax.lax.Precision.HIGHEST if backend == "emulated" else precision,
         )
-        s_rhs_exp = _expand_block2d_scale(rhs_exec)
-        out_f32_flat = jax.nn.scaled_matmul(
-            v_flat,
-            rhs_exec.values,
-            s_flat,
-            s_rhs_exp,
-            preferred_element_type=jnp.float32,
-        )
-        if rhs_exec.global_scale is not None:
-            out_f32_flat = out_f32_flat * rhs_exec.global_scale.astype(jnp.float32)
-        out_f32_4d = jnp.swapaxes(
-            out_f32_flat.reshape((b_flat, b_total, t_pad, n_dim)), 0, 1
-        )
-        if lhs_exec_4d.global_scale is not None:
-            out_f32_4d = out_f32_4d * lhs_exec_4d.global_scale.astype(jnp.float32)
-        out_4d = out_f32_4d.astype(out_dt)
     else:
-        # Emulated: honor vmap_axes="coalesce" identically with one FP32 GEMM over (B_flat, B_total * T_pad, K_pad).
-        lhs_f32_4d = (
+        lhs_f32 = (
             jax.vmap(lambda q: _dequantize_canonical_qarray(q, jnp.float32))(
                 lhs_exec_4d
             )
             if isinstance(lhs_exec_4d, QArray)
-            else lhs_exec_4d.astype(jnp.float32)
+            else lhs_exec_4d
         )
-        lhs_f32_flat = jnp.swapaxes(lhs_f32_4d, 0, 1).reshape(
-            (b_flat, b_total * t_pad, k_pad)
-        )
-        out_flat = _exec_emulated(
-            lhs_f32_flat, rhs_exec, preferred_element_type=out_dt, return_f32=False
-        )
-        out_4d = jnp.swapaxes(out_flat.reshape((b_flat, b_total, t_pad, n_dim)), 0, 1)
+        out_flat = _exec_emulated(flatten_rows(lhs_f32), rhs_exec)
+    out_4d = jnp.swapaxes(out_flat.reshape((b_flat, b_total, t_pad, n_dim)), 0, 1)
+    out_4d = _rescale_product(out_4d, *scales).astype(out_dt)
 
     if pad_t > 0:
         out_4d = out_4d[:, :, :t_dim, :]
@@ -741,14 +682,14 @@ def _fprop_impl(
         )
     else:
         out_dt = jnp.dtype(preferred_element_type)
-        if isinstance(lhs_obj, QArray) and lhs_spec.raw_qarray_perm:
+        if isinstance(lhs_obj, QArray) and lhs_spec.raw_qarray_perm is not None:
             dq_dt = jnp.float32 if backend == "emulated" else out_dt
             lhs_in: Array | QArray = _materialize_raw_qarray_to_canon_f32(
                 lhs_obj, lhs_spec, out_dtype=dq_dt
             )
         else:
             lhs_in = lhs_obj
-        if isinstance(rhs_obj, QArray) and rhs_spec.raw_qarray_perm:
+        if isinstance(rhs_obj, QArray) and rhs_spec.raw_qarray_perm is not None:
             dq_dt = jnp.float32 if backend == "emulated" else out_dt
             rhs_in: Array | QArray = _materialize_raw_qarray_to_canon_f32(
                 rhs_obj, rhs_spec, out_dtype=dq_dt
@@ -862,47 +803,17 @@ def _fprop_abstract_eval(
     layout = xq_spec.encoding.layout(
         (b_flat, m_flat, k_flat), xq_spec.compute_dtype, packed=False
     )
-    val_dt = (
-        jnp.dtype(_BYTE_DTYPES.get(layout.values.dtype.name, layout.values.dtype.name))
-        if xq_spec.widened_subbyte
-        else layout.values.dtype
-    )
     lhs_src_avals = (*lhs_avals, *key_avals)
-    xq_avals = [
-        _shaped_array(
-            (*coalesced_batch_dims, *layout.values.shape), val_dt, lhs_src_avals
-        ),
-        _shaped_array(
-            (*coalesced_batch_dims, *layout.scale.shape),
-            layout.scale.dtype,
-            lhs_src_avals,
-        ),
-    ]
+
+    def residual_aval(leaf: jax.ShapeDtypeStruct) -> jax.core.ShapedArray:
+        dtype = _whole_byte_dtype(leaf.dtype) if xq_spec.widened_subbyte else leaf.dtype
+        return _shaped_array((*coalesced_batch_dims, *leaf.shape), dtype, lhs_src_avals)
+
+    xq_avals = [residual_aval(layout.values), residual_aval(layout.scale)]
     if xq_spec.has_zp and layout.zero_point is not None:
-        zp_dt = (
-            jnp.dtype(
-                _BYTE_DTYPES.get(
-                    layout.zero_point.dtype.name, layout.zero_point.dtype.name
-                )
-            )
-            if xq_spec.widened_subbyte
-            else layout.zero_point.dtype
-        )
-        xq_avals.append(
-            _shaped_array(
-                (*coalesced_batch_dims, *layout.zero_point.shape),
-                zp_dt,
-                lhs_src_avals,
-            )
-        )
+        xq_avals.append(residual_aval(layout.zero_point))
     if xq_spec.has_gs and layout.global_scale is not None:
-        xq_avals.append(
-            _shaped_array(
-                (*coalesced_batch_dims, *layout.global_scale.shape),
-                layout.global_scale.dtype,
-                lhs_src_avals,
-            )
-        )
+        xq_avals.append(residual_aval(layout.global_scale))
     return (out_aval, *xq_avals)
 
 
@@ -972,11 +883,8 @@ batching.fancy_primitive_batchers[compute_fprop_p] = _fprop_batch
 
 
 # ---------------------------------------------------------------------------
-# Primitive 2: compute_dgrad_adjoint_p
+# Reverse-mode primitives for the two floating operands
 # ---------------------------------------------------------------------------
-
-compute_dgrad_adjoint_p = jax.extend.core.Primitive("lignax_compute_dgrad_adjoint")
-compute_dgrad_adjoint_p.multiple_results = False
 
 
 def _forbid_forward_ad(*_args: Any, **_kwargs: Any) -> Any:
@@ -999,44 +907,30 @@ def _split_adjoint_args(
     return linear_arg, peer_leaves, key_leaves
 
 
-def _dgrad_adjoint_abstract_eval(
+def _adjoint_abstract_eval(
     *avals: jax.core.ShapedArray,
-    rhs_spec: _OperandLeafSpec,
-    has_key: bool,
-    pass_spec: PassSpec,
-    backend: BackendName,
-    pad_contracting: bool,
+    linear_is_lhs: bool,
+    peer_spec: _OperandLeafSpec,
     preferred_element_type: str,
-    lhs_tangent_dtype: str,
-    precision: Any,
-    shard_axes: ShardAxes | None,
-    require_hardware: bool,
-    vmap_axes: VmapAxesMode,
-    rhs_dequantize_hp: bool,
     coalesced_batch_dims: tuple[Any, ...],
     independent_batch_specs: tuple[_IndepBatchAxis, ...],
+    **_: Any,
 ) -> jax.core.ShapedArray:
-    del (
-        pass_spec,
-        backend,
-        pad_contracting,
-        lhs_tangent_dtype,
-        precision,
-        shard_axes,
-        require_hardware,
-        vmap_axes,
-        rhs_dequantize_hp,
+    # Each primitive receives the float tangent first, followed by its
+    # peer's leaves. Both produce the canonical forward output shape.
+    tangent, peer = avals[:2]
+    if linear_is_lhs:
+        lhs, rhs = tangent, peer
+        lhs_spec, rhs_spec = _OperandLeafSpec(), peer_spec
+    else:
+        lhs, rhs = peer, tangent
+        lhs_spec, rhs_spec = peer_spec, _OperandLeafSpec()
+    lhs_ndim = sum(ax.lhs_mapped for ax in independent_batch_specs) + len(
+        coalesced_batch_dims
     )
-    t_lhs_aval, rhs_avals, _ = _split_adjoint_args(avals, rhs_spec, has_key)
-    indep_lhs_ndim = sum(1 for ax in independent_batch_specs if ax.lhs_mapped)
-    indep_rhs_ndim = sum(1 for ax in independent_batch_specs if ax.rhs_mapped)
-    n_c = len(coalesced_batch_dims)
-    b_flat, m_flat, _ = _canonical_shape_of_operand(
-        t_lhs_aval, _OperandLeafSpec(is_qarray=False), batch_ndim=indep_lhs_ndim + n_c
-    )
-    _, n_flat, _ = _canonical_shape_of_operand(
-        rhs_avals[0], rhs_spec, batch_ndim=indep_rhs_ndim
-    )
+    rhs_ndim = sum(ax.rhs_mapped for ax in independent_batch_specs)
+    b_flat, m_flat, _ = _canonical_shape_of_operand(lhs, lhs_spec, batch_ndim=lhs_ndim)
+    _, n_flat, _ = _canonical_shape_of_operand(rhs, rhs_spec, batch_ndim=rhs_ndim)
     indep_sizes = tuple(ax.size for ax in independent_batch_specs)
     return _shaped_array(
         (*indep_sizes, *coalesced_batch_dims, b_flat, m_flat, n_flat),
@@ -1050,12 +944,11 @@ def _batch_adjoint_primitive(
     axis_data: Any,
     batched_args: tuple[Array, ...],
     batch_dims: tuple[Any, ...],
-    params: dict[str, Any],
     *,
-    peer_spec_key: str,
     linear_is_lhs: bool,
+    **params: Any,
 ) -> tuple[Array, int | None]:
-    peer_spec: _OperandLeafSpec = params[peer_spec_key]
+    peer_spec: _OperandLeafSpec = params["peer_spec"]
     has_key: bool = params["has_key"]
     vmap_axes: VmapAxesMode = params["vmap_axes"]
     coalesced_batch_dims: tuple[Any, ...] = params["coalesced_batch_dims"]
@@ -1152,404 +1045,141 @@ def _run_with_indep_batch_axes(
     return res
 
 
-def _dgrad_adjoint_batch(
-    axis_data: Any,
-    batched_args: tuple[Array, ...],
-    batch_dims: tuple[Any, ...],
-    **params: Any,
-) -> tuple[Array, int | None]:
-    return _batch_adjoint_primitive(
-        compute_dgrad_adjoint_p,
-        axis_data,
-        batched_args,
-        batch_dims,
-        params,
-        peer_spec_key="rhs_spec",
-        linear_is_lhs=True,
-    )
-
-
-def _dgrad_transpose_core(
+def _coalesced_wgrad_inputs(
     ct_y: Array,
-    rhs_leaves: tuple[Array, ...],
-    key_leaves: tuple[Array, ...],
+    lhs_obj: Array | QArray,
+    lhs_spec: _OperandLeafSpec,
     *,
-    rhs_spec: _OperandLeafSpec,
-    has_key: bool,
-    pass_spec: PassSpec,
-    backend: BackendName,
-    pad_contracting: bool,
-    preferred_element_type: str,
-    lhs_tangent_dtype: str,
-    precision: Any,
-    shard_axes: ShardAxes | None,
-    require_hardware: bool,
-    vmap_axes: VmapAxesMode,
-    rhs_dequantize_hp: bool,
     coalesced_batch_dims: tuple[Any, ...],
-) -> Array:
-    rhs_obj = _unpack_operand(rhs_leaves, rhs_spec)
-    eff_pass: PassSpec = pass_spec if not rhs_dequantize_hp else HighPrecisionPass()
-    rhs_t = _transpose_bwd_peer(
-        rhs_obj,
-        rhs_spec,
-        dequantize_hp=rhs_dequantize_hp,
-        backend=backend,
-        eff_pass=eff_pass,
-        out_dt=jnp.dtype(preferred_element_type),
+    backend: BackendName,
+    pass_spec: PassSpec,
+    out_dt: Any,
+) -> tuple[Array, Array]:
+    """Fuse the example and token axes before the weight-gradient product."""
+    b_total = _prod_dims(coalesced_batch_dims)
+    n_c = len(coalesced_batch_dims)
+    ct_4d = ct_y.reshape((b_total, *ct_y.shape[n_c:]))
+    _, b_flat, t_dim, n_dim = ct_4d.shape
+    m_coal = b_total * t_dim
+    ct_t = jnp.swapaxes(
+        jnp.swapaxes(ct_4d, 0, 1).reshape((b_flat, m_coal, n_dim)), -2, -1
     )
-    rhs_t_leaves, rhs_t_spec = _pack_operand(rhs_t, widen_subbyte=False)
-    (ct_lhs,) = compute_fprop_p.bind(
-        ct_y,
-        *rhs_t_leaves,
-        *key_leaves,
-        lhs_spec=_OperandLeafSpec(is_qarray=False),
-        rhs_spec=rhs_t_spec,
-        has_key=has_key,
-        pass_spec=eff_pass,
-        gemm="grad_lhs",
-        backend=backend,
-        pad_contracting=pad_contracting,
-        preferred_element_type=lhs_tangent_dtype,
-        precision=precision,
-        shard_axes=shard_axes,
-        require_hardware=require_hardware,
-        vmap_axes=vmap_axes,
-        return_lhs_xq=False,
-        xq_spec=None,
-        coalesced_batch_dims=coalesced_batch_dims,
+
+    if isinstance(lhs_obj, QArray):
+        # Quantized frozen activations with per-example outer scales use
+        # independent batching. All remaining QArray paths here decode.
+        dq_dt = out_dt if isinstance(pass_spec, HighPrecisionPass) else jnp.float32
+        lhs_4d = _dequantize_batched_qarray(
+            lhs_obj, lhs_spec, b_total=b_total, n_c=n_c, out_dtype=dq_dt
+        )
+    else:
+        lhs_4d = lhs_obj.reshape((b_total, *lhs_obj.shape[n_c:]))
+        if lhs_spec.forward_quantizer is not None:
+            # The forward pass computed one tensor scale per lane.
+            lhs_4d = jax.vmap(
+                lambda x: _replay_forward_cast(x, lhs_spec, backend, coalesced=True)
+            )(lhs_4d)
+    k_dim = lhs_4d.shape[-1]
+    lhs_t = jnp.swapaxes(
+        jnp.swapaxes(lhs_4d, 0, 1).reshape((b_flat, m_coal, k_dim)), -2, -1
     )
-    return ct_lhs
+    return ct_t, lhs_t
 
 
-def _dgrad_adjoint_transpose(
+def _adjoint_transpose(
     ct_y: Any,
     *args: Any,
-    rhs_spec: _OperandLeafSpec,
+    linear_is_lhs: bool,
+    peer_spec: _OperandLeafSpec,
     has_key: bool,
     pass_spec: PassSpec,
     backend: BackendName,
     pad_contracting: bool,
     preferred_element_type: str,
-    lhs_tangent_dtype: str,
+    tangent_dtype: str,
     precision: Any,
     shard_axes: ShardAxes | None,
     require_hardware: bool,
     vmap_axes: VmapAxesMode,
-    rhs_dequantize_hp: bool,
     coalesced_batch_dims: tuple[Any, ...],
     independent_batch_specs: tuple[_IndepBatchAxis, ...],
 ) -> tuple[Any, ...]:
-    t_lhs_undef, rhs_leaves, key_leaves = _split_adjoint_args(args, rhs_spec, has_key)
-    n_rest = len(args) - 1
+    tangent, peer_leaves, key_leaves = _split_adjoint_args(args, peer_spec, has_key)
+    no_cotangent = (None,) * (len(args) - 1)
     if type(ct_y) is ad.Zero:
-        return (ad.Zero(t_lhs_undef.aval), *([None] * n_rest))
-    ct_lhs = _run_with_indep_batch_axes(
-        ct_y,
-        rhs_leaves,
-        key_leaves,
-        independent_batch_specs,
-        core_fn=lambda ct, rl, kl: _dgrad_transpose_core(
-            ct,
-            rl,
-            kl,
+        return (ad.Zero(tangent.aval), *no_cotangent)
+
+    def product(ct: Array, leaves: tuple[Array, ...], keys: tuple[Array, ...]) -> Array:
+        peer = _unpack_operand(leaves, peer_spec)
+        out_dt = jnp.dtype(preferred_element_type)
+        if not linear_is_lhs and coalesced_batch_dims:
+            left, right = _coalesced_wgrad_inputs(
+                ct,
+                peer,
+                peer_spec,
+                coalesced_batch_dims=coalesced_batch_dims,
+                backend=backend,
+                pass_spec=pass_spec,
+                out_dt=out_dt,
+            )
+        else:
+            left = ct if linear_is_lhs else jnp.swapaxes(ct, -2, -1)
+            right = _transpose_bwd_peer(
+                peer, peer_spec, backend=backend, pass_spec=pass_spec, out_dt=out_dt
+            )
+
+        rhs_leaves, rhs_spec = _pack_operand(right)
+        (result,) = compute_fprop_p.bind(
+            left,
+            *rhs_leaves,
+            *keys,
+            lhs_spec=_OperandLeafSpec(),
             rhs_spec=rhs_spec,
             has_key=has_key,
             pass_spec=pass_spec,
+            gemm="grad_lhs" if linear_is_lhs else "grad_rhs",
             backend=backend,
             pad_contracting=pad_contracting,
-            preferred_element_type=preferred_element_type,
-            lhs_tangent_dtype=lhs_tangent_dtype,
+            preferred_element_type=tangent_dtype,
             precision=precision,
             shard_axes=shard_axes,
             require_hardware=require_hardware,
             vmap_axes=vmap_axes,
-            rhs_dequantize_hp=rhs_dequantize_hp,
-            coalesced_batch_dims=coalesced_batch_dims,
-        ),
-        linear_is_lhs=True,
-    )
-    return (ct_lhs, *([None] * n_rest))
-
-
-compute_dgrad_adjoint_p.def_impl(_forbid_forward_ad)
-compute_dgrad_adjoint_p.def_abstract_eval(_dgrad_adjoint_abstract_eval)
-mlir.register_lowering(compute_dgrad_adjoint_p, _forbid_forward_ad)
-batching.fancy_primitive_batchers[compute_dgrad_adjoint_p] = _dgrad_adjoint_batch
-ad.primitive_transposes[compute_dgrad_adjoint_p] = _dgrad_adjoint_transpose
-
-
-# ---------------------------------------------------------------------------
-# Primitive 3: compute_wgrad_adjoint_p
-# ---------------------------------------------------------------------------
-
-compute_wgrad_adjoint_p = jax.extend.core.Primitive("lignax_compute_wgrad_adjoint")
-compute_wgrad_adjoint_p.multiple_results = False
-
-
-def _wgrad_adjoint_abstract_eval(
-    *avals: jax.core.ShapedArray,
-    lhs_spec: _OperandLeafSpec,
-    has_key: bool,
-    pass_spec: PassSpec,
-    backend: BackendName,
-    pad_contracting: bool,
-    preferred_element_type: str,
-    rhs_tangent_dtype: str,
-    precision: Any,
-    shard_axes: ShardAxes | None,
-    require_hardware: bool,
-    vmap_axes: VmapAxesMode,
-    lhs_dequantize_hp: bool,
-    coalesced_batch_dims: tuple[Any, ...],
-    independent_batch_specs: tuple[_IndepBatchAxis, ...],
-) -> jax.core.ShapedArray:
-    del (
-        pass_spec,
-        backend,
-        pad_contracting,
-        rhs_tangent_dtype,
-        precision,
-        shard_axes,
-        require_hardware,
-        vmap_axes,
-        lhs_dequantize_hp,
-    )
-    t_rhs_aval, lhs_avals, _ = _split_adjoint_args(avals, lhs_spec, has_key)
-    indep_rhs_ndim = sum(1 for ax in independent_batch_specs if ax.rhs_mapped)
-    indep_lhs_ndim = sum(1 for ax in independent_batch_specs if ax.lhs_mapped)
-    n_c = len(coalesced_batch_dims)
-    b_flat, n_flat, _ = _canonical_shape_of_operand(
-        t_rhs_aval, _OperandLeafSpec(is_qarray=False), batch_ndim=indep_rhs_ndim
-    )
-    _, m_flat, _ = _canonical_shape_of_operand(
-        lhs_avals[0], lhs_spec, batch_ndim=indep_lhs_ndim + n_c
-    )
-    indep_sizes = tuple(ax.size for ax in independent_batch_specs)
-    return _shaped_array(
-        (*indep_sizes, *coalesced_batch_dims, b_flat, m_flat, n_flat),
-        jnp.dtype(preferred_element_type),
-        avals,
-    )
-
-
-def _wgrad_adjoint_batch(
-    axis_data: Any,
-    batched_args: tuple[Array, ...],
-    batch_dims: tuple[Any, ...],
-    **params: Any,
-) -> tuple[Array, int | None]:
-    return _batch_adjoint_primitive(
-        compute_wgrad_adjoint_p,
-        axis_data,
-        batched_args,
-        batch_dims,
-        params,
-        peer_spec_key="lhs_spec",
-        linear_is_lhs=False,
-    )
-
-
-def _wgrad_transpose_core(
-    ct_y: Array,
-    lhs_leaves: tuple[Array, ...],
-    key_leaves: tuple[Array, ...],
-    *,
-    lhs_spec: _OperandLeafSpec,
-    has_key: bool,
-    pass_spec: PassSpec,
-    backend: BackendName,
-    pad_contracting: bool,
-    preferred_element_type: str,
-    rhs_tangent_dtype: str,
-    precision: Any,
-    shard_axes: ShardAxes | None,
-    require_hardware: bool,
-    vmap_axes: VmapAxesMode,
-    lhs_dequantize_hp: bool,
-    coalesced_batch_dims: tuple[Any, ...],
-) -> Array:
-    lhs_obj = _unpack_operand(lhs_leaves, lhs_spec)
-    out_dt = jnp.dtype(preferred_element_type)
-    eff_pass: PassSpec = pass_spec if not lhs_dequantize_hp else HighPrecisionPass()
-
-    if coalesced_batch_dims:
-        # Coalesced grad(vmap(f)): ONE (B_flat, N, B_total * T) @ (B_flat, K, B_total * T)^T GEMM.
-        b_total = _prod_dims(coalesced_batch_dims)
-        n_c = len(coalesced_batch_dims)
-        ct_4d = ct_y.reshape((b_total, *ct_y.shape[n_c:]))
-        _, b_flat, t_dim, n_dim = ct_4d.shape
-        m_coal = b_total * t_dim
-        ct_t = jnp.swapaxes(
-            jnp.swapaxes(ct_4d, 0, 1).reshape((b_flat, m_coal, n_dim)), -2, -1
+            return_lhs_xq=False,
+            xq_spec=None,
+            # dX keeps each lane. dW has already collapsed them into K.
+            coalesced_batch_dims=coalesced_batch_dims if linear_is_lhs else (),
         )
+        return result
 
-        if isinstance(lhs_obj, QArray):
-            if (
-                lhs_dequantize_hp
-                or backend == "emulated"
-                or isinstance(eff_pass, HighPrecisionPass)
-            ):
-                dq_dt = (
-                    out_dt
-                    if (lhs_dequantize_hp or isinstance(eff_pass, HighPrecisionPass))
-                    else jnp.float32
-                )
-                lhs_4d = _dequantize_batched_qarray(
-                    lhs_obj, lhs_spec, b_total=b_total, n_c=n_c, out_dtype=dq_dt
-                )
-                k_dim = lhs_4d.shape[-1]
-                lhs_t: Array | QArray = jnp.swapaxes(
-                    jnp.swapaxes(lhs_4d, 0, 1).reshape((b_flat, m_coal, k_dim)), -2, -1
-                )
-            elif (
-                isinstance(lhs_obj.encoding.scales[0].granularity, Block2D)
-                and lhs_obj.global_scale is None
-            ):
-                # 1-level square Block2D cached x_q coalesces directly across B_total.
-                v_4d = lhs_obj.values.reshape((b_total, *lhs_obj.values.shape[n_c:]))
-                s_4d = lhs_obj.scale.reshape((b_total, *lhs_obj.scale.shape[n_c:]))
-                k_dim = v_4d.shape[-1]
-                v_t = jnp.swapaxes(
-                    jnp.swapaxes(v_4d, 0, 1).reshape((b_flat, m_coal, k_dim)), -2, -1
-                )
-                s_m, s_k = s_4d.shape[2], s_4d.shape[3]
-                s_t = jnp.swapaxes(
-                    jnp.swapaxes(s_4d, 0, 1).reshape((b_flat, b_total * s_m, s_k)),
-                    -2,
-                    -1,
-                )
-                lhs_t = QArray(
-                    values=v_t,
-                    scale=s_t,
-                    zero_point=None,
-                    global_scale=None,
-                    encoding=lhs_obj.encoding,
-                    compute_dtype=lhs_obj.compute_dtype,
-                    packed=False,
-                    pad_last=0,
-                )
-            else:
-                # Mapped frozen QArray with per-lane outer scales: sum per-lane wgrad.
-                flat_leaves = tuple(
-                    leaf.reshape((b_total, *leaf.shape[n_c:])) for leaf in lhs_leaves
-                )
-                per_lane = jax.vmap(
-                    lambda c, ll: _wgrad_transpose_core(
-                        c,
-                        ll,
-                        key_leaves,
-                        lhs_spec=lhs_spec,
-                        has_key=has_key,
-                        pass_spec=pass_spec,
-                        backend=backend,
-                        pad_contracting=pad_contracting,
-                        preferred_element_type=preferred_element_type,
-                        rhs_tangent_dtype=rhs_tangent_dtype,
-                        precision=precision,
-                        shard_axes=shard_axes,
-                        require_hardware=require_hardware,
-                        vmap_axes="independent",
-                        lhs_dequantize_hp=lhs_dequantize_hp,
-                        coalesced_batch_dims=(),
-                    ),
-                    in_axes=(0, (0,) * len(flat_leaves)),
-                )(ct_4d, flat_leaves)
-                return jnp.sum(per_lane, axis=0)
-        else:
-            lhs_4d = lhs_obj.reshape((b_total, *lhs_obj.shape[n_c:]))
-            k_dim = lhs_4d.shape[-1]
-            lhs_t = jnp.swapaxes(
-                jnp.swapaxes(lhs_4d, 0, 1).reshape((b_flat, m_coal, k_dim)), -2, -1
-            )
-    else:
-        # Unbatched (or vmap(grad(f)) before vmap runs): bind compute_fprop_p(grad_rhs).
-        ct_t = jnp.swapaxes(ct_y, -2, -1)
-        lhs_t = _transpose_bwd_peer(
-            lhs_obj,
-            lhs_spec,
-            dequantize_hp=lhs_dequantize_hp,
-            backend=backend,
-            eff_pass=eff_pass,
-            out_dt=out_dt,
-        )
-
-    lhs_t_leaves, lhs_t_spec = _pack_operand(lhs_t, widen_subbyte=False)
-    (ct_rhs,) = compute_fprop_p.bind(
-        ct_t,
-        *lhs_t_leaves,
-        *key_leaves,
-        lhs_spec=_OperandLeafSpec(is_qarray=False),
-        rhs_spec=lhs_t_spec,
-        has_key=has_key,
-        pass_spec=eff_pass,
-        gemm="grad_rhs",
-        backend=backend,
-        pad_contracting=pad_contracting,
-        preferred_element_type=rhs_tangent_dtype,
-        precision=precision,
-        shard_axes=shard_axes,
-        require_hardware=require_hardware,
-        vmap_axes=vmap_axes,
-        return_lhs_xq=False,
-        xq_spec=None,
-        coalesced_batch_dims=(),
-    )
-    return ct_rhs
-
-
-def _wgrad_adjoint_transpose(
-    ct_y: Any,
-    *args: Any,
-    lhs_spec: _OperandLeafSpec,
-    has_key: bool,
-    pass_spec: PassSpec,
-    backend: BackendName,
-    pad_contracting: bool,
-    preferred_element_type: str,
-    rhs_tangent_dtype: str,
-    precision: Any,
-    shard_axes: ShardAxes | None,
-    require_hardware: bool,
-    vmap_axes: VmapAxesMode,
-    lhs_dequantize_hp: bool,
-    coalesced_batch_dims: tuple[Any, ...],
-    independent_batch_specs: tuple[_IndepBatchAxis, ...],
-) -> tuple[Any, ...]:
-    t_rhs_undef, lhs_leaves, key_leaves = _split_adjoint_args(args, lhs_spec, has_key)
-    n_rest = len(args) - 1
-    if type(ct_y) is ad.Zero:
-        return (ad.Zero(t_rhs_undef.aval), *([None] * n_rest))
-    ct_rhs = _run_with_indep_batch_axes(
+    result = _run_with_indep_batch_axes(
         ct_y,
-        lhs_leaves,
+        peer_leaves,
         key_leaves,
         independent_batch_specs,
-        core_fn=lambda ct, ll, kl: _wgrad_transpose_core(
-            ct,
-            ll,
-            kl,
-            lhs_spec=lhs_spec,
-            has_key=has_key,
-            pass_spec=pass_spec,
-            backend=backend,
-            pad_contracting=pad_contracting,
-            preferred_element_type=preferred_element_type,
-            rhs_tangent_dtype=rhs_tangent_dtype,
-            precision=precision,
-            shard_axes=shard_axes,
-            require_hardware=require_hardware,
-            vmap_axes=vmap_axes,
-            lhs_dequantize_hp=lhs_dequantize_hp,
-            coalesced_batch_dims=coalesced_batch_dims,
-        ),
-        linear_is_lhs=False,
+        core_fn=product,
+        linear_is_lhs=linear_is_lhs,
     )
-    return (ct_rhs, *([None] * n_rest))
+    return (result, *no_cotangent)
 
 
-compute_wgrad_adjoint_p.def_impl(_forbid_forward_ad)
-compute_wgrad_adjoint_p.def_abstract_eval(_wgrad_adjoint_abstract_eval)
-mlir.register_lowering(compute_wgrad_adjoint_p, _forbid_forward_ad)
-batching.fancy_primitive_batchers[compute_wgrad_adjoint_p] = _wgrad_adjoint_batch
-ad.primitive_transposes[compute_wgrad_adjoint_p] = _wgrad_adjoint_transpose
+def _adjoint_primitive(name: str, *, linear_is_lhs: bool) -> jax.extend.core.Primitive:
+    prim = jax.extend.core.Primitive(name)
+    prim.def_impl(_forbid_forward_ad)
+    prim.def_abstract_eval(partial(_adjoint_abstract_eval, linear_is_lhs=linear_is_lhs))
+    mlir.register_lowering(prim, _forbid_forward_ad)
+    batching.fancy_primitive_batchers[prim] = partial(
+        _batch_adjoint_primitive, prim, linear_is_lhs=linear_is_lhs
+    )
+    ad.primitive_transposes[prim] = partial(
+        _adjoint_transpose, linear_is_lhs=linear_is_lhs
+    )
+    return prim
+
+
+compute_dgrad_adjoint_p = _adjoint_primitive(
+    "lignax_compute_dgrad_adjoint", linear_is_lhs=True
+)
+compute_wgrad_adjoint_p = _adjoint_primitive(
+    "lignax_compute_wgrad_adjoint", linear_is_lhs=False
+)

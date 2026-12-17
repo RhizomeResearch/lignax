@@ -11,10 +11,13 @@ import numpy as np
 
 from lignax import formats, numerics, rounding
 from lignax.compute._capabilities import (
+    _block_alignment_error,
     _check_hardware_lowering,
+    _compute_contracting_pad,
     _resolve_target_device,
 )
 from lignax.compute._policy import (
+    _FP8_CONTRACTING_ALIGNMENT,
     BackendName,
     GemmClassification,
     GemmRole,
@@ -22,12 +25,9 @@ from lignax.compute._policy import (
     HighPrecisionPass,
     OperandSpec,
     PassSpec,
-    RHTConfig,
     ShardAxes,
-    _block2d_free_and_contract_sizes,
-    _contracting_multiple_from_encoding,
+    _axis_block_size,
     _derive_role_key,
-    _operand_contract_multiple,
     classify_gemm_operands,
 )
 from lignax.errors import ComputeCompatibilityError
@@ -176,10 +176,11 @@ def _apply_rht_operand(
 # ---------------------------------------------------------------------------
 
 
-def _pad_float_contracting(x_canon: Array, pad_k: int) -> Array:
-    if pad_k == 0:
+def _pad_float_operand(x_canon: Array, pad_k: int, *, pad_free: int = 0) -> Array:
+    if not (pad_k or pad_free):
         return x_canon
-    return jnp.pad(x_canon, ((0, 0), (0, 0), (0, pad_k)))
+    prefix = ((0, 0),) * (x_canon.ndim - 2)
+    return jnp.pad(x_canon, (*prefix, (0, pad_free), (0, pad_k)))
 
 
 def _pad_native_qarray_contracting(
@@ -199,7 +200,7 @@ def _pad_native_qarray_contracting(
             gemm,
             "native contracting padding on a pre-quantized QArray requires a symmetric FloatFormat",
         )
-    q_blk = _contracting_multiple_from_encoding(enc)
+    q_blk = _axis_block_size(enc, -1)
     k_flat = q.values.shape[-1]
     if type(k_flat) is not int or k_flat % q_blk != 0 or pad_k % q_blk != 0:
         raise ComputeCompatibilityError(
@@ -248,7 +249,7 @@ def _dequantize_canonical_qarray(q: QArray, out_dtype: DTypeLike) -> Array:
 def _expand_block2d_scale(q: QArray) -> Array:
     gran = q.encoding.scales[0].granularity
     if isinstance(gran, Block2D):
-        free_blk, _ = _block2d_free_and_contract_sizes(gran)
+        free_blk = _axis_block_size(q.encoding, -2)
         return jnp.repeat(q.scale, free_blk, axis=-2)
     return q.scale
 
@@ -274,65 +275,62 @@ def _exec_high_precision(
     )
 
 
-def _exec_xla_fp8(
-    q_lhs: QArray,
-    q_rhs: QArray,
-    *,
-    preferred_element_type: DTypeLike,
-    return_f32: bool = False,
-    apply_lhs_scale: bool = True,
-) -> Array:
-    v_lhs, s_lhs = q_lhs.values, q_lhs.scale
-    v_rhs, s_rhs = q_rhs.values, q_rhs.scale
+def _rescale_product(out: Array, lhs: Array | None, rhs: Array | None) -> Array:
+    """Apply the two outer scales after restoring any coalesced rows."""
+    if lhs is None:
+        return out if rhs is None else out * rhs.astype(jnp.float32)
+    if rhs is None:
+        return out * lhs.astype(jnp.float32)
+    left = lhs.astype(jnp.float32)
+    right = rhs.astype(jnp.float32)
+    if right.ndim >= 2:
+        right = jnp.swapaxes(right, -2, -1)
+    # Combine scales above and below one before scaling the accumulator.
+    # This avoids overflow for opposite extremes and keeps two tiny scales
+    # separate when their product would flush to zero.
+    first = jnp.minimum(left, 1) * jnp.maximum(right, 1)
+    second = jnp.maximum(left, 1) * jnp.minimum(right, 1)
+    return out * first * second
+
+
+def _exec_xla_fp8(v_lhs: Array, v_rhs: Array) -> Array:
+    """Accumulate raw FP8 products in FP32."""
     m_flat = v_lhs.shape[1]
     n_flat = v_rhs.shape[1]
+    symbolic = type(m_flat) is not int or type(n_flat) is not int
     # Guard one-row or symbolic-free FP8 products against pre-0.12.1 cast elision.
-    if type(m_flat) is not int or m_flat == 1 or type(n_flat) is not int or n_flat == 1:
+    if symbolic or m_flat == 1 or n_flat == 1:
         v_lhs = jax.lax.optimization_barrier(v_lhs)
         v_rhs = jax.lax.optimization_barrier(v_rhs)
-    out = jax.lax.dot_general(
+    # XLA skips its GPU GEMM rewrite below 100 combined input elements.
+    # A short dot then multiplies FP8 codes in FP16 (even 448**2 overflows).
+    k = v_lhs.shape[-1]
+    if k == _FP8_CONTRACTING_ALIGNMENT and (symbolic or k * (m_flat + n_flat) < 100):
+        v_lhs = _pad_float_operand(v_lhs, k)
+        v_rhs = _pad_float_operand(v_rhs, k)
+    return jax.lax.dot_general(
         v_lhs,
         v_rhs,
         (((2,), (2,)), ((0,), (0,))),
+        # A float32 output alone still permits reduced-precision accumulation.
+        precision=jax.lax.Precision.HIGHEST,
         preferred_element_type=jnp.float32,
     )
-    if apply_lhs_scale:
-        out = out * s_lhs.astype(jnp.float32)
-    s_rhs_t = jnp.swapaxes(s_rhs, -2, -1).astype(jnp.float32)
-    out = out * s_rhs_t
-    return out if return_f32 else out.astype(preferred_element_type)
 
 
-def _exec_scaled_matmul(
-    q_lhs: QArray,
-    q_rhs: QArray,
-    *,
-    preferred_element_type: DTypeLike,
-    return_f32: bool = False,
-    apply_lhs_global_scale: bool = True,
-) -> Array:
-    s_lhs = _expand_block2d_scale(q_lhs)
-    s_rhs = _expand_block2d_scale(q_rhs)
-    out = jax.nn.scaled_matmul(
-        q_lhs.values,
+def _exec_scaled_matmul(v_lhs: Array, s_lhs: Array, q_rhs: QArray) -> Array:
+    return jax.nn.scaled_matmul(
+        v_lhs,
         q_rhs.values,
         s_lhs,
-        s_rhs,
+        _expand_block2d_scale(q_rhs),
         preferred_element_type=jnp.float32,
     )
-    if apply_lhs_global_scale and q_lhs.global_scale is not None:
-        out = out * q_lhs.global_scale.astype(jnp.float32)
-    if q_rhs.global_scale is not None:
-        out = out * q_rhs.global_scale.astype(jnp.float32)
-    return out if return_f32 else out.astype(preferred_element_type)
 
 
 def _exec_emulated(
     lhs_q_or_arr: QArray | Array,
     rhs_q_or_arr: QArray | Array,
-    *,
-    preferred_element_type: DTypeLike,
-    return_f32: bool = False,
 ) -> Array:
     lhs_f32 = (
         _dequantize_canonical_qarray(lhs_q_or_arr, jnp.float32)
@@ -344,14 +342,13 @@ def _exec_emulated(
         if isinstance(rhs_q_or_arr, QArray)
         else rhs_q_or_arr.astype(jnp.float32)
     )
-    out = jax.lax.dot_general(
+    return jax.lax.dot_general(
         lhs_f32,
         rhs_f32,
         (((2,), (2,)), ((0,), (0,))),
         precision=jax.lax.Precision.HIGHEST,
         preferred_element_type=jnp.float32,
     )
-    return out if return_f32 else out.astype(preferred_element_type)
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +356,7 @@ def _exec_emulated(
 # ---------------------------------------------------------------------------
 
 
-def _validate_free_axis_block2d(
+def _validate_free_axis(
     op: HighPrecisionPass | OperandSpec | Encoding,
     free_dim: Any,
     *,
@@ -367,19 +364,9 @@ def _validate_free_axis_block2d(
     gemm: str,
     side: str,
 ) -> None:
-    if isinstance(op, HighPrecisionPass):
-        return
-    enc = op if isinstance(op, Encoding) else op.encoding
-    gran = enc.scales[0].granularity
-    if not isinstance(gran, Block2D):
-        return
-    free_blk, _ = _block2d_free_and_contract_sizes(gran)
-    if type(free_dim) is not int or free_dim == 0 or free_dim % free_blk != 0:
-        raise ComputeCompatibilityError(
-            backend,
-            gemm,
-            f"{side} Block2D free axis {free_dim!r} is not divisible by block size {free_blk}",
-        )
+    error = _block_alignment_error(op, free_dim, axis=-2)
+    if error is not None:
+        raise ComputeCompatibilityError(backend, gemm, f"{side} {error}")
 
 
 def _resolve_and_classify_pass(
@@ -426,39 +413,6 @@ def _resolve_and_classify_pass(
     return lhs_desc, rhs_desc, cls
 
 
-def _compute_contracting_pad(
-    k_dim: Any,
-    lhs_desc: HighPrecisionPass | OperandSpec | Encoding,
-    rhs_desc: HighPrecisionPass | OperandSpec | Encoding,
-    rht_cfg: RHTConfig | None,
-    cls: GemmClassification,
-    *,
-    pad_contracting: bool,
-    backend: str,
-    gemm: str,
-) -> int:
-    if type(k_dim) is not int:
-        msg = f"Contracting dimension must be a concrete integer, got {k_dim!r}"
-        raise ValueError(msg)
-    rht_d = 1 if rht_cfg is None else rht_cfg.block_size
-    req_div = math.lcm(
-        _operand_contract_multiple(lhs_desc),
-        _operand_contract_multiple(rhs_desc),
-        rht_d,
-        cls.hw_contract_align,
-    )
-    if k_dim % req_div == 0:
-        return 0
-    if not pad_contracting:
-        raise ComputeCompatibilityError(
-            backend,
-            gemm,
-            f"Contracting dimension K={k_dim} is not divisible by required alignment "
-            f"{req_div} (set pad_contracting=True to auto-pad)",
-        )
-    return (-k_dim) % req_div
-
-
 def _prepare_operand_3d(
     op_in: Array | QArray,
     pass_slot: OperandSpec,
@@ -466,25 +420,18 @@ def _prepare_operand_3d(
     pad_k: int,
     backend: BackendName,
     gemm: str,
-) -> tuple[Array | QArray, bool]:
-    """Dequantize/pad a 3D operand into ``(work, is_prequantized)``."""
+) -> Array | QArray:
     if isinstance(op_in, QArray):
-        if backend == "emulated" or isinstance(pass_slot, HighPrecisionPass):
-            return (
-                _pad_float_contracting(
-                    _dequantize_canonical_qarray(op_in, jnp.float32), pad_k
-                ),
-                False,
-            )
-        return _pad_native_qarray_contracting(op_in, pad_k, gemm=gemm), True
-    return _pad_float_contracting(op_in, pad_k), False
+        if backend == "native" and not isinstance(pass_slot, HighPrecisionPass):
+            return _pad_native_qarray_contracting(op_in, pad_k, gemm=gemm)
+        op_in = _dequantize_canonical_qarray(op_in, jnp.float32)
+    return _pad_float_operand(op_in, pad_k)
 
 
 def _quantize_prepared_3d(
     op_work: Array | QArray,
     pass_slot: OperandSpec,
     *,
-    is_preq: bool,
     orig_is_q: bool,
     ctx: _BaseQuantizeContext,
     gemm: GemmRole,
@@ -492,7 +439,7 @@ def _quantize_prepared_3d(
     key: Array | None,
     shard_axes: ShardAxes | None,
 ) -> QArray | Array:
-    if is_preq or isinstance(pass_slot, HighPrecisionPass) or orig_is_q:
+    if isinstance(pass_slot, HighPrecisionPass) or orig_is_q:
         return op_work
     assert not isinstance(op_work, QArray)
     k_op = (
@@ -517,7 +464,6 @@ def _execute_canonical_gemm(
     shard_axes: ShardAxes | None = None,
     require_hardware: bool = False,
     return_lhs_xq: bool = False,
-    return_f32: bool = False,
 ) -> tuple[Array, QArray | None]:
     """Execute one canonical ``(B_flat, Free, Contracting)`` GEMM pass."""
     if backend == "emulated" and require_hardware:
@@ -542,9 +488,7 @@ def _execute_canonical_gemm(
         out = _exec_high_precision(
             lhs_arr,
             rhs_arr,
-            preferred_element_type=jnp.float32
-            if return_f32
-            else preferred_element_type,
+            preferred_element_type=preferred_element_type,
             precision=precision,
         )
         return out, None
@@ -574,17 +518,13 @@ def _execute_canonical_gemm(
         backend=backend,
         gemm=gemm,
     )
-    _validate_free_axis_block2d(
-        lhs_desc, m_flat, backend=backend, gemm=gemm, side="lhs"
-    )
-    _validate_free_axis_block2d(
-        rhs_desc, n_flat, backend=backend, gemm=gemm, side="rhs"
-    )
+    _validate_free_axis(lhs_desc, m_flat, backend=backend, gemm=gemm, side="lhs")
+    _validate_free_axis(rhs_desc, n_flat, backend=backend, gemm=gemm, side="rhs")
 
-    lhs_work, lhs_is_preq = _prepare_operand_3d(
+    lhs_work = _prepare_operand_3d(
         lhs_in, pass_spec.lhs, pad_k=pad_k, backend=backend, gemm=gemm
     )
-    rhs_work, rhs_is_preq = _prepare_operand_3d(
+    rhs_work = _prepare_operand_3d(
         rhs_in, pass_spec.rhs, pad_k=pad_k, backend=backend, gemm=gemm
     )
 
@@ -593,10 +533,8 @@ def _execute_canonical_gemm(
         out = _exec_high_precision(
             lhs_work,
             rhs_work,
-            preferred_element_type=jnp.float32
-            if return_f32
-            else preferred_element_type,
-            precision=precision,
+            preferred_element_type=preferred_element_type,
+            precision=jax.lax.Precision.HIGHEST if backend == "emulated" else precision,
         )
         return out, None
 
@@ -617,7 +555,6 @@ def _execute_canonical_gemm(
     lhs_exec = _quantize_prepared_3d(
         lhs_work,
         pass_spec.lhs,
-        is_preq=lhs_is_preq,
         orig_is_q=lhs_is_q,
         ctx=ctx,
         gemm=gemm,
@@ -628,7 +565,6 @@ def _execute_canonical_gemm(
     rhs_exec = _quantize_prepared_3d(
         rhs_work,
         pass_spec.rhs,
-        is_preq=rhs_is_preq,
         orig_is_q=rhs_is_q,
         ctx=ctx,
         gemm=gemm,
@@ -639,27 +575,18 @@ def _execute_canonical_gemm(
 
     if cls.lowering == "xla_fp8":
         assert isinstance(lhs_exec, QArray) and isinstance(rhs_exec, QArray)
-        out = _exec_xla_fp8(
-            lhs_exec,
-            rhs_exec,
-            preferred_element_type=preferred_element_type,
-            return_f32=return_f32,
-        )
+        out = _exec_xla_fp8(lhs_exec.values, rhs_exec.values)
+        out = _rescale_product(out, lhs_exec.scale, rhs_exec.scale)
     elif cls.lowering == "scaled_matmul":
         assert isinstance(lhs_exec, QArray) and isinstance(rhs_exec, QArray)
         out = _exec_scaled_matmul(
-            lhs_exec,
+            lhs_exec.values,
+            _expand_block2d_scale(lhs_exec),
             rhs_exec,
-            preferred_element_type=preferred_element_type,
-            return_f32=return_f32,
         )
+        out = _rescale_product(out, lhs_exec.global_scale, rhs_exec.global_scale)
     else:
-        out = _exec_emulated(
-            lhs_exec,
-            rhs_exec,
-            preferred_element_type=preferred_element_type,
-            return_f32=return_f32,
-        )
+        out = _exec_emulated(lhs_exec, rhs_exec)
 
     cached_xq = lhs_exec if (return_lhs_xq and isinstance(lhs_exec, QArray)) else None
-    return out, cached_xq
+    return out.astype(preferred_element_type), cached_xq

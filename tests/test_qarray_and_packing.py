@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import operator
 import tracemalloc
+from dataclasses import replace
 from typing import Any, BinaryIO, cast
 
 import jax
@@ -22,7 +23,7 @@ from tests.conftest import (
     assert_bitwise_equal as _assert_bitwise_equal,
 )
 
-from lignax import formats, numerics, presets
+from lignax import export_ops, formats, gather, numerics, presets, tree_nbytes
 from lignax.errors import PartitionedNodeError
 from lignax.packing import (
     deserialise_filter_spec,
@@ -31,6 +32,7 @@ from lignax.packing import (
     unpack_values,
     unpack_values_host,
     validate_codes_host,
+    validate_packed_values_host,
 )
 from lignax.qarray import QArray, pack_tree, quantize, unpack_tree, validate_sharding
 from lignax.rounding import ste_identity
@@ -45,6 +47,7 @@ from lignax.spec import (
     absmax,
     fixed,
     minmax,
+    per_channel_conv2d,
     per_channel_linear,
 )
 
@@ -329,7 +332,257 @@ class TestQArrayContractsAndParity:
         assert nv_exc.value.missing_fields == ("global_scale",)
 
 
+class TestGather:
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            presets.w8_per_channel,
+            QSpec(presets.w4_per_channel.encoding, absmax),
+            presets.nvfp4_2d,
+            presets.make_nf4(block_size=8),
+            QSpec(
+                Encoding(
+                    formats.get("int2"), (ScaleLevel(Block(-1, 8), symmetric=False),)
+                ),
+                minmax,
+            ),
+            QSpec(Encoding(formats.get("int4"), (ScaleLevel(Tensor()),)), absmax),
+            QSpec(Encoding(formats.get("int4"), (ScaleLevel(Channel((-2,))),)), absmax),
+            QSpec(
+                Encoding(
+                    formats.get("uint4"), (ScaleLevel(Block(-2, 16), symmetric=False),)
+                ),
+                minmax,
+            ),
+            QSpec(
+                Encoding(
+                    formats.get("uint4"),
+                    (ScaleLevel(Block2D((-1, -2), (8, 16)), symmetric=False),),
+                ),
+                minmax,
+            ),
+        ],
+    )
+    def test_selects_original_groups_before_decoding(self, spec):
+        x = jax.random.normal(jax.random.key(42), (32, 64))
+        q = quantize(x, spec, compute_dtype=jnp.bfloat16)
+        packed = q.pack()
+        # Full unpacked decode is a control for grouping, broadcasting and casting.
+        dense = np.asarray(q.dequantize())
+        ids = jnp.array([[17, 0, 17], [31, 15, 16]])
+        batched = jax.jit(gather)(packed, ids)
+        assert batched.dtype == jnp.bfloat16
+        np.testing.assert_array_equal(batched, dense[ids])
+        single = jax.checkpoint(lambda i: gather(packed, i))
+        np.testing.assert_array_equal(single(ids[0, 0]), dense[17])
+        np.testing.assert_array_equal(jax.jit(jax.vmap(single))(ids[0]), dense[ids[0]])
+        assert gather(packed, jnp.empty((2, 0), jnp.int32)).shape == (2, 0, 64)
+
+    def test_id_policy_odd_width_frozen_gradients_and_ir(self):
+        from jax.experimental import checkify
+
+        x = jnp.arange(257 * 5, dtype=jnp.float32).reshape(257, 5)
+        q = quantize(x, QSpec(presets.w4_per_channel.encoding, absmax)).pack()
+        ids = jnp.array([-257, -1, 0, 256, 257])
+        y = gather(q, ids)
+        assert bool(jnp.all(jnp.isnan(y[jnp.array([0, 1, 4])])))
+        expected = np.asarray(q.dequantize())[[0, 256]]
+        np.testing.assert_array_equal(y[2:4], expected)
+        for table in (q, q.unpack()):
+            host = jax.tree.map(np.asarray, table)
+            np.testing.assert_array_equal(gather(host, ids[2:4]), expected)
+        assert bool(jnp.isnan(gather(q, jnp.uint32(2**32 - 1))).all())
+        np.testing.assert_array_equal(gather(q, jnp.int8(0)), expected[0])
+        assert bool(jnp.isnan(gather(q, 1 << 64)).all())
+        for dtype in (np.int64, np.uint64):
+            # Narrowing large NumPy IDs to int32 would silently select row zero.
+            wide = np.array([256, 1 << 32], dtype=dtype)
+            rows = gather(q, wide)
+            np.testing.assert_array_equal(rows[0], expected[1])
+            assert bool(jnp.isnan(rows[1]).all())
+        checked = jax.jit(checkify.checkify(lambda i: gather(q, i, mode="checked")))
+        assert "outside" in str(checked(ids)[0].get())
+        assert checked(ids[2:4])[0].get() is None
+
+        # A checkify reduction can fuse with the input cast on CUDA.
+        narrow = np.zeros((16, 64), np.int8)
+        narrow[-1, -1] = -1
+        for dtype in (jnp.int2, jnp.int4):
+            err, rows = checked(jnp.asarray(narrow, dtype))
+            assert "outside" in str(err.get())
+            np.testing.assert_array_equal(rows[0, 0], expected[0])
+            assert bool(jnp.isnan(rows[-1, -1]).all())
+        for table, index in ((q, ids), (q.unpack(), ids[:0])):
+            with pytest.raises(ValueError, match="represent NaN"):
+                gather(replace(table, compute_dtype="float4_e2m1fn"), index)
+        for bad in (jnp.array(1.0), jnp.array(False)):
+            with pytest.raises(TypeError, match="integer"):
+                gather(q, bad)
+        with (
+            export_ops.lowering_context(mode="plain_onnx"),
+            pytest.raises(ValueError, match="ONNX export"),
+        ):
+            gather(q, 0)
+
+        def loss(scales, adapter):
+            return (gather(replace(q, scale=scales), ids[2:4]) * adapter).sum()
+
+        ds, da = jax.grad(loss, argnums=(0, 1))(q.scale, jnp.ones((5,)))
+        np.testing.assert_array_equal(ds, jnp.zeros_like(ds))
+        np.testing.assert_array_equal(da, expected.sum(0))
+        trace = jax.make_jaxpr(gather)(q, ids)
+        assert all(
+            getattr(v.aval, "shape", None) != (257, 5)
+            for eqn in trace.jaxpr.eqns
+            for v in eqn.outvars
+        )
+
+    @pytest.mark.parametrize(
+        "axis_type", [jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Auto]
+    )
+    def test_explicit_vocabulary_and_id_shards(self, axis_type):
+        if jax.device_count() < 4:
+            pytest.skip("requires a 2 x 2 device mesh")
+        P = jax.sharding.PartitionSpec
+        mesh = jax.sharding.Mesh(
+            np.array(jax.devices()[:4]).reshape(2, 2),
+            ("v", "dp"),
+            axis_types=(axis_type,) * 2,
+        )
+        q = quantize(
+            jnp.arange(32 * 32, dtype=jnp.float32).reshape(32, 32),
+            QSpec(presets.w4_per_channel.encoding, absmax),
+        ).pack()
+        ids = jnp.array([31, 0, 17, 0])
+        expected = np.asarray(q.dequantize())[ids]
+        with jax.set_mesh(mesh):
+            sharded = jax.device_put(q, jax.sharding.NamedSharding(mesh, P("v")))
+            batch = jax.device_put(ids, jax.sharding.NamedSharding(mesh, P("dp")))
+            out = jax.jit(
+                lambda table, index: gather(table, index, out_sharding=P("dp", None))
+            )(sharded, batch)
+            assert out.sharding.is_equivalent_to(
+                jax.sharding.NamedSharding(mesh, P("dp", None)), ndim=2
+            )
+            np.testing.assert_array_equal(out, expected)
+
+            # Split the sequence axis independently of the table's features.
+            sharded = replace(
+                q,
+                values=jax.device_put(
+                    q.values, jax.sharding.NamedSharding(mesh, P(None, "v"))
+                ),
+            )
+            tokens = jax.device_put(
+                ids.reshape(2, 2), jax.sharding.NamedSharding(mesh, P(None, "dp"))
+            )
+            out_spec = P(None, "dp", "v")
+            matrix = jax.jit(
+                lambda table, index: gather(table, index, out_sharding=out_spec)
+            )(sharded, tokens)
+            assert matrix.sharding.is_equivalent_to(
+                jax.sharding.NamedSharding(mesh, out_spec), ndim=3
+            )
+            np.testing.assert_array_equal(matrix, expected.reshape(2, 2, 32))
+
+
 class TestPackingGoldenVectorsAndSharding:
+    @pytest.mark.parametrize("tail", [(1, 3, 3), (9, 1, 1)])
+    @pytest.mark.parametrize(
+        ("dtype", "row", "packed_row", "pad_last"),
+        [
+            ("int4", range(-4, 5), [0xDC, 0xFE, 0x10, 0x32, 0x04], 1),
+            ("int2", [-2, -1, 0, 1] * 2 + [-2], [0x4E, 0x4E, 0x02], 3),
+        ],
+    )
+    def test_packed_rows_reconstruct_distinct_kernels_in_scan(
+        self, tail, dtype, row, packed_row, pad_last
+    ):
+        enc = Encoding(
+            formats.get(dtype), (ScaleLevel(per_channel_conv2d()),), row_ndim=3
+        )
+        assert Encoding.from_dict(enc.to_dict()) == enc
+        shape = (2, 32, *tail)
+        codes = np.broadcast_to(np.array(row, dtype), (2, 32, 9)).reshape(shape)
+        q = QArray.from_parts(jnp.asarray(codes), jnp.ones((2, 32, 1, 1, 1)), enc)
+        packed = jax.jit(QArray.pack)(q)
+        golden = np.broadcast_to(
+            np.array(packed_row, np.uint8), (2, 32, len(packed_row))
+        )
+        np.testing.assert_array_equal(packed.values, golden)
+        layout = enc.layout(shape, "float32", packed=True)
+        assert layout.unpacked_tail_shape == packed.unpacked_tail_shape == tail
+        assert packed.nbytes == layout.nbytes == 2 * 32 * (len(packed_row) + 4)
+        assert packed.logical_shape == shape
+        assert packed.unpack().unpacked_tail_shape == ()
+        restored = QArray.from_parts(
+            packed.values,
+            packed.scale,
+            enc,
+            packed=True,
+            pad_last=pad_last,
+            unpacked_tail_shape=tail,
+        )
+        _, scanned = jax.lax.scan(lambda c, x: (c, x.dequantize()), None, restored)
+        np.testing.assert_array_equal(scanned, codes.astype(np.float32))
+        np.testing.assert_array_equal(jax.vmap(QArray.unpack)(packed).values, codes)
+        host, did_pack, pad = pack_values_host(codes, enc.format, layout=layout)
+        assert did_pack and pad == pad_last
+        np.testing.assert_array_equal(host, golden)
+        np.testing.assert_array_equal(
+            unpack_values_host(host, enc.format, pad, layout=layout), codes
+        )
+        with pytest.raises(ValueError, match="does not match"):
+            pack_values_host(codes.reshape((2, 32, 3, 1, 3)), enc.format, layout=layout)
+        for bad in ((), (3, 3), (1, 1, 10), (-1, -1, 9)):
+            with pytest.raises(ValueError, match="unpacked_tail_shape"):
+                QArray.from_parts(
+                    packed.values,
+                    packed.scale,
+                    enc,
+                    packed=True,
+                    pad_last=pad_last,
+                    unpacked_tail_shape=bad,
+                )
+
+    def test_row_encoding_eligibility_storage_and_partition_limits(self):
+        fmt = formats.get("int4")
+        for gran in [Channel((-1,)), Tensor((-2, -1)), Block(-1, 4), Block2D()]:
+            with pytest.raises(ValueError, match="row"):
+                Encoding(fmt, (ScaleLevel(gran),), row_ndim=3)
+        for bad in [True, 0, -1, 1.5]:
+            with pytest.raises(ValueError, match="row_ndim"):
+                Encoding(fmt, (ScaleLevel(Tensor()),), row_ndim=bad)
+        enc = Encoding(fmt, (ScaleLevel(Tensor()),), row_ndim=3)
+        with pytest.raises(ValueError, match="row_ndim"):
+            enc.layout((4, 4), "float32")
+        shape = (384, 384, 1, 1)
+        assert enc.layout(shape, "float32", packed=True).values.shape == (384, 192)
+        assert (
+            replace(enc, row_ndim=1).layout(shape, "float32", packed=True).nbytes
+            == 147456 + 4
+        )
+        assert enc.layout(shape, "float32", packed=True).nbytes == 73728 + 4
+
+        model = quantize(jnp.ones((4, 8, 1, 1)), QSpec(enc, absmax)).pack()
+        mesh = jax.sharding.AbstractMesh((2,), ("tp",))
+        P = jax.sharding.PartitionSpec
+        validate_sharding(model, P("tp", None, None, None), mesh=mesh)
+        for axis in (1, 2, 3):
+            with pytest.raises(ValueError, match="flattened row"):
+                validate_sharding(model, P(*(None,) * axis, "tp"), mesh=mesh)
+        with pytest.raises(ValueError, match="Non-divisible shard"):
+            validate_sharding(
+                model, replace(model, values=P("tp"), scale=P("tp")), mesh=mesh
+            )
+        weights = quantize(
+            jnp.ones((4, 5)), QSpec(presets.w4_per_channel.encoding, absmax)
+        )
+        pair = (model, weights)
+        assert tree_nbytes(pair, packed=None) == (16 + 4) + (20 + 16)
+        assert tree_nbytes(pair, packed=True) == (16 + 4) + (12 + 16)
+        assert tree_nbytes(pair, packed=False) == (32 + 4) + (20 + 16)
+
     def test_lsb_first_golden_byte_vectors_all_packed_formats(self) -> None:
         # 1. int4 with odd length 5: [-8, -1, 0, 7, -3] -> nibbles [8, 15, 0, 7, 13, 0(pad)]
         # Bytes (LSB-first): [0xF8, 0x70, 0x0D]
@@ -384,6 +637,9 @@ class TestPackingGoldenVectorsAndSharding:
         np.testing.assert_array_equal(
             np.asarray(packed_i2.unpack().values, dtype=np.int32),
             np.array([-2, -1, 0, 1, -1]),
+        )
+        np.testing.assert_array_equal(
+            jax.jit(QArray.dequantize)(packed_i2), [-2, -1, 0, 1, -1]
         )
 
         # 4. uint2 with length 4: [0, 1, 2, 3] -> 0 | (1<<2) | (2<<4) | (3<<6) = 0xE4
@@ -913,6 +1169,33 @@ class _DummySubByteInt8Format:
 
 class TestHostPackingAndCodeValidation:
     @pytest.mark.parametrize(
+        "name,bad_byte", [("int3", 0x40), ("int4_narrow", 0x08), ("int2_narrow", 0x20)]
+    )
+    def test_packed_validation_checks_row_ends_and_lanes_across_chunks(
+        self, name, bad_byte
+    ):
+        fmt = formats.get(name)
+        enc = Encoding(fmt, (ScaleLevel(Channel((-1,))),))
+        layout = enc.layout((5, 131075), "float32", packed=True)
+        buf = np.zeros(layout.values.shape, np.uint8)
+
+        def validate(a):
+            validate_packed_values_host(a, fmt, layout.pad_last, layout=layout)
+
+        validate(buf)
+        with pytest.raises(ValueError, match="shape"):
+            validate(buf[1:])
+        with pytest.raises(ValueError, match="padding"):
+            validate_packed_values_host(buf, fmt, 0, layout=layout)
+        buf[2, -1] = 0x80
+        with pytest.raises(ValueError, match="padding bits"):
+            validate(buf)
+        buf[2, -1] = 0
+        buf.flat[65536] = bad_byte
+        with pytest.raises(ValueError, match="out of range"):
+            validate(buf)
+
+    @pytest.mark.parametrize(
         ("fmt", "shape", "codes_i32"),
         [
             (formats.get("int2"), (2, 5), [-2, -1, 0, 1, -1, 1, 0, -2, -1, 0]),
@@ -1259,6 +1542,12 @@ class TestHostPackingAndCodeValidation:
             )
             assert did_pack is True
             assert pack_peak <= vals.nbytes + const_overhead
+            _, checked_peak = _measure_peak(
+                lambda p=packed, f=fmt, pl=pad_last: validate_packed_values_host(
+                    p, f, pl
+                )
+            )
+            assert checked_peak <= const_overhead
 
             unpacked, unpack_peak = _measure_peak(
                 lambda p=packed, f=fmt, pl=pad_last: unpack_values_host(p, f, pl)

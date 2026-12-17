@@ -35,6 +35,15 @@ uv run --locked coverage combine
 uv run --locked coverage report
 ```
 
+The [guide checks](../tests/test_docs_snippets.py) run the README and each top-level guide in a fresh directory. Python
+blocks on the same page share variables and run in order. Keep the examples offline. The compute guide needs a
+four-device mesh. To check all examples on CPU, run
+
+```sh
+JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \
+  uv run --locked python -m pytest -q tests/test_docs_snippets.py
+```
+
 ## Architecture and Stability Tiers
 
 Lignax is structured into a strict 15-tier acyclic runtime import DAG
@@ -50,8 +59,9 @@ enforced by an AST import-DAG test in `tests/test_export_ops.py`) and two stabil
 - **Layer 2 — Storage and QAT PyTree Nodes (`Normative`):** Frozen `@dataclass(frozen=True, eq=False)` PyTree nodes
   (`QArray`, `FakeQuantized`, `DynamicQuantizer`, `StaticQuantizer`, `LearnedQuantizer`) registered with `GetAttrKey`,
   live native `ml_dtypes` storage with explicit checkpoint `pack()`/`unpack()`, pure-NumPy host packing and code
-  validation (`pack_values_host`, `unpack_values_host`, `validate_codes_host`), pure-JAX 1-byte `ml_dtypes`
-  `deserialise_filter_spec`, `compute_dtype` preservation, and Whole-Node Integrity guards.
+  validation (`pack_values_host`, `unpack_values_host`, `validate_codes_host`, `validate_packed_values_host`), indexed
+  `gather` before decoding, pure-JAX 1-byte `ml_dtypes` `deserialise_filter_spec`, `compute_dtype` preservation, and
+  Whole-Node Integrity guards.
 - **Layer 3 — Plans, Lifecycle, Roles, Telemetry, Lazy PTQ/Allocation, and Low-Precision Compute (`Normative`):**
   Declarative `QuantPlan` rules (with $O(1)$ exact-path `Or` indexing and `escape_glob_path`) compiled into
   schema-versioned `PlanManifest` JSON (`compile_plan`, `extract_manifest`), single-pass `explain`, lifecycle transforms

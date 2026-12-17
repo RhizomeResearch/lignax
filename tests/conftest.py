@@ -16,46 +16,28 @@ import jax.tree_util as jtu
 import numpy as np
 
 
-def _register_dataclass_pytree[T](cls: type[T]) -> type[T]:
-    field_names = tuple(f.name for f in fields(cls))  # ty: ignore[invalid-argument-type]
-
-    def _flatten_with_keys(node: Any) -> tuple[list[tuple[jtu.GetAttrKey, Any]], None]:
-        return [
-            (jtu.GetAttrKey(name), getattr(node, name)) for name in field_names
-        ], None
-
-    def _flatten(node: Any) -> tuple[list[Any], None]:
-        return [getattr(node, name) for name in field_names], None
-
-    def _unflatten(_aux: None, children: Any) -> Any:
-        return cls(*children)
-
-    jtu.register_pytree_with_keys(cls, _flatten_with_keys, _unflatten, _flatten)
-    return cls
-
-
-@_register_dataclass_pytree
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class MockLinear:
     weight: Any
     bias: Any = None
 
 
-@_register_dataclass_pytree
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class MockConv2d:
     weight: Any
     bias: Any = None
 
 
-@_register_dataclass_pytree
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class MockNorm:
     weight: Any
     bias: Any
 
 
-@_register_dataclass_pytree
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class MockLoRALinear:
     base: Any
@@ -63,7 +45,7 @@ class MockLoRALinear:
     lora_b: Any
 
 
-@_register_dataclass_pytree
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class MockBlock:
     norm: Any
@@ -73,7 +55,7 @@ class MockBlock:
     fc2: Any
 
 
-@_register_dataclass_pytree
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class MockViT:
     patch_embed: Any
@@ -251,6 +233,37 @@ def ref_onnx_dequantize_linear(
     else:
         delta = q_f32
     return (delta * s_f32).astype(out_dtype)
+
+
+def assert_int4_scan_gradient(
+    actual: jax.Array, x: jax.Array, weights: jax.Array, *, signed: bool
+) -> None:
+    """Differentiate the cropped BF16 chain in NumPy, without scan or saved codes."""
+    w = np.asarray(weights, np.float32)[:, : x.shape[-1]]
+    if signed:
+        scale = np.max(np.abs(w), axis=-1, keepdims=True) / 7
+        zp = None
+        codes = ref_onnx_quantize_linear(w, scale, zp, -7, 7)
+    else:
+        low = np.minimum(w.min(axis=-1, keepdims=True), 0)
+        high = np.maximum(w.max(axis=-1, keepdims=True), 0)
+        scale = high / 15 - low / 15
+        zp = np.rint(-low / scale)
+        codes = ref_onnx_quantize_linear(w, scale, zp, 0, 15)
+    kernels = ref_onnx_dequantize_linear(codes, scale, zp, x.dtype).astype(np.float32)
+
+    # Each forward carry and each cotangent rounds after the FP32 product.
+    y = np.asarray(x, np.float32)
+    for kernel in kernels:
+        y = (y @ kernel.T).astype(x.dtype).astype(np.float32)
+    dy = 2 * y
+    for kernel in reversed(kernels):
+        dy = (dy @ kernel).astype(x.dtype).astype(np.float32)
+
+    assert actual.shape == x.shape and actual.dtype == x.dtype
+    # Allow BF16 rounding across the six contractions, including small residuals.
+    error = np.linalg.norm(np.asarray(actual, np.float32) - dy) / np.linalg.norm(dy)
+    assert error <= 1e-2, (signed, weights.shape, error)
 
 
 def build_raw_npy_bytes(

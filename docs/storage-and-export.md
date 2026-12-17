@@ -1,7 +1,8 @@
 # Storage, Checkpoints, and Export
 
 This guide covers `QArray` in-memory storage, sub-byte checkpoint packing, sharding validation, 1-byte `ml_dtypes`
-deserialization, and the provisional `lignax.export_ops` ONNX lowering seam.
+deserialization, and the provisional `lignax.export_ops` ONNX lowering seam. Run the Python examples in order. The
+checkpoint example uses the weight and packed model from the first two examples.
 
 ## `QArray` Storage Model
 
@@ -15,12 +16,13 @@ deserialization, and the provisional `lignax.export_ops` ONNX lowering seam.
     `encoding.format.native_dtype`).
   - `global_scale`: present as a PyTree child **only** when `len(encoding.scales) == 2` (two-level encodings such as
     NVFP4, stored in `float32`).
-- **Static `aux_data`:** `(encoding, compute_dtype, packed, pad_last)`.
+- **Static `aux_data`:** `(encoding, compute_dtype, packed, pad_last, unpacked_tail_shape)`.
 
 Create a `QArray` with `lignax.quantize(x, spec)` or validate externally supplied arrays with `QArray.from_parts(...)`:
 
 ```python
 import jax.numpy as jnp
+
 import lignax
 from lignax import formats
 
@@ -34,36 +36,105 @@ w4_absmax = lignax.QSpec(
 )
 q = lignax.quantize(w, w4_absmax)
 
-q.logical_shape  # (8, 16)
-q.nbytes         # live byte count across values + scale (+ optional zero_point/global_scale)
-w_hat = q.dequantize()           # returns bfloat16; applies stop_gradient to all QArray leaves
-w_f32 = q.dequantize("float32")  # explicit output dtype override
+assert q.logical_shape == (8, 16)
+assert q.nbytes == 8 * (16 + 4)  # 16 native codes and one FP32 scale per row
+w_hat = q.dequantize()  # bfloat16
+w_f32 = q.dequantize("float32")
 ```
 
-Because `dequantize()` applies `jax.lax.stop_gradient` to every stored leaf, gradients never flow into frozen `QArray`
-weights even during fine-tuning (such as QLoRA) if a caller omits `trainable_mask`.
+`dequantize()` applies `jax.lax.stop_gradient` to every stored leaf. During fine-tuning, also exclude frozen weights
+from optimizer state and weight decay with a [trainable mask](plans-and-qat.md#semantic-roles-and-optimizer-masks).
 
 ## Sub-Byte Checkpoint Packing
 
-Live `QArray`s keep `values` in native `ml_dtypes` for clean execution, `vmap`, `lax.scan`, and ONNX export. Before
-writing a checkpoint to disk, pack sub-byte formats (`bits <= 4`) into dense `uint8` lanes along axis `-1`:
+Use native `ml_dtypes` for general execution and ONNX export. Embedding lookup can keep a packed table on device. Before
+writing a checkpoint to disk, pack sub-byte formats (`bits <= 4`) into dense `uint8` lanes. Each row spans the final
+axis by default.
 
 ```python
-packed_model = lignax.pack_tree(q_model)    # packs every QArray leaf (idempotent)
-live_model = lignax.unpack_tree(packed_model)  # unpacks back to native ml_dtypes (idempotent)
+q_model = {"weight": q}
+packed_model = lignax.pack_tree(q_model)
+live_model = lignax.unpack_tree(packed_model)
+assert packed_model["weight"].nbytes == 8 * (8 + 4)
+assert jnp.array_equal(live_model["weight"].dequantize(), w_hat)
 ```
 
-Packing details:
+Packing and unpacking are idempotent.
 
-- **Lane layout:** LSB-first along axis `-1` (`lanes_per_byte`: 4 lanes/byte for 2-bit formats; 2 lanes/byte for 3-bit
-  and 4-bit formats).
-- **Trailing padding:** If `logical_shape[-1]` is not divisible by `lanes_per_byte`, `pad_last`
-  (`0 <= pad_last < lanes`) records the trailing zero-fill lane count. Storing `pad_last` instead of a full
-  `logical_shape` keeps packed `QArray`s invariant under leading-axis `vmap` and `lax.scan`.
+- **Lane layout:** LSB-first within a row (`lanes_per_byte`: 4 lanes/byte for 2-bit formats; 2 lanes/byte for 3-bit and
+  4-bit formats).
+- **Trailing padding.** Compute the row width as the product of the last `encoding.row_ndim` dimensions.
+  `pad_last = (-width) % lanes_per_byte` records the number of zero lanes after each row. Packing multiple trailing axes
+  also stores their original sizes for unpacking. For example, an INT4 tensor of shape `(8, 8, 1, 1)` with `row_ndim=3`
+  needs no padding. With the default `row_ndim=1`, each row needs one extra lane.
 - **No-op formats:** Formats with `bits >= 5` (e.g. `int8`, `fp8_e4m3fn`) and 0D scalars are left unchanged
   (`packed=False`, `pad_last=0`).
 - **Auto-unpack on dequantize:** `q.dequantize()` automatically unpacks if `q.packed` is `True`, though keeping live
   models unpacked avoids redundant bit-unpacking work on every forward pass.
+
+### Indexed lookup
+
+`lignax.gather` selects rows of a frozen rank-two table, along with their original scale and zero-point groups. It
+unpacks only the selected codes. Integer IDs of any shape give `(*ids.shape, width)` in the table's compute dtype.
+Negative and out-of-vocabulary IDs produce NaN rows. Use a compute dtype with NaNs, such as BF16 or FP32. An FP4 table
+is valid for storage, but `float4_e2m1fn` cannot be the result dtype. Validate wide integer IDs on the host before
+passing them to JAX, or enable 64-bit support first. With 64-bit support disabled, an invalid 64-bit ID can narrow to a
+valid index before the compiled check runs. To propagate a checked error under JIT, functionalize the check before
+compiling.
+
+```python
+import jax
+import jax.numpy as jnp
+from jax.experimental import checkify
+
+import lignax
+
+weights = jnp.arange(35, dtype=jnp.float32).reshape(5, 7)
+spec = lignax.QSpec(lignax.presets.w4_per_channel.encoding, lignax.absmax)
+table = lignax.quantize(weights, spec, compute_dtype="bfloat16").pack()
+ids = jnp.array([[3, 0, 3]])
+rows = jax.jit(lignax.gather)(table, ids)
+assert rows.shape == (1, 3, 7)
+checked = checkify.checkify(lambda t, i: lignax.gather(t, i, mode="checked"))
+err, result = jax.jit(checked)(table, ids)
+err.throw()
+assert lignax.tree_nbytes(table, packed=None) == 5 * (4 + 4)
+```
+
+Use `out_sharding=` for explicit placement of the result. Table leaves have stopped gradients. This operation requires
+`row_ndim=1` and does not support ONNX lowering. Check the memory and communication cost of a sharded lookup on your
+actual mesh.
+
+### Convolution kernels and byte counts
+
+Use `Encoding(..., row_ndim=3)` for a sub-byte OIHW kernel with a single scale per output channel. This flattens I, H
+and W for storage only. An `(8, 9, 1, 1)` INT4 kernel then takes 40 code bytes and 32 FP32 scale bytes. Packing each
+one-element final axis separately takes 72 code bytes. Only tensor scales or channel scales reducing the complete tail
+are supported. Keep each packed row together when sharding.
+
+```python
+import jax.numpy as jnp
+import numpy as np
+
+import lignax
+
+enc = lignax.Encoding(
+    lignax.formats.get("int4"), (lignax.ScaleLevel(lignax.per_channel_conv2d()),), row_ndim=3
+)
+x = jnp.ones((8, 9, 1, 1), dtype=jnp.float32)
+q_conv = lignax.quantize(x, lignax.QSpec(enc, lignax.absmax))
+layout = enc.layout(x.shape, "float32", packed=True)
+data, _, pad = lignax.pack_values_host(np.asarray(q_conv.values), enc.format, layout=layout)
+lignax.validate_packed_values_host(data, enc.format, pad, layout=layout)
+assert data.shape == (8, 5) and layout.nbytes == 72
+assert lignax.unpack_values_host(data, enc.format, pad, layout=layout).shape == x.shape
+```
+
+Derive `layout` from the trusted logical shape and encoding. When constructing a packed `QArray.from_parts` directly,
+pass both `pad_last=layout.pad_last` and `unpacked_tail_shape=layout.unpacked_tail_shape`. Use
+`tree_nbytes(tree, packed=None)` for a mixed tree as stored, `packed=True` to project packed payload bytes and
+`packed=False` (the default) to project native host bytes. File headers, aliasing and allocator overhead are separate.
+XLA may already pack native sub-byte arrays on device.
 
 ### Pure-NumPy Host Packing & Untrusted-Code Validation
 
@@ -71,19 +142,31 @@ For streamed checkpoint I/O (such as `safetensors`) that must stay on host RAM w
 per-shape XLA compilation, use the pure-NumPy host codecs exported from `lignax` and `lignax.packing`:
 
 ```python
+import ml_dtypes
 import numpy as np
-import lignax
 
+import lignax
+from lignax import formats
+
+fmt = formats.get("int4_narrow")
+values_np = np.array([[-7, 0, 7]], dtype=ml_dtypes.int4)
+layout = lignax.presets.w4_per_channel.encoding.layout(values_np.shape, "float32", packed=True)
 packed_u8, did_pack, pad_last = lignax.pack_values_host(values_np, fmt)
+assert did_pack and pad_last == 1
+np.testing.assert_array_equal(packed_u8, [[0x09, 0x07]])
+lignax.validate_packed_values_host(packed_u8, fmt, pad_last, layout=layout)
 unpacked_np = lignax.unpack_values_host(packed_u8, fmt, pad_last, align_bytes=64)
-lignax.validate_codes_host(unpacked_np, fmt)  # standalone bounds check across bit widths 2..16
+lignax.validate_codes_host(unpacked_np, fmt)
+np.testing.assert_array_equal(unpacked_np.astype(np.int8), [[-7, 0, 7]])
 ```
 
 - `pack_values_host` and `unpack_values_host` use the exact same last-axis LSB-first layout as `pack_tree`/`unpack_tree`
   with zero JAX device calls and zero `int32` widening.
-- `unpack_values_host(..., align_bytes=64)` returns a single 64-byte-aligned C-contiguous NumPy array ready for
-  zero-copy CPU `jax.device_put(..., may_alias=True)`, fails closed (`ValueError`) on non-zero trailing `pad_last` bits,
-  and delegates decoded code-range checks to `validate_codes_host`.
+- `validate_packed_values_host(packed_u8, fmt, pad_last, layout=layout)` checks the expected packed shape, padding and
+  restricted code ranges in bounded chunks without allocating unpacked weights.
+- `unpack_values_host(..., align_bytes=64)` returns a 64-byte-aligned C-contiguous NumPy array. A CPU
+  `jax.device_put(..., may_alias=True)` may reuse that buffer. The decoder raises `ValueError` for nonzero padding and
+  delegates code-range checks to `validate_codes_host`.
 - `validate_codes_host` validates untrusted host `np.ndarray` codes across all bit widths `2..16` (failing closed on
   narrow/odd `IntFormat` bounds, dirty upper bits on narrow/odd sub-byte `ml_dtypes`, and `CodebookFormat` indices
   outside `[0, len(fmt.levels) - 1]`), returning in $O(1)$ on `FloatFormat`, full-range integer formats, and 256-level
@@ -98,7 +181,6 @@ host before entering `shard_map` / `jit`:
 ```python
 import jax
 from jax.sharding import NamedSharding, PartitionSpec as P
-import lignax
 
 mesh = jax.sharding.AbstractMesh((2,), ("tp",))
 sharding = NamedSharding(mesh, P(None, "tp"))
@@ -109,110 +191,141 @@ lignax.validate_sharding(packed_model, sharding)
 ```
 
 `shardings` may be a single `NamedSharding` / `PartitionSpec` / `None`, a tree matching `tree`'s container structure, or
-a tree with per-child `QArray` sharding specs.
+a tree with per-child `QArray` sharding specs. The example checks the packed codes. For actual placement, replicate the
+`(8, 1)` scale across `tp` when splitting codes along the last axis.
 
-## Checkpoint Save and Zero-Allocation Reload
+## Checkpoint Save and Reload with a Shape-Only Template
 
-### Why `deserialise_filter_spec` Exists
+Several one-byte `ml_dtypes` formats share the same NumPy `V1` descriptor. A `.npy` header alone cannot distinguish
+them. `lignax.deserialise_filter_spec` reads leaves in tree order and uses the template to recover their intended
+dtypes. Build the template from a trusted encoding and model structure.
 
-`.npy`-based checkpointers (such as `eqx.tree_serialise_leaves`) serialize 1-byte `ml_dtypes` using custom NumPy headers
-(`descr='<V1'` for `int2`, `uint2`, `int4`, `uint4`, `float4_e2m1fn`, `float8_e4m3fn`, `float8_e8m0fnu`; `descr='<f1'`
-for `float8_e5m2`). Standard `jnp.load` / `np.load` only special-cases `V2` (`bfloat16`), failing on `<V1` and `<f1`
-streams.
+For a QAT model, first freeze its weights with `lignax.convert`. For the already frozen `q_model` above, store the
+manifest alongside the packed leaves. Here an in-memory stream stands in for a file.
 
-`lignax.deserialise_filter_spec(f, x, *, fallback=None)` is a pure-JAX drop-in deserializer that safely validates `.npy`
-headers and restores all eight 1-byte `ml_dtypes` alongside standard JAX arrays, NumPy arrays, scalars, and `bfloat16`
-(`V2`) leaves.
+```python
+import io
 
-### Save and Reload Workflow
+import jax
+import numpy as np
 
-1. **Save:**
+manifest_json = lignax.extract_manifest(q_model).to_json()
+payload = io.BytesIO()
+for leaf in jax.tree.leaves(packed_model):
+    np.save(payload, np.asarray(leaf), allow_pickle=False)
+```
 
-   - Freeze the trained model with `q_model = lignax.convert(qat_model)`.
-   - Extract the manifest: `manifest = lignax.extract_manifest(q_model)`.
-   - Pack sub-byte weights: `packed_model = lignax.pack_tree(q_model)`.
-   - Persist `manifest.to_json()` (and optionally `manifest.fingerprint()`) alongside the serialized leaves of
-     `packed_model`.
+At reload, use `jax.eval_shape` or `jax.ShapeDtypeStruct` to describe the float model. Verify the saved manifest against
+the expected plan before reading the leaves. Template construction allocates no weight buffers. Loading the arrays and
+unpacking them require memory.
 
-1. **Reload (zero device allocation for template construction):**
+```python
+abstract_model = {"weight": jax.ShapeDtypeStruct((8, 16), jnp.bfloat16)}
+plan = lignax.QuantPlan(rules=[lignax.Rule(pattern="weight", spec=w4_absmax)])
+expected_manifest = lignax.compile_plan(abstract_model, plan)
+checkpoint_manifest = lignax.PlanManifest.from_json(manifest_json)
+lignax.verify_plan_compatibility(
+    abstract_model, expected_manifest, checkpoint_manifest=checkpoint_manifest
+)
+template = lignax.converted_template(abstract_model, expected_manifest, packed=True)
 
-   - Build a float abstract model (`abstract_model = jax.eval_shape(...)`).
+payload.seek(0)
+loaded = jax.tree.map(lambda leaf: lignax.deserialise_filter_spec(payload, leaf), template)
+restored = lignax.unpack_tree(loaded)
+assert jnp.array_equal(restored["weight"].dequantize(), w_hat)
+```
 
-   - Load `checkpoint_manifest = lignax.PlanManifest.from_json(payload)`.
-
-   - Verify compatibility against the expected manifest (catches path, shape, dtype, and `<V1` format-swap mismatches
-     via the `sha256` fingerprint before reading any bytes):
-
-     ```python
-     lignax.verify_plan_compatibility(
-         abstract_model,
-         expected_manifest,
-         checkpoint_manifest=checkpoint_manifest,
-     )
-     ```
-
-   - Build a zero-allocation packed `QArray` template preserving `compute_dtype`:
-
-     ```python
-     template = lignax.converted_template(abstract_model, expected_manifest, packed=True)
-     ```
-
-   - Deserialize leaves into `template` using `lignax.deserialise_filter_spec` (for example,
-     `eqx.tree_deserialise_leaves(path, template, filter_spec=lignax.deserialise_filter_spec)`), then call
-     `q_model = lignax.unpack_tree(loaded_packed)` to restore live native `ml_dtypes`.
+With Equinox, use `eqx.tree_deserialise_leaves(path, template, filter_spec=lignax.deserialise_filter_spec)` for a
+checkpoint saved by `eqx.tree_serialise_leaves`. The manifest fingerprint covers quantized paths, shapes, encodings and
+compute dtypes. Verify the integrity of the payload separately.
 
 ## ONNX Export Seam (`lignax.export_ops`) *(Provisional)*
 
-`lignax.export_ops` defines flat, unpacked trace-time lowering boundaries for ONNX exporters such as `jax2onnx` without
-introducing any ONNX dependency into Lignax:
+Lignax exposes two flat operations for unpacked arrays. An exporter can lower them without adding ONNX dependencies to
+Lignax.
 
 - `export_ops.dequantize_linear(codes, scale, zero_point, *, axis, block_size, out_dtype)`
 - `export_ops.quantize_dequantize_linear(x, scale, zero_point, *, qmin, qmax, code_dtype, axis, block_size, out_dtype=None, estimator=ste_clipped)`
-- `export_ops.lowering_context(*, dequantize=None, qdq=None, mode="default")`
 
-Both `QArray.dequantize()` and `StaticQuantizer.__call__()` automatically route through `export_ops` whenever an
-encoding is ONNX-eligible.
+### Choose how to trace the model
+
+`export_ops.lowering_context(mode="default")` selects the lowering for the current trace. The default keeps ordinary JAX
+training and inference behavior. Use `"qdq"` to preserve quantization boundaries or `"plain_onnx"` for arithmetic
+export. Enter the context around the **entire conversion**, including any deferred function bodies. Trace a fresh
+function in that context. A previously compiled `jax.jit` function may reuse a trace from another mode.
+
+This example inspects the JAX representation before conversion. It needs no exporter installed.
+
+```python
+import jax
+import jax.numpy as jnp
+
+import lignax
+from lignax import export_ops
+
+x = jnp.linspace(-1.0, 1.0, 64).reshape(2, 32)
+weights = lignax.quantize(x, lignax.presets.w8_per_channel)
+
+with export_ops.lowering_context(mode="qdq"):
+    traced = jax.make_jaxpr(lambda w: w.dequantize())(weights)
+
+assert any(eqn.primitive.name == "lignax.dequantize_linear" for eqn in traced.jaxpr.eqns)
+
+activation = lignax.DynamicQuantizer(lignax.presets.mxfp4)
+with export_ops.lowering_context(mode="plain_onnx"):
+    values = jax.jit(activation)(x)
+
+assert values.shape == x.shape
+```
+
+**Q/DQ export** binds the JAX primitives `lignax.dequantize_linear` and `lignax.quantize_dequantize_linear`. Use a
+converter with plugins for both. Supply nonempty `QArray.values` as traced state so constant folding cannot erase the
+weight dequantizer. With a compatible jax2onnx build, use `StateInput(weights.values, "kernel", overridable=False)`. The
+PyPI wheels for jax2onnx 0.19.0 and 0.20.0 lack these plugins. Dynamic and learned quantizers raise in this mode.
+Calibrate static activations and call `lignax.convert` on prepared weights and learned ranges first.
+
+**Fixed W4 layout.** A converter with
+[layout support](designs/01-core-spine.md#41-provisional-jax2onnx-lowering-seam-lignaxexport_ops) can orient single-use
+INT4 or UINT4 linear weights for CPU fusion at opset 21 or later. Pass
+`StateInput(weights.values, "kernel", overridable=False, allow_layout_change=True)`. Give the same permission to any
+declared scales or zero points that must change layout or move into a loop. Keep the default if another reader depends
+on the current layout. Verify the resulting kernel in the runtime profile.
+
+**Plain export** targets inference. Dynamic affine grids keep the zero point in floating point before encoding. Built-in
+nearest rounding for [FP4](https://onnx.ai/onnx/technical/float4.html) and
+[FP8](https://onnx.ai/onnx/technical/float8.html) uses powers of two and
+[ties-to-even rounding](https://onnx.ai/onnx/operators/onnx__Round.html). Plain export supports dynamic MXFP4, MXFP8,
+NVFP4 and two-level NF4 activations. For MX, dynamic scales follow the selected floor or ceiling rule. Two normal FP32
+factors represent the minimum E8M0 scale of `2^-127`. A NaN or infinity invalidates its entire MX block under
+[OCP MX 1.1 §6.3](https://www.opencompute.org/wp-content/uploads/2026/10/OCP_MicroXcaling_Spec_v1.1.0.pdf#page=16). The
+split protects the scale. A backend that flushes subnormal input samples to zero can still lose those inputs.
+
+For FP8 with FP32 scales, plain activation arithmetic multiplies by the rounded FP32 reciprocal, following the Lignax
+forward pass. ONNX [QuantizeLinear](https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html) divides by its scale. The
+results can differ by one code near a tie. For example, with `x=700` and scale 448, E4M3FN rounds to 1.625 under
+reciprocal multiplication and to 1.5 under division.
+
+The exporter still controls how weights and graph inputs are stored. Some runtimes lack even an `Identity` kernel for
+sub-byte inputs. For a float deployment, resolve unpacked weights with `lignax.resolve` before tracing. Budget for their
+full compute dtype. Meristax's plain profile also supports wider integer storage for sub-byte integer weights.
 
 ### Eligibility Rules
 
-`export_ops.onnx_lowering_params(encoding, ndim, *, rounding="nearest")` reports whether an encoding is export-eligible
-and computes canonical ONNX `(axis, block_size, squeeze_axes)`:
+`export_ops.onnx_lowering_params(encoding, ndim, *, rounding="nearest", is_activation=False, scale_ndim=None)` returns
+`(eligible, axis, block_size, squeeze_axes)`. The Q/DQ path requires all of the following.
 
-- Single-level scale (`len(encoding.scales) == 1`) and `rounding == "nearest"`.
-- Power-of-two `IntFormat` (`bits in {2, 4, 8, 16}`) or `FloatFormat` (`fp8_e4m3fn`, `fp8_e5m2`, `fp4_e2m1fn`).
-- Granularity is one of:
-  - `Tensor(reduce_axes=None)` → `axis=None, block_size=None` (0D scalar scale/zero-point)
-  - `Channel` with exactly `ndim - 1` reduced axes → `axis=kept_axis, block_size=None` (1D scale/zero-point)
-  - `Block` with `reduce_axes=()` → `axis=ndim + gran.axis, block_size=gran.size` (keepdims scale/zero-point)
+- A single `float32` or `float8_e8m0fnu` scale level and nearest rounding.
+- An integer format with 2, 4, 8 or 16 bits, or FP8 E4M3FN, FP8 E5M2 or FP4 E2M1FN. Integer activations must use the
+  full range.
+- A per-tensor scale (`Tensor(reduce_axes=None)`), one retained axis for `Channel`, or a weight-only `Block` without
+  additional reductions. A block scale keeps the tensor rank. The other cases use a scalar or vector.
 
-Non-eligible encodings (e.g. stochastic rounding, two-level NVFP4, `Block2D`, `CodebookFormat`, odd integer bit widths)
-fall back transparently to `lignax.numerics`.
+The operation also checks actual scale and zero-point shapes. In `"qdq"` mode, unsupported encodings raise instead of
+silently changing the graph. Use plain export for two-level NVFP4, codebooks or dynamic activations. Custom quantizers
+still need a traceable forward pass.
 
-### Plain Arithmetic Export vs. Hooked Q/DQ Lowering
-
-- **Plain ONNX arithmetic (`mode="plain_onnx"`):** In `"default"` mode, FP8/FP4 fake quantization and E8M0 decoding use
-  `lax.bitcast_convert_type`, which maps to ONNX opset 26 `BitCast`. Wrapping export tracing in
-  `export_ops.lowering_context(mode="plain_onnx")` avoids `BitCast` so exporters can target ONNX opsets 18–25 cleanly:
-
-  ```python
-  from lignax import export_ops
-
-  with export_ops.lowering_context(mode="plain_onnx"):
-      # Trace / export model forward pass with live unpacked QArray or StaticQuantizer nodes
-      out = forward_fn(q_model, x)
-  ```
-
-- **Hooked Q/DQ lowering:** Exporters register trace-time callbacks via
-  `export_ops.lowering_context(dequantize=..., qdq=...)` (thread/coroutine-safe `ContextVar`) to intercept eligible
-  calls and emit native ONNX `DequantizeLinear` / `QuantizeLinear` nodes:
-
-  ```python
-  with export_ops.lowering_context(dequantize=my_dq_hook, qdq=my_qdq_hook):
-      out = forward_fn(q_model, x)
-  ```
-
-Functions in `lignax.export_ops` are never decorated with `@jax.jit` at import time so `lowering_context` hooks and
-module-attribute patches always take effect during tracing.
+The table gives Lignax's minimum Q/DQ opsets. Verify the resulting model on your execution provider. For example, ONNX
+Runtime CPU 1.28 and 1.32 lack several FP4 and E8M0 kernels even for valid ONNX graphs.
 
 ### Minimum ONNX Opset Reference (`export_ops.MIN_ONNX_OPSET`)
 

@@ -60,9 +60,11 @@ cannot be overwritten.
 
 ## Granularities and Negative-From-Right Axes
 
-Lignax expresses every granularity using **negative-from-right reduced axes** and stores scales with `keepdims=True`.
-Because axes are indexed from the right, prepending batch, `vmap`, or stacked `lax.scan` layer dimensions never alters
-which axes are reduced—each stacked layer keeps independent scales automatically.
+Lignax counts explicit reduction axes from the right and keeps reduced dimensions at size one. This makes the choice of
+axes stable when you stack layers. For a stack shaped `(12, 64, 128)`, `Tensor(reduce_axes=(-2, -1))` gives one scale
+per layer, shaped `(12, 1, 1)`. The default `Tensor()` reduces **all** axes of the array passed to it, including the
+stack axis. It gives one scale shaped `(1, 1, 1)`. Using `vmap` to call the quantizer separately on each matrix also
+gives independent scales.
 
 | Granularity         | Parameters                        | Reduced Axes                                        | Example Input Shape                            | Scale Shape   |
 | ------------------- | --------------------------------- | --------------------------------------------------- | ---------------------------------------------- | ------------- |
@@ -99,6 +101,8 @@ enc = lignax.Encoding(
 Validation rules enforced on construction:
 
 - `scales` is a tuple of 1 or 2 `ScaleLevel`s.
+- `row_ndim` defaults to 1. Larger ranks require sub-byte codes and tensor or channel scales reducing the whole row. See
+  [convolution kernels and byte counts](storage-and-export.md#convolution-kernels-and-byte-counts).
 - Valid `scale_dtype` values are `"float32"`, `"float8_e8m0fnu"`, and `"float8_e4m3fn"` (all `Normative` as of
   `v0.3.0`).
 - Asymmetric scaling (`symmetric=False`) requires `format.supports_zero_point` and `scale_dtype="float32"`.
@@ -189,14 +193,19 @@ Low-level array functions operate directly on JAX arrays:
 - `lignax.dequantize(codes, scale, zero_point=None, *, encoding, out_dtype, global_scale=None)`
 - `lignax.representable_range(encoding, scale, zero_point=None, *, global_scale=None) -> (lo, hi)`
 
-Key numerical guarantees:
+The following rules apply to the built-in formats.
 
-1. **Float32 internal arithmetic:** Scaling uses `x / scale` in `float32` before casting to `out_dtype`.
-1. **Exact train/deploy parity:** For finite inputs under deterministic rounding, `fake_quant(x, spec)` equals
-   `quantize(x, spec).dequantize(x.dtype)` bit-for-bit across eager execution and `@jax.jit`.
-1. **ONNX `"nearest"` conformance:** Integer and mini-float `"nearest"` rounding matches ONNX
-   `QuantizeLinear`/`DequantizeLinear` bit-for-bit on finite inputs when XLA fast-math is disabled
-   (`XLA_FLAGS=--xla_cpu_enable_fast_math=false`).
+1. **Grid arithmetic.** Lignax computes grid coordinates in FP32 before rounding. Affine integers and FP4 use corrected
+   division. Ordinary FP8 uses a reciprocal rounded once to FP32. MX formats handle the smallest E8M0 scale with two
+   normal factors.
+1. **Training and inference.** For the same finite inputs, valid scales and zero points, deterministic rounding and
+   output dtype, compare `fake_quant(x, spec)` with `quantize(x, spec).dequantize(x.dtype)`. Use the same execution
+   precision and scale calculation on both paths.
+1. **ONNX rounding.** For integer grids with nearest rounding, round to even before adding the integer zero point.
+   [ONNX QuantizeLinear](https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html) divides by the scale. For FP8 this
+   can change the code at a midpoint. With `x=700` and FP32 scale `448`, E4M3FN selects `1.625` in Lignax and `1.5` with
+   FP32 division. Choose [plain export](storage-and-export.md#choose-how-to-trace-the-model) to preserve the scaling
+   rule and verify the actual runtime.
 1. **Integer-ALU FP8/FP4 emulation:** `FloatFormat.quantize_elements` emulates mini-float rounding with `uint32`
    IEEE-754 bit manipulation so XLA's `simplify-fp-conversions` pass cannot elide narrow float casts inside `jit`.
 1. **Subnormal-safe E8M0 scales:** `float8_e8m0fnu` extraction (`"floor"` and `"ceil"`) operates purely on `uint32` bits

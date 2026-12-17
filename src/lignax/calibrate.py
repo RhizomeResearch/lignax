@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import jax
@@ -14,11 +14,17 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 
-from lignax import numerics
+from lignax import formats, numerics
 from lignax.errors import _safe_getattr
 from lignax.qarray import QArray, quantize
 from lignax.quantizer import LearnedQuantizer, StaticQuantizer
-from lignax.rounding import _check_real_floating, _hard_clip
+from lignax.rounding import (
+    _E8M0_DTYPE,
+    _check_real_floating,
+    _hard_clip,
+    _scale_input,
+    round_to,
+)
 from lignax.spec import (
     AbsMax,
     Block,
@@ -30,6 +36,7 @@ from lignax.spec import (
     MinMax,
     QSpec,
     Tensor,
+    _require_pos_finite_float,
     compute_blocked_view,
     fixed,
     normalize_float_dtype_name,
@@ -80,9 +87,10 @@ def _u64_is_nonzero(lo: Array, hi: Array) -> Array:
 
 
 def _combine_np_u64(lo_obj: Any, hi_obj: Any) -> np.ndarray:
-    lo_np = np.asarray(lo_obj, dtype=np.uint64)
-    hi_np = np.asarray(hi_obj, dtype=np.uint64)
-    return (hi_np << np.uint64(32)) | lo_np
+    combined = np.array(hi_obj, dtype=np.uint64, copy=True)
+    combined <<= np.uint64(32)
+    combined |= np.asarray(lo_obj, dtype=np.uint32)
+    return combined
 
 
 def _split_np_u32(val_u64: np.ndarray | np.uint64) -> tuple[np.ndarray, np.ndarray]:
@@ -93,58 +101,62 @@ def _split_np_u32(val_u64: np.ndarray | np.uint64) -> tuple[np.ndarray, np.ndarr
     )
 
 
-def _register_simple_pytree(
-    cls: type[Any],
-    child_fields: tuple[str, ...],
-    aux_fields: tuple[str, ...] = (),
-) -> None:
-    def _flatten_with_keys(
-        node: Any,
-    ) -> tuple[list[tuple[jtu.GetAttrKey, Any]], tuple[Any, ...]]:
-        children = [
-            (jtu.GetAttrKey(name), getattr(node, name)) for name in child_fields
-        ]
-        aux = tuple(getattr(node, name) for name in aux_fields)
-        return children, aux
-
-    def _flatten(node: Any) -> tuple[list[Any], tuple[Any, ...]]:
-        children = [getattr(node, name) for name in child_fields]
-        aux = tuple(getattr(node, name) for name in aux_fields)
-        return children, aux
-
-    def _unflatten(aux: tuple[Any, ...], children: Any) -> Any:
-        kw = dict(zip(aux_fields, aux, strict=True))
-        return cls(*children, **kw)
-
-    jtu.register_pytree_with_keys(cls, _flatten_with_keys, _unflatten, _flatten)
+_COUNTER_CHUNK_SIZE = 1 << 30
 
 
-def _int_to_split_u32(count: int, shape: tuple[int, ...]) -> tuple[Array, Array]:
-    lo_val = count & 0xFFFFFFFF
-    hi_val = (count >> 32) & 0xFFFFFFFF
-    return (
-        jnp.full(shape, jnp.uint32(lo_val), dtype=jnp.uint32),
-        jnp.full(shape, jnp.uint32(hi_val), dtype=jnp.uint32),
-    )
-
-
-def _sum_mask_u64(mask_2d: Array) -> tuple[Array, Array]:
-    """Sum a non-empty boolean ``(C, M)`` mask along axis 1 into split ``(lo, hi)`` ``uint32[C]`` counters."""
-    m = mask_2d.shape[1]
-    chunk = 1 << 30
-    if m <= chunk:
-        lo = jnp.sum(mask_2d.astype(jnp.uint32), axis=1, dtype=jnp.uint32)
-        return lo, jnp.zeros_like(lo)
-    lo = jnp.zeros((mask_2d.shape[0],), dtype=jnp.uint32)
-    hi = jnp.zeros((mask_2d.shape[0],), dtype=jnp.uint32)
-    for start in range(0, m, chunk):
-        part = jnp.sum(
-            mask_2d[:, start : start + chunk].astype(jnp.uint32),
-            axis=1,
-            dtype=jnp.uint32,
-        )
-        lo, hi = _add_u64(lo, hi, part, jnp.zeros_like(part))
+def _count_u64(x: Array, count: Callable[[Array], Array]) -> tuple[Array, Array]:
+    """Bound each reduction or scatter so even a single hot bin fits in uint32."""
+    chunk = _COUNTER_CHUNK_SIZE
+    lo = count(x[..., :chunk])
+    hi = jnp.zeros_like(lo)
+    for start in range(chunk, x.shape[-1], chunk):
+        part = count(x[..., start : start + chunk])
+        lo, hi = _add_u64(lo, hi, part, jnp.uint32(0))
     return lo, hi
+
+
+def _sum_mask_u64(mask: Array) -> tuple[Array, Array]:
+    return _count_u64(mask, lambda m: jnp.sum(m, axis=-1, dtype=jnp.uint32))
+
+
+def _log_bin(
+    x: Array, center: int, exp_min: int, mantissa_bits: int
+) -> tuple[Array, Array]:
+    """Return signed bin indices and the unclamped magnitude index for diagnostics."""
+    bits = jax.lax.bitcast_convert_type(x, jnp.uint32)
+    magnitude = bits & jnp.uint32(0x7FFFFFFF)
+    # Adjacent exponent and high mantissa bits form a contiguous index.
+    raw = (magnitude >> jnp.uint32(23 - mantissa_bits)).astype(jnp.int32)
+    raw -= (exp_min + 127) << mantissa_bits
+    offset = jnp.where(magnitude == 0, 0, jnp.clip(raw, 0, center - 1) + 1)
+    return center + jnp.where(bits >= jnp.uint32(0x80000000), -offset, offset), raw
+
+
+def _interval_scale(lo: Array, hi: Array) -> Array:
+    # Keep both the interval width and its reciprocal normal on accelerators.
+    peak = jnp.maximum(jnp.abs(lo), jnp.abs(hi))
+    return jnp.where(peak > 2.0**95, 2.0**-32, jnp.where(peak < 2.0**-90, 2.0**64, 1.0))
+
+
+def _linear_edge(lo: Array, hi: Array, index: Array, num_bins: int) -> Array:
+    """Interpolate scaled endpoints without displacing a zero-crossing edge."""
+    i = index.astype(jnp.float32)
+    weighted = (lo * (num_bins - i) + hi * i) / num_bins
+    return jnp.where((lo < 0) & (hi > 0), weighted, lo + (hi - lo) * (i / num_bins))
+
+
+def _linear_bin(x: Array, lo: Array, hi: Array, num_bins: int) -> Array:
+    factor = _interval_scale(lo, hi)
+    left, right = lo * factor, hi * factor
+    span = right - left
+    scaled = jnp.clip(x, lo, hi) * factor
+    rel = (scaled - left) / jnp.where(span > 0, span, 1.0)
+    # Subtracting a large negative lower bound can round a tiny negative x
+    # onto the zero edge. Compare to the nearest actual edge before flooring.
+    near = jnp.rint(rel * num_bins).astype(jnp.int32)
+    edge = _linear_edge(left, right, near, num_bins)
+    idx = jnp.clip(near - (scaled < edge).astype(jnp.int32), 0, num_bins - 1)
+    return jnp.where(x > hi, num_bins - 1, idx)
 
 
 def _validate_log_linear_params(
@@ -181,15 +193,7 @@ def _resolve_encoding_and_eps(
     else:
         msg = f"Expected Encoding or QSpec, got {type(encoding_or_spec).__name__}"
         raise TypeError(msg)
-    if (
-        isinstance(eff_eps, bool)
-        or not isinstance(eff_eps, (int, float))
-        or not math.isfinite(eff_eps)
-        or eff_eps <= 0.0
-    ):
-        msg = f"eps must be a positive finite float, got {eff_eps!r}"
-        raise ValueError(msg)
-    return enc, float(eff_eps)
+    return enc, _require_pos_finite_float(eff_eps, "eps")
 
 
 def _validate_hist_structure(hist: Histogram) -> tuple[int, ...]:
@@ -257,6 +261,9 @@ def _validate_hist_structure(hist: Histogram) -> tuple[int, ...]:
             ):
                 msg = f"Histogram.{lname} must be a non-None array of shape {s_shape} when layout='linear'"
                 raise ValueError(msg)
+    elif hist.linear_lo is not None or hist.linear_hi is not None:
+        msg = "Histogram.linear_lo and linear_hi must be None for log_linear bins"
+        raise ValueError(msg)
     return s_shape
 
 
@@ -265,6 +272,7 @@ def _validate_hist_structure(hist: Histogram) -> tuple[int, ...]:
 # ---------------------------------------------------------------------------
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class Histogram:
     """Dual-layout overflow-safe associative calibration histogram PyTree."""
@@ -286,11 +294,11 @@ class Histogram:
     overflow_count_lo: Any
     overflow_count_hi: Any
     bounds_mismatch: Any
-    layout: str = "log_linear"
-    num_bins: int = 2305
-    exp_min: int = -20
-    exp_max: int = 15
-    mantissa_bits: int = 5
+    layout: str = field(default="log_linear", metadata={"static": True})
+    num_bins: int = field(default=2305, metadata={"static": True})
+    exp_min: int = field(default=-20, metadata={"static": True})
+    exp_max: int = field(default=15, metadata={"static": True})
+    mantissa_bits: int = field(default=5, metadata={"static": True})
 
     @classmethod
     def observe(
@@ -443,11 +451,7 @@ class Histogram:
                 | (lin_lo_out > lin_hi_out)
             )
             bounds_bad_any = jnp.any(bad_slice)
-            if (
-                not isinstance(lo_arr, jax.core.Tracer)
-                and not isinstance(hi_arr, jax.core.Tracer)
-                and bool(bounds_bad_any)
-            ):
+            if not isinstance(bounds_bad_any, jax.core.Tracer) and bool(bounds_bad_any):
                 msg = "linear_bounds=(lo, hi) must satisfy finite lo <= hi"
                 raise ValueError(msg)
             lin_lo_c = lin_lo_out.reshape(n_channels, 1)
@@ -518,108 +522,39 @@ class Histogram:
             jnp.where(valid_finite, x_f32, jnp.float32(-jnp.inf)), axis=1
         ).reshape(scale_shape)
 
+        center = b_count // 2
         if layout == "log_linear":
-            sub = 1 << eff_mbits
-            pos_bins = (eff_exp_max - eff_exp_min + 1) * sub
-            zero_idx = pos_bins
-
-            bits = jax.lax.bitcast_convert_type(x_f32, jnp.uint32)
-            is_neg = (bits & jnp.uint32(0x80000000)) != jnp.uint32(0)
-            mag_bits = bits & jnp.uint32(0x7FFFFFFF)
-            is_exact_zero = valid_finite & (mag_bits == jnp.uint32(0))
-            valid_nonzero = valid_finite & (mag_bits != jnp.uint32(0))
-
-            biased_exp = ((mag_bits >> jnp.uint32(23)) & jnp.uint32(0xFF)).astype(
-                jnp.int32
-            )
-            unbiased_exp = biased_exp - jnp.int32(127)
-            is_under = valid_nonzero & (unbiased_exp < jnp.int32(eff_exp_min))
-            is_over = valid_nonzero & (unbiased_exp > jnp.int32(eff_exp_max))
-
-            if eff_mbits > 0:
-                mant_idx = (
-                    (mag_bits >> jnp.uint32(23 - eff_mbits)) & jnp.uint32(sub - 1)
-                ).astype(jnp.int32)
-            else:
-                mant_idx = jnp.zeros_like(unbiased_exp)
-
-            raw_k = (unbiased_exp - jnp.int32(eff_exp_min)) * jnp.int32(sub) + mant_idx
-            k = jnp.where(
-                is_under,
-                jnp.int32(0),
-                jnp.where(
-                    is_over,
-                    jnp.int32(pos_bins - 1),
-                    jnp.clip(raw_k, jnp.int32(0), jnp.int32(pos_bins - 1)),
-                ),
-            )
-            signed_idx = jnp.where(
-                is_neg,
-                jnp.int32(zero_idx - 1) - k,
-                jnp.int32(zero_idx + 1) + k,
-            )
-            # Route exact-zero, masked-out, and non-finite entries to sentinel b_count under mode="drop".
-            scatter_idx = jnp.where(valid_nonzero, signed_idx, jnp.int32(b_count))
-            zero_lo, zero_hi = _sum_mask_u64(is_exact_zero)
-            under_lo, under_hi = _sum_mask_u64(is_under)
-            over_lo, over_hi = _sum_mask_u64(is_over)
-
-            def _scatter_row_loglin(
-                idx_row: Array, z_lo: Array, z_hi: Array
-            ) -> tuple[Array, Array]:
-                c_lo = (
-                    jnp.zeros((b_count,), dtype=jnp.uint32)
-                    .at[idx_row]
-                    .add(jnp.uint32(1), mode="drop")
-                )
-                c_hi = jnp.zeros((b_count,), dtype=jnp.uint32)
-                z_prev_lo = c_lo[zero_idx]
-                z_new_lo, z_new_hi = _add_u64(z_prev_lo, jnp.uint32(0), z_lo, z_hi)
-                return c_lo.at[zero_idx].set(z_new_lo), c_hi.at[zero_idx].set(z_new_hi)
-
-            counts_lo_2d, counts_hi_2d = jax.vmap(_scatter_row_loglin)(
-                scatter_idx, zero_lo, zero_hi
-            )
+            idx, raw = _log_bin(x_f32, center, eff_exp_min, eff_mbits)
+            # Avoid contention on the exact-zero bin in sparse activations.
+            scatter_valid = valid_finite & (idx != center)
+            is_under = scatter_valid & (raw < 0)
+            is_over = scatter_valid & (raw >= center)
         else:
             assert lin_lo_c is not None and lin_hi_c is not None
             row_valid_bounds = (
                 jnp.isfinite(lin_lo_c) & jnp.isfinite(lin_hi_c) & (lin_lo_c <= lin_hi_c)
             )
-            eff_valid = valid_finite & row_valid_bounds
-            is_under = eff_valid & (x_f32 < lin_lo_c)
-            is_over = eff_valid & (x_f32 > lin_hi_c)
-            under_lo, under_hi = _sum_mask_u64(is_under)
-            over_lo, over_hi = _sum_mask_u64(is_over)
+            scatter_valid = valid_finite & row_valid_bounds
+            is_under = scatter_valid & (x_f32 < lin_lo_c)
+            is_over = scatter_valid & (x_f32 > lin_hi_c)
+            idx = _linear_bin(x_f32, lin_lo_c, lin_hi_c, b_count)
 
-            is_const = lin_lo_c == lin_hi_c
-            half_span = jnp.float32(0.5) * lin_hi_c - jnp.float32(0.5) * lin_lo_c
-            safe_half_span = jnp.where(
-                (~is_const) & row_valid_bounds & (half_span > jnp.float32(0.0)),
-                half_span,
-                jnp.float32(1.0),
+        def scatter_row(indices: Array) -> Array:
+            return (
+                jnp.zeros(b_count, dtype=jnp.uint32)
+                .at[indices]
+                .add(jnp.uint32(1), mode="drop")
             )
-            rel = (
-                (jnp.float32(0.5) * x_f32 - jnp.float32(0.5) * lin_lo_c)
-                / safe_half_span
-            ) * jnp.float32(b_count)
-            raw_idx = jnp.clip(
-                jnp.floor(rel).astype(jnp.int32),
-                jnp.int32(0),
-                jnp.int32(b_count - 1),
-            )
-            const_idx = jnp.where(is_over, jnp.int32(b_count - 1), jnp.int32(0))
-            lin_idx = jnp.where(is_const, const_idx, raw_idx)
-            scatter_idx = jnp.where(eff_valid, lin_idx, jnp.int32(b_count))
 
-            def _scatter_row_lin(idx_row: Array) -> tuple[Array, Array]:
-                c_lo = (
-                    jnp.zeros((b_count,), dtype=jnp.uint32)
-                    .at[idx_row]
-                    .add(jnp.uint32(1), mode="drop")
-                )
-                return c_lo, jnp.zeros((b_count,), dtype=jnp.uint32)
-
-            counts_lo_2d, counts_hi_2d = jax.vmap(_scatter_row_lin)(scatter_idx)
+        under_lo, under_hi = _sum_mask_u64(is_under)
+        over_lo, over_hi = _sum_mask_u64(is_over)
+        counts_lo_2d, counts_hi_2d = _count_u64(
+            jnp.where(scatter_valid, idx, b_count), jax.vmap(scatter_row)
+        )
+        if layout == "log_linear":
+            zero_lo, zero_hi = _sum_mask_u64(valid_finite & (idx == center))
+            counts_lo_2d = counts_lo_2d.at[:, center].set(zero_lo)
+            counts_hi_2d = counts_hi_2d.at[:, center].set(zero_hi)
 
         return cls(
             counts_lo=counts_lo_2d.reshape((*scale_shape, b_count)),
@@ -792,7 +727,6 @@ class Histogram:
             if _validate_hist_structure(h) != scale_shape:
                 msg = f"Cannot merge Histograms with mismatched shapes: {ref_shape} vs {tuple(h.counts_lo.shape)}"
                 raise ValueError(msg)
-            c_u64 = _combine_np_u64(h.counts_lo, h.counts_hi)
             if bool(np.any(np.asarray(h.bounds_mismatch, dtype=np.bool_))):
                 msg = "Cannot merge Histogram with bounds_mismatch=True"
                 raise ValueError(msg)
@@ -829,25 +763,13 @@ class Histogram:
                     has_seen_nonempty | cur_nonempty, dtype=np.bool_
                 )
 
-            acc_counts = acc_counts + c_u64
-            acc_sample = acc_sample + s_u64
-            acc_nonfinite = acc_nonfinite + _combine_np_u64(
-                h.nonfinite_count_lo, h.nonfinite_count_hi
-            )
-            acc_under = acc_under + _combine_np_u64(
-                h.underflow_count_lo, h.underflow_count_hi
-            )
-            acc_over = acc_over + _combine_np_u64(
-                h.overflow_count_lo, h.overflow_count_hi
-            )
-            acc_min = np.asarray(
-                np.minimum(acc_min, np.asarray(h.min_val, dtype=np.float32)),
-                dtype=np.float32,
-            )
-            acc_max = np.asarray(
-                np.maximum(acc_max, np.asarray(h.max_val, dtype=np.float32)),
-                dtype=np.float32,
-            )
+            acc_counts += _combine_np_u64(h.counts_lo, h.counts_hi)
+            acc_sample += s_u64
+            acc_nonfinite += _combine_np_u64(h.nonfinite_count_lo, h.nonfinite_count_hi)
+            acc_under += _combine_np_u64(h.underflow_count_lo, h.underflow_count_hi)
+            acc_over += _combine_np_u64(h.overflow_count_lo, h.overflow_count_hi)
+            np.minimum(acc_min, np.asarray(h.min_val), out=acc_min)
+            np.maximum(acc_max, np.asarray(h.max_val), out=acc_max)
 
         c_lo, c_hi = _split_np_u32(acc_counts)
         s_lo, s_hi = _split_np_u32(acc_sample)
@@ -890,122 +812,12 @@ class Histogram:
         )
 
 
-def _hist_flatten_with_keys(
-    node: Histogram,
-) -> tuple[list[tuple[jtu.GetAttrKey, Any]], tuple[str, int, int, int, int]]:
-    children: list[tuple[jtu.GetAttrKey, Any]] = [
-        (jtu.GetAttrKey("counts_lo"), node.counts_lo),
-        (jtu.GetAttrKey("counts_hi"), node.counts_hi),
-        (jtu.GetAttrKey("min_val"), node.min_val),
-        (jtu.GetAttrKey("max_val"), node.max_val),
-    ]
-    if node.layout == "linear":
-        children.append((jtu.GetAttrKey("linear_lo"), node.linear_lo))
-        children.append((jtu.GetAttrKey("linear_hi"), node.linear_hi))
-    children.extend(
-        [
-            (jtu.GetAttrKey("sample_count_lo"), node.sample_count_lo),
-            (jtu.GetAttrKey("sample_count_hi"), node.sample_count_hi),
-            (jtu.GetAttrKey("nonfinite_count_lo"), node.nonfinite_count_lo),
-            (jtu.GetAttrKey("nonfinite_count_hi"), node.nonfinite_count_hi),
-            (jtu.GetAttrKey("underflow_count_lo"), node.underflow_count_lo),
-            (jtu.GetAttrKey("underflow_count_hi"), node.underflow_count_hi),
-            (jtu.GetAttrKey("overflow_count_lo"), node.overflow_count_lo),
-            (jtu.GetAttrKey("overflow_count_hi"), node.overflow_count_hi),
-            (jtu.GetAttrKey("bounds_mismatch"), node.bounds_mismatch),
-        ]
-    )
-    aux = (
-        node.layout,
-        node.num_bins,
-        node.exp_min,
-        node.exp_max,
-        node.mantissa_bits,
-    )
-    return children, aux
-
-
-def _hist_flatten(
-    node: Histogram,
-) -> tuple[list[Any], tuple[str, int, int, int, int]]:
-    children = [node.counts_lo, node.counts_hi, node.min_val, node.max_val]
-    if node.layout == "linear":
-        children.extend([node.linear_lo, node.linear_hi])
-    children.extend(
-        [
-            node.sample_count_lo,
-            node.sample_count_hi,
-            node.nonfinite_count_lo,
-            node.nonfinite_count_hi,
-            node.underflow_count_lo,
-            node.underflow_count_hi,
-            node.overflow_count_lo,
-            node.overflow_count_hi,
-            node.bounds_mismatch,
-        ]
-    )
-    aux = (
-        node.layout,
-        node.num_bins,
-        node.exp_min,
-        node.exp_max,
-        node.mantissa_bits,
-    )
-    return children, aux
-
-
-def _hist_unflatten(aux: tuple[str, int, int, int, int], children: Any) -> Histogram:
-    layout, num_bins, exp_min, exp_max, mantissa_bits = aux
-    it = iter(children)
-    counts_lo = next(it)
-    counts_hi = next(it)
-    min_val = next(it)
-    max_val = next(it)
-    linear_lo = next(it) if layout == "linear" else None
-    linear_hi = next(it) if layout == "linear" else None
-    sample_count_lo = next(it)
-    sample_count_hi = next(it)
-    nonfinite_count_lo = next(it)
-    nonfinite_count_hi = next(it)
-    underflow_count_lo = next(it)
-    underflow_count_hi = next(it)
-    overflow_count_lo = next(it)
-    overflow_count_hi = next(it)
-    bounds_mismatch = next(it)
-    return Histogram(
-        counts_lo=counts_lo,
-        counts_hi=counts_hi,
-        min_val=min_val,
-        max_val=max_val,
-        linear_lo=linear_lo,
-        linear_hi=linear_hi,
-        sample_count_lo=sample_count_lo,
-        sample_count_hi=sample_count_hi,
-        nonfinite_count_lo=nonfinite_count_lo,
-        nonfinite_count_hi=nonfinite_count_hi,
-        underflow_count_lo=underflow_count_lo,
-        underflow_count_hi=underflow_count_hi,
-        overflow_count_lo=overflow_count_lo,
-        overflow_count_hi=overflow_count_hi,
-        bounds_mismatch=bounds_mismatch,
-        layout=layout,
-        num_bins=num_bins,
-        exp_min=exp_min,
-        exp_max=exp_max,
-        mantissa_bits=mantissa_bits,
-    )
-
-
-jtu.register_pytree_with_keys(
-    Histogram, _hist_flatten_with_keys, _hist_unflatten, _hist_flatten
-)
-
-
 # ---------------------------------------------------------------------------
 # RangeDiagnostics and CalibratedParams PyTrees
 # ---------------------------------------------------------------------------
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class RangeDiagnostics:
     """Offline calibration range, clipping, clamping, and count diagnostics PyTree."""
@@ -1028,35 +840,24 @@ class RangeDiagnostics:
     underflow_count_hi: Any
     overflow_count_lo: Any
     overflow_count_hi: Any
-    method: CalibrationMethod = "minmax"
+    bounds_mismatch: Any
+    method: CalibrationMethod = field(default="minmax", metadata={"static": True})
+
+    @property
+    def valid(self) -> Array:
+        """Per-slice input validity, including for solvers staged under JIT."""
+        return (
+            _u64_is_nonzero(self.sample_count_lo, self.sample_count_hi)
+            & _u64_is_zero(self.nonfinite_count_lo, self.nonfinite_count_hi)
+            & ~jnp.asarray(self.bounds_mismatch)
+            & jnp.isfinite(self.raw_min)
+            & jnp.isfinite(self.raw_max)
+            & (self.raw_min <= self.raw_max)
+        )
 
     def __repr__(self) -> str:
         s_shape = _safe_getattr(self.raw_min, "shape")
         return f"RangeDiagnostics(method={self.method!r}, shape={s_shape})"
-
-
-_register_simple_pytree(
-    RangeDiagnostics,
-    (
-        "raw_min",
-        "raw_max",
-        "clipped_min",
-        "clipped_max",
-        "clipping_fraction",
-        "eps_clamped",
-        "scale_clamped",
-        "degenerate_fallback",
-        "sample_count_lo",
-        "sample_count_hi",
-        "nonfinite_count_lo",
-        "nonfinite_count_hi",
-        "underflow_count_lo",
-        "underflow_count_hi",
-        "overflow_count_lo",
-        "overflow_count_hi",
-    ),
-    ("method",),
-)
 
 
 def _reshape_calibrated_param(
@@ -1075,6 +876,7 @@ def _reshape_calibrated_param(
     raise ValueError(msg)
 
 
+@jtu.register_dataclass
 @dataclass(frozen=True, eq=False)
 class CalibratedParams:
     """Calibrated scale/range container bridging StaticQuantizer, LearnedQuantizer, and QArray."""
@@ -1086,9 +888,9 @@ class CalibratedParams:
     global_scale: Any
     r_min: Any
     r_max: Any
-    diagnostics: Any
-    encoding: Encoding
-    eps: float = 1e-7
+    diagnostics: RangeDiagnostics
+    encoding: Encoding = field(metadata={"static": True})
+    eps: float = field(default=1e-7, metadata={"static": True})
 
     def _validate_self(self) -> None:
         validate_aux_data_object(
@@ -1101,6 +903,15 @@ class CalibratedParams:
             if getattr(self, fname) is None:
                 msg = f"CalibratedParams.{fname} must not be None"
                 raise ValueError(msg)
+
+        numerics._validate_external_scales(
+            self.encoding, self.zero_point, self.global_scale
+        )
+
+        valid = jnp.all(self.diagnostics.valid)
+        if not isinstance(valid, jax.core.Tracer) and not bool(valid):
+            msg = "Invalid calibration input. Inspect CalibratedParams.diagnostics"
+            raise ValueError(msg)
 
     def to_static_quantizer(
         self,
@@ -1239,62 +1050,6 @@ class CalibratedParams:
         return f"CalibratedParams(format={fmt_name!r}, scale_shape={s_shape})"
 
 
-def _cal_flatten_with_keys(
-    node: CalibratedParams,
-) -> tuple[list[tuple[jtu.GetAttrKey, Any]], tuple[Encoding, float]]:
-    children: list[tuple[jtu.GetAttrKey, Any]] = [(jtu.GetAttrKey("scale"), node.scale)]
-    if not node.encoding.scales[0].symmetric:
-        children.append((jtu.GetAttrKey("zero_point"), node.zero_point))
-    if len(node.encoding.scales) == 2:
-        children.append((jtu.GetAttrKey("global_scale"), node.global_scale))
-    children.extend(
-        [
-            (jtu.GetAttrKey("r_min"), node.r_min),
-            (jtu.GetAttrKey("r_max"), node.r_max),
-            (jtu.GetAttrKey("diagnostics"), node.diagnostics),
-        ]
-    )
-    return children, (node.encoding, node.eps)
-
-
-def _cal_flatten(
-    node: CalibratedParams,
-) -> tuple[list[Any], tuple[Encoding, float]]:
-    children = [node.scale]
-    if not node.encoding.scales[0].symmetric:
-        children.append(node.zero_point)
-    if len(node.encoding.scales) == 2:
-        children.append(node.global_scale)
-    children.extend([node.r_min, node.r_max, node.diagnostics])
-    return children, (node.encoding, node.eps)
-
-
-def _cal_unflatten(aux: tuple[Encoding, float], children: Any) -> CalibratedParams:
-    encoding, eps = aux
-    it = iter(children)
-    scale = next(it)
-    zero_point = None if encoding.scales[0].symmetric else next(it)
-    global_scale = None if len(encoding.scales) < 2 else next(it)
-    r_min = next(it)
-    r_max = next(it)
-    diagnostics = next(it)
-    return CalibratedParams(
-        scale=scale,
-        zero_point=zero_point,
-        global_scale=global_scale,
-        r_min=r_min,
-        r_max=r_max,
-        diagnostics=diagnostics,
-        encoding=encoding,
-        eps=eps,
-    )
-
-
-jtu.register_pytree_with_keys(
-    CalibratedParams, _cal_flatten_with_keys, _cal_unflatten, _cal_flatten
-)
-
-
 # ---------------------------------------------------------------------------
 # Internal Histogram CDF, Clipping, and Evaluation Helpers
 # ---------------------------------------------------------------------------
@@ -1305,10 +1060,12 @@ def _validate_array_source(x: Array) -> Array:
     if x.size == 0:
         msg = "Cannot calibrate on an empty array (sample_count == 0)"
         raise ValueError(msg)
-    if not isinstance(x, jax.core.Tracer) and not bool(jnp.all(jnp.isfinite(x))):
+    x_f32 = x.astype(jnp.float32)
+    finite = jnp.all(jnp.isfinite(x_f32))
+    if not isinstance(finite, jax.core.Tracer) and not bool(finite):
         msg = "Calibration input array contains non-finite values"
         raise ValueError(msg)
-    return x.astype(jnp.float32)
+    return x_f32
 
 
 def _validate_hist_source(hist: Histogram, encoding: Encoding) -> None:
@@ -1336,31 +1093,27 @@ def _validate_hist_source(hist: Histogram, encoding: Encoding) -> None:
                 )
                 raise ValueError(msg)
 
-    bm = jnp.asarray(hist.bounds_mismatch)
-    nf_lo = jnp.asarray(hist.nonfinite_count_lo)
-    nf_hi = jnp.asarray(hist.nonfinite_count_hi)
-    sc_lo = jnp.asarray(hist.sample_count_lo)
-    sc_hi = jnp.asarray(hist.sample_count_hi)
-    min_v = jnp.asarray(hist.min_val, dtype=jnp.float32)
-    max_v = jnp.asarray(hist.max_val, dtype=jnp.float32)
-
-    is_traced = any(
-        isinstance(arr, jax.core.Tracer)
-        for arr in (bm, nf_lo, nf_hi, sc_lo, sc_hi, min_v, max_v)
+    min_v, max_v = jnp.asarray(hist.min_val), jnp.asarray(hist.max_val)
+    invalid = jnp.stack(
+        [
+            jnp.asarray(hist.bounds_mismatch),
+            jnp.any(_u64_is_nonzero(hist.nonfinite_count_lo, hist.nonfinite_count_hi)),
+            jnp.any(_u64_is_zero(hist.sample_count_lo, hist.sample_count_hi)),
+            jnp.any(~jnp.isfinite(min_v) | ~jnp.isfinite(max_v) | (min_v > max_v)),
+        ]
     )
-    if not is_traced:
-        if bool(jnp.any(bm)):
+    if not isinstance(invalid, jax.core.Tracer):
+        bad_bounds, nonfinite, empty, bad_extrema = np.asarray(invalid)
+        if bad_bounds:
             msg = "Cannot calibrate from Histogram with bounds_mismatch=True"
             raise ValueError(msg)
-        if bool(jnp.any(_u64_is_nonzero(nf_lo, nf_hi))):
+        if nonfinite:
             msg = "Cannot calibrate from Histogram with nonfinite_count > 0"
             raise ValueError(msg)
-        if bool(jnp.any(_u64_is_zero(sc_lo, sc_hi))):
+        if empty:
             msg = "Cannot calibrate from Histogram with sample_count == 0"
             raise ValueError(msg)
-        if not bool(jnp.all(jnp.isfinite(min_v) & jnp.isfinite(max_v))) or not bool(
-            jnp.all(min_v <= max_v)
-        ):
+        if bad_extrema:
             msg = "Histogram min_val and max_val must be finite with min_val <= max_val"
             raise ValueError(msg)
 
@@ -1369,7 +1122,6 @@ def _anchored_hist_bins(hist: Histogram) -> tuple[Array, Array, Array]:
     """Return ``(bin_lo, bin_hi, probs)`` of shape ``(*scale_shape, B)`` anchored on ``[min_val, max_val]``."""
     min_v = jnp.asarray(hist.min_val, dtype=jnp.float32)
     max_v = jnp.asarray(hist.max_val, dtype=jnp.float32)
-    scale_shape = tuple(min_v.shape)
     b_count = hist.num_bins
 
     counts_f32 = _u64_to_f32(hist.counts_lo, hist.counts_hi)
@@ -1398,33 +1150,34 @@ def _anchored_hist_bins(hist: Histogram) -> tuple[Array, Array, Array]:
             (-mag_lo[::-1], np.array([0.0], dtype=np.float32), mag_hi)
         )
 
-        b_lo = jnp.broadcast_to(
-            jnp.asarray(base_lo_np, dtype=jnp.float32), (*scale_shape, b_count)
+        # Infinite outer edges become the observed extrema in the common clip below.
+        base_lo_np[0], base_hi_np[-1] = -np.inf, np.inf
+        has_under = _u64_is_nonzero(hist.underflow_count_lo, hist.underflow_count_hi)[
+            ..., None
+        ]
+        idx = jnp.arange(b_count)
+        b_hi = jnp.where(
+            has_under & (idx == zero_idx - 1), 0.0, jnp.asarray(base_hi_np)
         )
-        b_hi = jnp.broadcast_to(
-            jnp.asarray(base_hi_np, dtype=jnp.float32), (*scale_shape, b_count)
-        )
-
-        # Anchor outer overflow and inner underflow bins to observed [min_val, max_val].
-        b_lo = b_lo.at[..., 0].set(jnp.minimum(b_lo[..., 0], min_v))
-        b_hi = b_hi.at[..., -1].set(jnp.maximum(b_hi[..., -1], max_v))
-        has_under = _u64_is_nonzero(hist.underflow_count_lo, hist.underflow_count_hi)
-        b_hi = b_hi.at[..., zero_idx - 1].set(
-            jnp.where(has_under, jnp.float32(0.0), b_hi[..., zero_idx - 1])
-        )
-        b_lo = b_lo.at[..., zero_idx + 1].set(
-            jnp.where(has_under, jnp.float32(0.0), b_lo[..., zero_idx + 1])
+        b_lo = jnp.where(
+            has_under & (idx == zero_idx + 1), 0.0, jnp.asarray(base_lo_np)
         )
     else:
         lin_lo = jnp.asarray(hist.linear_lo, dtype=jnp.float32)
         lin_hi = jnp.asarray(hist.linear_hi, dtype=jnp.float32)
-        fracs = jnp.arange(b_count + 1, dtype=jnp.float32) / jnp.float32(b_count)
-        span = lin_hi - lin_lo
-        edges = lin_lo[..., None] + span[..., None] * fracs
-        b_lo = edges[..., :-1]
-        b_hi = edges[..., 1:]
-        b_lo = b_lo.at[..., 0].set(jnp.minimum(b_lo[..., 0], min_v))
-        b_hi = b_hi.at[..., -1].set(jnp.maximum(b_hi[..., -1], max_v))
+        factor = _interval_scale(lin_lo, lin_hi)[..., None]
+        edges = (
+            _linear_edge(
+                lin_lo[..., None] * factor,
+                lin_hi[..., None] * factor,
+                jnp.arange(b_count + 1),
+                b_count,
+            )
+            / factor
+        )
+        b_lo, b_hi = edges[..., :-1], edges[..., 1:]
+        b_lo = jnp.where(jnp.arange(b_count) == 0, min_v[..., None], b_lo)
+        b_hi = jnp.where(jnp.arange(b_count) == b_count - 1, max_v[..., None], b_hi)
 
     safe_min = jnp.where(jnp.isfinite(min_v), min_v, jnp.float32(0.0))[..., None]
     safe_max = jnp.where(jnp.isfinite(max_v), max_v, jnp.float32(0.0))[..., None]
@@ -1433,100 +1186,104 @@ def _anchored_hist_bins(hist: Histogram) -> tuple[Array, Array, Array]:
     return eff_lo, eff_hi, probs
 
 
-def _survival_at(t: Array, int_lo: Array, int_hi: Array, probs: Array) -> Array:
-    """Evaluate piecewise-uniform survival ``P(X > t)`` across arbitrary intervals ``[int_lo, int_hi]``.
+def _interval_fraction(t: Array, lo: Array, hi: Array, *, above: bool) -> Array:
+    """Mass of a uniform interval strictly above or below t, including point masses."""
+    factor = _interval_scale(lo, hi)
+    x = jnp.clip(t, lo, hi) * factor
+    width = hi * factor - lo * factor
+    distance = hi * factor - x if above else x - lo * factor
+    point_mass = lo > t if above else lo < t
+    return jnp.where(width > 0, distance / jnp.where(width > 0, width, 1.0), point_mass)
 
-    ``t`` has shape ``(*batch, *scale_shape)`` while intervals have shape ``(*scale_shape, K)``.
-    """
-    t_exp = t[..., None]
-    width = int_hi - int_lo
-    is_point = width <= jnp.float32(0.0)
-    safe_w = jnp.where(is_point, jnp.float32(1.0), width)
-    frac_above = jnp.where(
-        is_point,
-        (int_lo > t_exp).astype(jnp.float32),
-        jnp.clip((int_hi - t_exp) / safe_w, jnp.float32(0.0), jnp.float32(1.0)),
+
+def _take_bin(arr: Array, idx: Array) -> Array:
+    return jnp.take_along_axis(
+        arr, idx, axis=-1, mode="clip", wrap_negative_indices=False
     )
-    return jnp.sum(probs * frac_above, axis=-1)
 
 
-def _f32_to_ord_u32(x: Array) -> Array:
-    """Map finite ``float32`` values monotonically to ordered ``uint32`` bit indices."""
-    x_c = jnp.where(x == jnp.float32(0.0), jnp.float32(0.0), x)
-    u = jax.lax.bitcast_convert_type(x_c, jnp.uint32)
-    is_neg = (u & jnp.uint32(0x80000000)) != jnp.uint32(0)
-    return jnp.where(is_neg, ~u, u | jnp.uint32(0x80000000))
+def _interpolate_quantile(start: Array, end: Array, weight: Array | float) -> Array:
+    # Interpolate differences relative to the endpoint closest to zero so
+    # nearby values do not move by an ULP. Use zero itself if the interval
+    # spans both signs, where subtracting opposite extremes can overflow.
+    origin = jnp.clip(0.0, jnp.minimum(start, end), jnp.maximum(start, end))
+    return origin + ((1.0 - weight) * (start - origin) + weight * (end - origin))
 
 
-def _ord_u32_to_f32(ord_u: Array) -> Array:
-    """Invert ``_f32_to_ord_u32`` back to canonical finite ``float32`` values."""
-    is_nonneg = (ord_u & jnp.uint32(0x80000000)) != jnp.uint32(0)
-    u = jnp.where(is_nonneg, ord_u & jnp.uint32(0x7FFFFFFF), ~ord_u)
-    f = jax.lax.bitcast_convert_type(u, jnp.float32)
-    return jnp.where(f == jnp.float32(0.0), jnp.float32(0.0), f)
+@functools.partial(jax.jit, static_argnames=("symmetric",))
+def _hist_quantiles(
+    hist: Histogram, b_lo: Array, b_hi: Array, tails: Array, *, symmetric: bool
+) -> tuple[Array, Array]:
+    """Solve equal-tail or folded quantiles with just two partial bins per query."""
+    # Accumulate from each end in count space. Computing a small tail as
+    # 1 - CDF loses all of it when the CDF rounds to one.
+    counts = _u64_to_f32(hist.counts_lo, hist.counts_hi)
+    axis = counts.ndim - 1
+    total = _u64_to_f32(hist.sample_count_lo, hist.sample_count_hi)
+    target = total[..., None] * tails
+    zeros = jnp.zeros_like(counts[..., :1])
 
+    if not symmetric:
 
-@jax.jit
-def _bisect_survival_quantiles(
-    tail_qs: Array,
-    int_lo: Array,
-    int_hi: Array,
-    probs: Array,
-    *,
-    domain_lo: Array,
-    domain_hi: Array,
-) -> Array:
-    """Solve ``inf { t in [domain_lo, domain_hi] : P(X > t) <= tail_q }`` via 32-step IEEE-754 ``uint32`` bisection."""
-    lo_init = jnp.broadcast_to(domain_lo, (*tail_qs.shape, *domain_lo.shape))
-    hi_init = jnp.broadcast_to(domain_hi, (*tail_qs.shape, *domain_hi.shape))
-    target_tail = jnp.reshape(tail_qs, (*tail_qs.shape, *((1,) * domain_lo.ndim)))
+        def invert(upper: bool) -> Array:
+            cdf = jax.lax.cumsum(counts[..., ::-1] if upper else counts, axis)
 
-    lo_u0 = _f32_to_ord_u32(lo_init)
-    hi_u0 = jnp.maximum(_f32_to_ord_u32(hi_init), lo_u0)
+            # On an empty plateau choose the leftmost admissible threshold.
+            def locate(row: Array, q: Array) -> Array:
+                return jnp.searchsorted(row, q, side="right" if upper else "left")
 
-    def _step(_i: int, bounds: tuple[Array, Array]) -> tuple[Array, Array]:
-        lo_u, hi_u = bounds
-        mid_u = (
-            (lo_u >> jnp.uint32(1))
-            + (hi_u >> jnp.uint32(1))
-            + (lo_u & hi_u & jnp.uint32(1))
+            pos = jax.vmap(locate)(
+                cdf.reshape(-1, hist.num_bins), target.reshape(-1, tails.size)
+            ).reshape(target.shape)
+            idx = hist.num_bins - 1 - pos if upper else pos
+            before = jnp.where(pos > 0, _take_bin(cdf, pos - 1), 0.0)
+            fraction = jnp.clip(
+                (target - before) / jnp.maximum(1.0, _take_bin(counts, idx)), 0.0, 1.0
+            )
+            lo, hi = _take_bin(b_lo, idx), _take_bin(b_hi, idx)
+            start, end = (hi, lo) if upper else (lo, hi)
+            return jnp.moveaxis(_interpolate_quantile(start, end, fraction), -1, 0)
+
+        return jnp.minimum(invert(False), 0.0), jnp.maximum(invert(True), 0.0)
+
+    prefix = jax.lax.cumsum(counts[..., :-1], axis)
+    suffix = jax.lax.cumsum(counts[..., :0:-1], axis)
+    below = jnp.concatenate([zeros, prefix], axis=axis)
+    above = jnp.concatenate([suffix[..., ::-1], zeros], axis=axis)
+
+    def mass(t: Array, upper: bool) -> Array:
+        if hist.layout == "log_linear":
+            idx, _ = _log_bin(t, hist.num_bins // 2, hist.exp_min, hist.mantissa_bits)
+        else:
+            idx = _linear_bin(
+                t, hist.linear_lo[..., None], hist.linear_hi[..., None], hist.num_bins
+            )
+        lo, hi = _take_bin(b_lo, idx), _take_bin(b_hi, idx)
+        fraction = _interval_fraction(t, lo, hi, above=upper)
+        return (
+            _take_bin(above if upper else below, idx)
+            + _take_bin(counts, idx) * fraction
         )
-        mid_f = _ord_u32_to_f32(mid_u)
-        surv = _survival_at(mid_f, int_lo, int_hi, probs)
-        cond = surv <= target_tail
-        return jnp.where(cond, lo_u, mid_u), jnp.where(cond, mid_u, hi_u)
 
-    _lo_uf, hi_uf = jax.lax.fori_loop(0, 32, _step, (lo_u0, hi_u0))
-    hi_f = _ord_u32_to_f32(hi_uf)
-    at_lo = _survival_at(lo_init, int_lo, int_hi, probs) <= target_tail
-    res = jnp.where(at_lo, lo_init, hi_f)
-    return jnp.where(target_tail <= jnp.float32(0.0), hi_init, res)
+    # Nonnegative float32 bit patterns are ordered as uint32. Bisecting
+    # them keeps resolution near zero even with extreme outliers.
+    def step(_i: int, bounds: tuple[Array, Array]) -> tuple[Array, Array]:
+        left, right = bounds
+        mid = left + ((right - left) >> jnp.uint32(1))
+        t = jax.lax.bitcast_convert_type(mid, jnp.float32)
+        reached = mass(t, True) + mass(-t, False) <= target
+        return jnp.where(reached, left, mid + jnp.uint32(1)), jnp.where(
+            reached, mid, right
+        )
 
-
-def _folded_abs_intervals(
-    b_lo: Array, b_hi: Array, probs: Array
-) -> tuple[Array, Array, Array]:
-    """Fold signed bins ``[b_lo, b_hi]`` into ``|x|`` intervals, splitting any bin straddling ``0.0``."""
-    straddles = (b_lo < jnp.float32(0.0)) & (b_hi > jnp.float32(0.0))
-    width = b_hi - b_lo
-    safe_w = jnp.where(straddles & (width > jnp.float32(0.0)), width, jnp.float32(1.0))
-
-    all_neg = b_hi <= jnp.float32(0.0)
-    # Primary interval: [-b_hi, -b_lo] for negative bins, [0, b_hi] for straddling, [b_lo, b_hi] for positive.
-    u1 = jnp.where(straddles, jnp.float32(0.0), jnp.where(all_neg, -b_hi, b_lo))
-    v1 = jnp.where(straddles, b_hi, jnp.where(all_neg, -b_lo, b_hi))
-    p1 = jnp.where(straddles, probs * (b_hi / safe_w), probs)
-
-    # Secondary interval: [0, -b_lo] only for straddling bins (zero mass elsewhere).
-    u2 = jnp.zeros_like(b_lo)
-    v2 = jnp.where(straddles, -b_lo, jnp.float32(0.0))
-    p2 = jnp.where(straddles, probs * ((-b_lo) / safe_w), jnp.float32(0.0))
-
-    return (
-        jnp.concatenate([u1, u2], axis=-1),
-        jnp.concatenate([v1, v2], axis=-1),
-        jnp.concatenate([p1, p2], axis=-1),
+    amax = jnp.maximum(jnp.abs(hist.min_val), jnp.abs(hist.max_val))[..., None]
+    right = jnp.broadcast_to(
+        jax.lax.bitcast_convert_type(amax, jnp.uint32), target.shape
     )
+    _, end = jax.lax.fori_loop(0, 32, step, (jnp.zeros_like(right), right))
+    bound = jnp.where(tails == 0, amax, jax.lax.bitcast_convert_type(end, jnp.float32))
+    r_max = jnp.moveaxis(bound, -1, 0)
+    return -r_max, r_max
 
 
 def _clipping_bounds(
@@ -1548,21 +1305,8 @@ def _hist_clipping_fraction(
     b_lo: Array, b_hi: Array, probs: Array, clip_lo: Array, clip_hi: Array
 ) -> Array:
     """Piecewise-uniform fraction of mass strictly outside ``[clip_lo, clip_hi]``."""
-    c_lo = clip_lo[..., None]
-    c_hi = clip_hi[..., None]
-    width = b_hi - b_lo
-    is_point = width <= jnp.float32(0.0)
-    safe_w = jnp.where(is_point, jnp.float32(1.0), width)
-    below = jnp.where(
-        is_point,
-        (b_lo < c_lo).astype(jnp.float32),
-        jnp.clip((c_lo - b_lo) / safe_w, jnp.float32(0.0), jnp.float32(1.0)),
-    )
-    above = jnp.where(
-        is_point,
-        (b_hi > c_hi).astype(jnp.float32),
-        jnp.clip((b_hi - c_hi) / safe_w, jnp.float32(0.0), jnp.float32(1.0)),
-    )
+    below = _interval_fraction(clip_lo[..., None], b_lo, b_hi, above=False)
+    above = _interval_fraction(clip_hi[..., None], b_lo, b_hi, above=True)
     return jnp.clip(
         jnp.sum(probs * jnp.minimum(below + above, jnp.float32(1.0)), axis=-1),
         jnp.float32(0.0),
@@ -1596,31 +1340,30 @@ def _is_degenerate_range(r_min: Array, r_max: Array, symmetric: bool) -> Array:
     )
 
 
-def _quantize_dequantize_nearest_f32(
+def _quantize_dequantize_f32(
     vals: Array,
     encoding: Encoding,
     scale_view: Array,
     zp_view: Array | None,
     gs_view: Array | None,
-    raw_e8m0_scale: Array | None,
-    e8m0_shape: tuple[int, ...] | None,
+    rounding: str,
 ) -> Array:
     fmt = encoding.format
-    if raw_e8m0_scale is not None:
-        assert e8m0_shape is not None
-        _is_min, s_hi, pre_mul, post_mul = numerics._decode_e8m0_scale_parts(
-            raw_e8m0_scale
-        )
-        v = (vals * pre_mul.reshape(e8m0_shape)) / s_hi.reshape(e8m0_shape)
-        q = fmt.quantize_elements(v, "nearest", None)
-        return (q * s_hi.reshape(e8m0_shape)) * post_mul.reshape(e8m0_shape)
+    if scale_view.dtype == _E8M0_DTYPE:
+        _, s_hi, pre, post = numerics._decode_e8m0_scale_parts(scale_view)
+        v = _scale_input(vals, s_hi, fmt, pre_mul=pre)
+        return (fmt.quantize_elements(v, rounding, None) * s_hi) * post
 
+    scale_view = scale_view.astype(jnp.float32)
     eff_s = scale_view if gs_view is None else scale_view * gs_view
-    v = vals / eff_s
+    v = _scale_input(vals, eff_s, fmt)
     if zp_view is None:
-        q = fmt.quantize_elements(v, "nearest", None)
-        return q * eff_s
-    q = _hard_clip(jnp.rint(v) + zp_view, jnp.float32(fmt.qmin), jnp.float32(fmt.qmax))
+        q = fmt.quantize_elements(v, rounding, None)
+        decoded = q * scale_view
+        return decoded if gs_view is None else decoded * gs_view
+    q = _hard_clip(
+        round_to(v, rounding) + zp_view, jnp.float32(fmt.qmin), jnp.float32(fmt.qmax)
+    )
     return (q - zp_view) * eff_s
 
 
@@ -1691,6 +1434,7 @@ def _finalize_hist_calibration(
         underflow_count_hi=jnp.asarray(source.underflow_count_hi, dtype=jnp.uint32),
         overflow_count_lo=jnp.asarray(source.overflow_count_lo, dtype=jnp.uint32),
         overflow_count_hi=jnp.asarray(source.overflow_count_hi, dtype=jnp.uint32),
+        bounds_mismatch=jnp.asarray(source.bounds_mismatch, dtype=jnp.bool_),
         method=method,
     )
     return CalibratedParams(
@@ -1744,8 +1488,20 @@ def _finalize_array_calibration(
         clip_lo,
         clip_hi,
     )
-    sc_lo, sc_hi = _int_to_split_u32(slice_elems, scale_shape)
+    finite = jnp.isfinite(x_view)
     z_u32 = jnp.zeros(scale_shape, dtype=jnp.uint32)
+    if slice_elems < (1 << 32):
+        nf_lo = jnp.sum(
+            ~finite, axis=inner_view.view_reduce_axes, dtype=jnp.uint32
+        ).reshape(scale_shape)
+        nf_hi = sc_hi = z_u32
+        sc_lo = jnp.uint32(slice_elems) - nf_lo
+    else:
+        mask = _flatten_slices(
+            finite, inner_view.view_reduce_axes, scale_shape, slice_elems
+        )
+        sc_lo, sc_hi = _sum_mask_u64(mask)
+        nf_lo, nf_hi = _sum_mask_u64(~mask)
     diag = RangeDiagnostics(
         raw_min=raw_min,
         raw_max=raw_max,
@@ -1757,12 +1513,13 @@ def _finalize_array_calibration(
         degenerate_fallback=_is_degenerate_range(r_min, r_max, inner.symmetric),
         sample_count_lo=sc_lo,
         sample_count_hi=sc_hi,
-        nonfinite_count_lo=z_u32,
-        nonfinite_count_hi=z_u32,
+        nonfinite_count_lo=nf_lo,
+        nonfinite_count_hi=nf_hi,
         underflow_count_lo=z_u32,
         underflow_count_hi=z_u32,
         overflow_count_lo=z_u32,
         overflow_count_hi=z_u32,
+        bounds_mismatch=jnp.bool_(False),
         method=method,
     )
     return CalibratedParams(
@@ -1782,6 +1539,35 @@ def _finalize_array_calibration(
 # ---------------------------------------------------------------------------
 
 
+def _estimate_params(
+    x_f32: Array, encoding_or_spec: Encoding | QSpec, eff_eps: float
+) -> tuple[Array, Array | None, Array | None]:
+    """Estimate scales for solver loops without computing range diagnostics."""
+    enc = (
+        encoding_or_spec.encoding
+        if isinstance(encoding_or_spec, QSpec)
+        else encoding_or_spec
+    )
+    if isinstance(encoding_or_spec, QSpec) and not isinstance(
+        encoding_or_spec.range, (AbsMax, MinMax, Fixed, Learned)
+    ):
+        scale, zp, gs = encoding_or_spec.range.estimate(x_f32, enc, eff_eps)
+        numerics._validate_external_scales(enc, zp, gs)
+        return scale, zp, gs
+    if enc.scales[0].symmetric:
+        return numerics.estimate_absmax(
+            x_f32, enc, eff_eps, e8m0_rounding=_resolve_e8m0_rounding(encoding_or_spec)
+        )
+    return numerics.estimate_minmax(x_f32, enc, eff_eps)
+
+
+def _full_range(raw_min: Array, raw_max: Array, symmetric: bool) -> tuple[Array, Array]:
+    if symmetric:
+        amax = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
+        return -amax, amax
+    return jnp.minimum(raw_min, 0.0), jnp.maximum(raw_max, 0.0)
+
+
 def estimate_scales(
     x: Array,
     encoding_or_spec: Encoding | QSpec,
@@ -1798,24 +1584,8 @@ def estimate_scales(
     x_view = x_f32.reshape(inner_view.x_view_shape)
     raw_min, raw_max, slice_elems = _blocked_extrema(x_view, inner_view, scale_shape)
 
-    if inner.symmetric:
-        amax = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
-        r_min, r_max = -amax, amax
-    else:
-        r_min = jnp.minimum(raw_min, jnp.float32(0.0))
-        r_max = jnp.maximum(raw_max, jnp.float32(0.0))
-
-    if isinstance(encoding_or_spec, QSpec) and not isinstance(
-        encoding_or_spec.range, (AbsMax, MinMax, Fixed, Learned)
-    ):
-        scale, zp, gs = encoding_or_spec.range.estimate(x_f32, enc, eff_eps)
-        numerics._validate_external_scales(enc, zp, gs)
-    elif inner.symmetric:
-        scale, zp, gs = numerics.estimate_absmax(
-            x_f32, enc, eff_eps, e8m0_rounding=e8m0_rounding
-        )
-    else:
-        scale, zp, gs = numerics.estimate_minmax(x_f32, enc, eff_eps)
+    r_min, r_max = _full_range(raw_min, raw_max, inner.symmetric)
+    scale, zp, gs = _estimate_params(x_f32, encoding_or_spec, eff_eps)
     _s_ref, _zp_ref, _gs_ref, eps_clamped, scale_clamped = numerics.scales_from_range(
         r_min, r_max, enc, eps=eff_eps, e8m0_rounding=e8m0_rounding
     )
@@ -1842,61 +1612,50 @@ def minmax(
     eps: float | None = None,
 ) -> CalibratedParams:
     """Calibrate full observed extrema ``[min, max]`` from an ``Array`` or ``Histogram``."""
-    enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
-    e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
-    inner = enc.scales[0]
+    return _calibrate_range(source, encoding_or_spec, eps, 100.0, "minmax")
 
-    if isinstance(source, Histogram):
-        _validate_hist_source(source, enc)
-        raw_min = jnp.asarray(source.min_val, dtype=jnp.float32)
-        raw_max = jnp.asarray(source.max_val, dtype=jnp.float32)
-        if inner.symmetric:
-            amax = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
-            r_min, r_max = -amax, amax
-        else:
-            r_min = jnp.minimum(raw_min, jnp.float32(0.0))
-            r_max = jnp.maximum(raw_max, jnp.float32(0.0))
-        b_lo, b_hi, probs = _anchored_hist_bins(source)
-        return _finalize_hist_calibration(
-            source,
-            enc,
-            eff_eps,
-            raw_min=raw_min,
-            raw_max=raw_max,
-            r_min=r_min,
-            r_max=r_max,
-            b_lo=b_lo,
-            b_hi=b_hi,
-            probs=probs,
-            method="minmax",
-            e8m0_rounding=e8m0_rounding,
+
+def _flatten_slices(
+    x_view: Array, axes: tuple[int, ...], scale_shape: tuple[int, ...], slice_elems: int
+) -> Array:
+    kept = tuple(i for i in range(x_view.ndim) if i not in axes)
+    return jnp.transpose(x_view, (*kept, *axes)).reshape(*scale_shape, slice_elems)
+
+
+def _array_quantiles(x: Array, tail: float, *, symmetric: bool) -> tuple[Array, Array]:
+    """Linearly interpolate exact order statistics, counting from the nearer endpoint."""
+    n = x.shape[-1]
+    position = tail * (n - 1)
+    i = math.floor(position)
+    j = math.ceil(position)
+    weight = position - i
+
+    def interpolate(ordered: Array) -> Array:
+        if i == j:
+            return ordered[..., i]
+        return _interpolate_quantile(ordered[..., i], ordered[..., j], weight)
+
+    def by_sort(values: Array) -> tuple[Array, Array]:
+        ordered = jnp.sort(jnp.abs(values) if symmetric else values, stable=False)
+        high = interpolate(ordered[..., ::-1])
+        return (-high, high) if symmetric else (interpolate(ordered), high)
+
+    def by_selection(values: Array) -> tuple[Array, Array]:
+        high = interpolate(
+            jax.lax.top_k(jnp.abs(values) if symmetric else values, j + 1)[0]
         )
+        if symmetric:
+            return -high, high
+        low = -interpolate(jax.lax.top_k(-values, j + 1)[0])
+        return low, high
 
-    x_f32 = _validate_array_source(source)
-    inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
-    scale_shape = tuple(inner_view.scale_shape)
-    x_view = x_f32.reshape(inner_view.x_view_shape)
-    raw_min, raw_max, slice_elems = _blocked_extrema(x_view, inner_view, scale_shape)
-    if inner.symmetric:
-        amax = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
-        r_min, r_max = -amax, amax
+    # Small tails on long channels use the CUDA top-k kernel. For wider
+    # tails and on CPU a single sort serves both endpoints.
+    if n >= 1024 and j < 8:
+        lo, hi = jax.lax.platform_dependent(x, cuda=by_selection, default=by_sort)
     else:
-        r_min = jnp.minimum(raw_min, jnp.float32(0.0))
-        r_max = jnp.maximum(raw_max, jnp.float32(0.0))
-    return _finalize_array_calibration(
-        x_view,
-        inner_view,
-        scale_shape,
-        slice_elems,
-        enc,
-        eff_eps,
-        raw_min=raw_min,
-        raw_max=raw_max,
-        r_min=r_min,
-        r_max=r_max,
-        method="minmax",
-        e8m0_rounding=e8m0_rounding,
-    )
+        lo, hi = by_sort(x)
+    return jnp.minimum(lo, 0.0), jnp.maximum(hi, 0.0)
 
 
 def percentile(
@@ -1915,10 +1674,22 @@ def percentile(
     ):
         msg = f"percentile must satisfy 50.0 < percentile <= 100.0, got {percentile!r}"
         raise ValueError(msg)
-    pct = float(percentile)
+    return _calibrate_range(
+        source, encoding_or_spec, eps, float(percentile), "percentile"
+    )
+
+
+def _calibrate_range(
+    source: Array | Histogram,
+    encoding_or_spec: Encoding | QSpec,
+    eps: float | None,
+    pct: float,
+    method: CalibrationMethod,
+) -> CalibratedParams:
     enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
     e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
     inner = enc.scales[0]
+    tail = (100.0 - pct) / (100.0 if inner.symmetric else 200.0)
 
     if isinstance(source, Histogram):
         _validate_hist_source(source, enc)
@@ -1926,39 +1697,17 @@ def percentile(
         raw_max = jnp.asarray(source.max_val, dtype=jnp.float32)
         b_lo, b_hi, probs = _anchored_hist_bins(source)
 
-        if inner.symmetric:
-            raw_amax = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
-            if pct == 100.0:
-                t_q = raw_amax
-            else:
-                tail_q = jnp.asarray([(100.0 - pct) / 100.0], dtype=jnp.float32)
-                abs_lo, abs_hi, abs_p = _folded_abs_intervals(b_lo, b_hi, probs)
-                t_q = _bisect_survival_quantiles(
-                    tail_q,
-                    abs_lo,
-                    abs_hi,
-                    abs_p,
-                    domain_lo=jnp.zeros_like(raw_amax),
-                    domain_hi=raw_amax,
-                )[0]
-            r_min, r_max = -t_q, t_q
+        if tail == 0.0:
+            r_min, r_max = _full_range(raw_min, raw_max, inner.symmetric)
         else:
-            if pct == 100.0:
-                lo_q, hi_q = raw_min, raw_max
-            else:
-                half_tail = (100.0 - pct) / 200.0
-                tails = jnp.asarray([1.0 - half_tail, half_tail], dtype=jnp.float32)
-                qs = _bisect_survival_quantiles(
-                    tails,
-                    b_lo,
-                    b_hi,
-                    probs,
-                    domain_lo=raw_min,
-                    domain_hi=raw_max,
-                )
-                lo_q, hi_q = qs[0], qs[1]
-            r_min = jnp.minimum(lo_q, jnp.float32(0.0))
-            r_max = jnp.maximum(hi_q, jnp.float32(0.0))
+            lower, upper = _hist_quantiles(
+                source,
+                b_lo,
+                b_hi,
+                jnp.array([tail], dtype=jnp.float32),
+                symmetric=inner.symmetric,
+            )
+            r_min, r_max = lower[0], upper[0]
 
         return _finalize_hist_calibration(
             source,
@@ -1971,7 +1720,7 @@ def percentile(
             b_lo=b_lo,
             b_hi=b_hi,
             probs=probs,
-            method="percentile",
+            method=method,
             e8m0_rounding=e8m0_rounding,
         )
 
@@ -1979,30 +1728,14 @@ def percentile(
     inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
     scale_shape = tuple(inner_view.scale_shape)
     x_view = x_f32.reshape(inner_view.x_view_shape)
-    reduce_set = set(inner_view.view_reduce_axes)
-    kept_axes = tuple(i for i in range(x_view.ndim) if i not in reduce_set)
-    perm = (*kept_axes, *inner_view.view_reduce_axes)
-    slice_elems = (
-        math.prod(x_view.shape[i] for i in inner_view.view_reduce_axes)
-        if inner_view.view_reduce_axes
-        else 1
-    )
-    n_slices = math.prod(scale_shape)
-    x_flat = (jnp.transpose(x_view, perm) if perm else x_view).reshape(
-        n_slices, slice_elems
-    )
-    raw_min = jnp.min(x_flat, axis=1).reshape(scale_shape)
-    raw_max = jnp.max(x_flat, axis=1).reshape(scale_shape)
-
-    if inner.symmetric:
-        t_q = jnp.percentile(jnp.abs(x_flat), pct, axis=1).reshape(scale_shape)
-        r_min, r_max = -t_q, t_q
+    raw_min, raw_max, slice_elems = _blocked_extrema(x_view, inner_view, scale_shape)
+    if tail == 0.0:
+        r_min, r_max = _full_range(raw_min, raw_max, inner.symmetric)
     else:
-        alpha = (100.0 - pct) / 2.0
-        lo_q = jnp.percentile(x_flat, alpha, axis=1).reshape(scale_shape)
-        hi_q = jnp.percentile(x_flat, 100.0 - alpha, axis=1).reshape(scale_shape)
-        r_min = jnp.minimum(lo_q, jnp.float32(0.0))
-        r_max = jnp.maximum(hi_q, jnp.float32(0.0))
+        x_flat = _flatten_slices(
+            x_view, inner_view.view_reduce_axes, scale_shape, slice_elems
+        )
+        r_min, r_max = _array_quantiles(x_flat, tail, symmetric=inner.symmetric)
 
     return _finalize_array_calibration(
         x_view,
@@ -2015,9 +1748,15 @@ def percentile(
         raw_max=raw_max,
         r_min=r_min,
         r_max=r_max,
-        method="percentile",
+        method=method,
         e8m0_rounding=e8m0_rounding,
     )
+
+
+def _normalizer(peak: Array) -> Array:
+    # Cap the divisor so its reciprocal stays normal. The rescaled inputs
+    # are still bounded by 4, even at the largest finite float32 value.
+    return jnp.where(peak > 0, jnp.minimum(peak, jnp.float32(2**126)), jnp.float32(1))
 
 
 def _lp_error(diff: Array, p_norm: float) -> Array:
@@ -2028,28 +1767,108 @@ def _lp_error(diff: Array, p_norm: float) -> Array:
     return jnp.power(diff, jnp.float32(p_norm))
 
 
-def _scan_best_candidates(
+def _scan_hist_ranges(
     cand_mins: Array,
     cand_maxs: Array,
-    eval_loss_fn: Any,
+    eval_loss_fn: Callable[[Array, Array], Array],
     init_state: tuple[Array, Array, Array],
 ) -> tuple[Array, Array, Array]:
-    def _body(
-        carry: tuple[Array, Array, Array], cand_pair: tuple[Array, Array]
-    ) -> tuple[tuple[Array, Array, Array], None]:
-        best_loss, best_min, best_max = carry
-        c_min, c_max = cand_pair
-        loss = eval_loss_fn(c_min, c_max)
-        better = loss < best_loss
-        next_carry = (
-            jnp.where(better, loss, best_loss),
-            jnp.where(better, c_min, best_min),
-            jnp.where(better, c_max, best_max),
-        )
-        return next_carry, None
+    steps = jnp.arange(cand_mins.shape[0])
+    return _scan_best_candidates(
+        steps, eval_loss_fn, init_state, lambda i: (cand_mins[i], cand_maxs[i])
+    )
 
-    best_carry, _ = jax.lax.scan(_body, init_state, (cand_mins, cand_maxs))
-    return best_carry
+
+def _scan_best_candidates(
+    steps: Array,
+    eval_loss_fn: Callable[[Array, Array], Array],
+    init_state: tuple[Array, Array, Array],
+    candidate: Callable[[Array], tuple[Array, Array]],
+) -> tuple[Array, Array, Array]:
+    # Batch small searches to amortize launches. Large blocked weights
+    # already saturate the device and must keep a single candidate live.
+    width = min(5, steps.size) if init_state[0].size <= 4096 else 1
+    if steps.size % width:
+        steps = jnp.pad(steps, (0, -steps.size % width), mode="edge")
+
+    def advance(best: tuple[Array, Array, Array], batch: Array):
+        lows, highs = jax.vmap(candidate)(batch)
+        losses = jax.vmap(eval_loss_fn)(lows, highs)
+        # Strict, ordered updates preserve the first optimum, including ties
+        # with the initial full range and the repeated final padding step.
+        for i in range(width):
+            better = losses[i] < best[0]
+            best = (
+                jnp.where(better, losses[i], best[0]),
+                jnp.where(better, lows[i], best[1]),
+                jnp.where(better, highs[i], best[2]),
+            )
+        return best, None
+
+    return jax.lax.scan(advance, init_state, steps.reshape(-1, width))[0]
+
+
+def _search_array_ranges(
+    raw_min: Array,
+    raw_max: Array,
+    rms: Array,
+    eval_loss: Callable[[Array, Array], Array],
+    *,
+    symmetric: bool,
+    num_candidates: int,
+    min_shrink: float,
+    eps: float,
+) -> tuple[Array, Array]:
+    """Search over bounded batches without materializing a candidate-by-weight grid."""
+    if symmetric:
+        high = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
+        low = -high
+        coarse = num_candidates // 2
+        fine = num_candidates - coarse
+    else:
+        low, high = jnp.minimum(raw_min, 0.0), jnp.maximum(raw_max, 0.0)
+        coarse = fine = max(1, num_candidates // 4)
+    state = (eval_loss(low, high), low, high)
+
+    def sweep(
+        state: tuple[Array, Array, Array], steps: Array, upper: bool, refine: bool
+    ):
+        limit = high if upper else -low
+        if refine:
+            best = state[2] if upper else -state[1]
+            upper_limit = jnp.maximum(limit, eps) if symmetric else limit
+            lower_limit = eps if symmetric else 0.0
+            start = jnp.clip(0.5 * best, lower_limit, upper_limit)
+            stop = jnp.clip(2.0 * best, start, upper_limit)
+        else:
+            shrink = jnp.where(limit > 10.0 * rms, min(min_shrink, 1e-3), min_shrink)
+            stop = jnp.maximum(limit, eps)
+            start = jnp.log(jnp.clip(shrink * limit, eps, stop))
+            log_stop = jnp.log(stop)
+
+        def candidate(t: Array) -> tuple[Array, Array]:
+            if refine:
+                value = start + t * (stop - start)
+            else:
+                value = jnp.where(t == 1, stop, jnp.exp(start + t * (log_stop - start)))
+            value = jnp.where(limit == 0, 0.0, value)
+            if symmetric:
+                return -value, value
+            return (state[1], value) if upper else (-value, state[2])
+
+        return _scan_best_candidates(steps, eval_loss, state, candidate)
+
+    # Symmetric grids move both endpoints. Affine grids optimize the upper
+    # then lower endpoint, fixing the other at its best value so far.
+    for refine, count in ((False, coarse), (True, fine)):
+        if count == 1:
+            steps = jnp.array([0.5 if refine else 1.0], jnp.float32)
+        else:
+            steps = jnp.linspace(0.0, 1.0, count, dtype=jnp.float32)
+        state = sweep(state, steps, True, refine)
+        if not symmetric:
+            state = sweep(state, steps, False, refine)
+    return state[1], state[2]
 
 
 def _log_grid(lo: Array, hi: Array, count: int, *, zero_mask: Array) -> Array:
@@ -2075,52 +1894,37 @@ def _lin_grid(lo: Array, hi: Array, count: int, *, zero_mask: Array) -> Array:
     return jnp.where(zero_mask[None, ...], jnp.float32(0.0), grid)
 
 
-def _e8m0_candidate_scales(raw_amax: Array, qmax: float) -> Array:
-    """Static ``M_e8m0 = 16`` direct E8M0 scale-code grid covering floor and ceil codes."""
-    u8_floor = jax.lax.bitcast_convert_type(
-        numerics._quantize_e8m0_scale(raw_amax, qmax, rounding="floor"), jnp.uint8
-    ).astype(jnp.int32)
-    code_max = jnp.minimum(u8_floor + jnp.int32(1), jnp.int32(254))
-    offsets = jnp.arange(-15, 1, dtype=jnp.int32).reshape((16, *((1,) * raw_amax.ndim)))
-    codes = jnp.clip(code_max[None, ...] + offsets, jnp.int32(0), jnp.int32(254))
-    return jax.lax.bitcast_convert_type(codes.astype(jnp.uint8), jnp.float8_e8m0fnu)
-
-
-def _scan_best_e8m0_scales(
-    cand_scales: Array,
-    eval_scale_loss_fn: Any,
-    init_scale: Array,
-) -> Array:
-    init_state = (eval_scale_loss_fn(init_scale), init_scale)
-
-    def _body(
-        carry: tuple[Array, Array], cand_scale: Array
-    ) -> tuple[tuple[Array, Array], None]:
-        best_loss, best_scale = carry
-        loss = eval_scale_loss_fn(cand_scale)
-        better = loss < best_loss
-        return (
-            jnp.where(better, loss, best_loss),
-            jnp.where(better, cand_scale, best_scale),
-        ), None
-
-    (_, best_scale), _ = jax.lax.scan(_body, init_state, cand_scales)
-    return best_scale
-
-
 def _solve_e8m0_mse(
     raw_amax: Array,
     enc: Encoding,
     eff_eps: float,
     e8m0_rounding: Literal["floor", "ceil"],
-    eval_scale_loss_fn: Any,
+    eval_scale_loss_fn: Callable[[Array], Array],
 ) -> tuple[Array, Array, tuple[Array, Array | None, Array | None, Array, Array]]:
     is_zero = raw_amax == jnp.float32(0.0)
     s_init, _zp_init, _gs_init, eps_init, sc_init = numerics.scales_from_range(
         -raw_amax, raw_amax, enc, eps=eff_eps, e8m0_rounding=e8m0_rounding
     )
-    e8_scales = _e8m0_candidate_scales(raw_amax, enc.format.qmax)
-    scanned_scale = _scan_best_e8m0_scales(e8_scales, eval_scale_loss_fn, s_init)
+    # Search the 16 adjacent exponents up through the ceiling candidate.
+    floor_scale = numerics._quantize_e8m0_scale(raw_amax, enc.format.qmax)
+    floor_code = jax.lax.bitcast_convert_type(floor_scale, jnp.uint8).astype(jnp.int32)
+    code_max = jnp.minimum(floor_code + 1, 254)
+
+    def evaluate(carry: tuple[Array, Array], offset: Array):
+        best_loss, best_scale = carry
+        code = jnp.maximum(code_max + offset, 0).astype(jnp.uint8)
+        scale = jax.lax.bitcast_convert_type(code, jnp.float8_e8m0fnu)
+        loss = eval_scale_loss_fn(scale)
+        better = loss < best_loss
+        return (
+            jnp.where(better, loss, best_loss),
+            jnp.where(better, scale, best_scale),
+        ), None
+
+    initial = (eval_scale_loss_fn(s_init), s_init)
+    (_, scanned_scale), _ = jax.lax.scan(
+        evaluate, initial, jnp.arange(-15, 1, dtype=jnp.int32)
+    )
     best_scale = jnp.where(is_zero, s_init, scanned_scale)
     rep_lo, rep_hi = numerics.representable_range(enc, best_scale)
     best_min = jnp.where(is_zero, jnp.float32(0.0), rep_lo)
@@ -2143,6 +1947,7 @@ def _solve_e8m0_mse(
         "shrink_f",
         "p_val",
         "eff_eps",
+        "rounding",
         "e8m0_rounding",
     ),
 )
@@ -2154,38 +1959,37 @@ def _mse_hist_kernel(
     shrink_f: float,
     p_val: float,
     eff_eps: float,
+    rounding: str,
     e8m0_rounding: Literal["floor", "ceil"] = "floor",
 ) -> CalibratedParams:
     inner = enc.scales[0]
     raw_min = jnp.asarray(source.min_val, dtype=jnp.float32)
     raw_max = jnp.asarray(source.max_val, dtype=jnp.float32)
-    scale_shape = tuple(raw_min.shape)
     b_lo, b_hi, probs = _anchored_hist_bins(source)
     midpoints = jnp.float32(0.5) * b_lo + jnp.float32(0.5) * b_hi
 
     raw_amax_all = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
-    norm_s = jnp.where(raw_amax_all > jnp.float32(0.0), raw_amax_all, jnp.float32(1.0))
+    norm_s = _normalizer(raw_amax_all)
     inv_norm_mid = jnp.float32(1.0) / norm_s[..., None]
 
-    def _eval_hist_e8m0_loss(s_c: Array) -> Array:
-        mid_hat = _quantize_dequantize_nearest_f32(
-            midpoints, enc, s_c, None, None, s_c, (*scale_shape, 1)
+    def _eval_hist_scale(
+        s_c: Array, zp_c: Array | None = None, gs_c: Array | None = None
+    ) -> Array:
+        zp_v = (
+            None
+            if zp_c is None
+            else formats._widen_codes(zp_c).astype(jnp.float32)[..., None]
+        )
+        gs_v = None if gs_c is None else gs_c.astype(jnp.float32)[..., None]
+        mid_hat = _quantize_dequantize_f32(
+            midpoints, enc, s_c[..., None], zp_v, gs_v, rounding
         )
         err = _lp_error(jnp.abs(midpoints - mid_hat) * inv_norm_mid, p_val)
         return jnp.sum(probs * err, axis=-1)
 
     def _eval_hist_loss(c_min: Array, c_max: Array) -> Array:
-        s_c, zp_c, gs_c, _, _ = numerics.scales_from_range(
-            c_min, c_max, enc, eps=eff_eps
-        )
-        s_v = s_c.astype(jnp.float32)[..., None]
-        zp_v = None if zp_c is None else zp_c.astype(jnp.float32)[..., None]
-        gs_v = None if gs_c is None else gs_c.astype(jnp.float32)[..., None]
-        mid_hat = _quantize_dequantize_nearest_f32(
-            midpoints, enc, s_v, zp_v, gs_v, None, None
-        )
-        err = _lp_error(jnp.abs(midpoints - mid_hat) * inv_norm_mid, p_val)
-        return jnp.sum(probs * err, axis=-1)
+        scale, zp, gs, _, _ = numerics.scales_from_range(c_min, c_max, enc, eps=eff_eps)
+        return _eval_hist_scale(scale, zp, gs)
 
     mid_norm = midpoints * inv_norm_mid
     hist_rms = norm_s * jnp.sqrt(
@@ -2197,22 +2001,21 @@ def _mse_hist_kernel(
     ) = None
     if inner.symmetric and inner.scale_dtype == "float8_e8m0fnu":
         best_min, best_max, hist_scale_override = _solve_e8m0_mse(
-            raw_amax_all, enc, eff_eps, e8m0_rounding, _eval_hist_e8m0_loss
+            raw_amax_all, enc, eff_eps, e8m0_rounding, _eval_hist_scale
         )
     elif inner.symmetric:
         raw_amax = raw_amax_all
         init_state = (_eval_hist_loss(-raw_amax, raw_amax), -raw_amax, raw_amax)
-        abs_lo, abs_hi, abs_p = _folded_abs_intervals(b_lo, b_hi, probs)
         m_log = num_candidates // 2
         m_cdf = num_candidates - m_log
-        med_abs = _bisect_survival_quantiles(
-            jnp.asarray([0.5], dtype=jnp.float32),
-            abs_lo,
-            abs_hi,
-            abs_p,
-            domain_lo=jnp.zeros_like(raw_amax),
-            domain_hi=raw_amax,
-        )[0]
+        tails = jnp.concatenate(
+            [
+                jnp.array([0.5], jnp.float32),
+                jnp.linspace(0.1, 0.0, m_cdf, dtype=jnp.float32),
+            ]
+        )
+        _, quantiles = _hist_quantiles(source, b_lo, b_hi, tails, symmetric=True)
+        med_abs, cdf_cands = quantiles[0], quantiles[1:]
         zero_m = raw_amax == jnp.float32(0.0)
         eff_shrink = jnp.where(
             raw_amax > jnp.float32(10.0) * hist_rms,
@@ -2226,19 +2029,8 @@ def _mse_hist_kernel(
             safe_hi,
         )
         log_cands = _log_grid(safe_lo, safe_hi, m_log, zero_mask=zero_m)
-        cdf_tails = (
-            100.0 - jnp.linspace(90.0, 100.0, m_cdf, dtype=jnp.float32)
-        ) / 100.0
-        cdf_cands = _bisect_survival_quantiles(
-            cdf_tails,
-            abs_lo,
-            abs_hi,
-            abs_p,
-            domain_lo=jnp.zeros_like(raw_amax),
-            domain_hi=raw_amax,
-        )
         cands = jnp.concatenate([log_cands, cdf_cands], axis=0)
-        _, best_min, best_max = _scan_best_candidates(
+        _, best_min, best_max = _scan_hist_ranges(
             -cands, cands, _eval_hist_loss, init_state
         )
     else:
@@ -2265,20 +2057,8 @@ def _mse_hist_kernel(
         if k_step >= 2:
             k_log = k_step // 2
             k_cdf = k_step - k_log
-            up_tails = (
-                100.0 - jnp.linspace(90.0, 100.0, k_cdf, dtype=jnp.float32)
-            ) / 100.0
-            up_qs = jnp.maximum(
-                _bisect_survival_quantiles(
-                    up_tails,
-                    b_lo,
-                    b_hi,
-                    probs,
-                    domain_lo=raw_min,
-                    domain_hi=raw_max,
-                ),
-                jnp.float32(0.0),
-            )
+            tails = jnp.linspace(0.1, 0.0, k_cdf, dtype=jnp.float32)
+            dn_qs, up_qs = _hist_quantiles(source, b_lo, b_hi, tails, symmetric=False)
             c_max_p1 = jnp.concatenate(
                 [
                     _log_grid(
@@ -2293,18 +2073,6 @@ def _mse_hist_kernel(
                     up_qs,
                 ],
                 axis=0,
-            )
-            dn_tails = jnp.float32(1.0) - up_tails
-            dn_qs = jnp.minimum(
-                _bisect_survival_quantiles(
-                    dn_tails,
-                    b_lo,
-                    b_hi,
-                    probs,
-                    domain_lo=raw_min,
-                    domain_hi=raw_max,
-                ),
-                jnp.float32(0.0),
             )
             c_min_p1 = jnp.concatenate(
                 [
@@ -2333,9 +2101,9 @@ def _mse_hist_kernel(
             )
 
         b_min_rep = jnp.broadcast_to(state[1], c_max_p1.shape)
-        state = _scan_best_candidates(b_min_rep, c_max_p1, _eval_hist_loss, state)
+        state = _scan_hist_ranges(b_min_rep, c_max_p1, _eval_hist_loss, state)
         b_max_rep = jnp.broadcast_to(state[2], c_min_p1.shape)
-        state = _scan_best_candidates(c_min_p1, b_max_rep, _eval_hist_loss, state)
+        state = _scan_hist_ranges(c_min_p1, b_max_rep, _eval_hist_loss, state)
 
         # Pass 2: local refinement around Pass-1 optima enforcing r_min <= 0 <= r_max.
         c_max_p2 = _lin_grid(
@@ -2344,7 +2112,7 @@ def _mse_hist_kernel(
             k_step,
             zero_mask=z_max,
         )
-        state = _scan_best_candidates(
+        state = _scan_hist_ranges(
             jnp.broadcast_to(state[1], c_max_p2.shape),
             c_max_p2,
             _eval_hist_loss,
@@ -2356,7 +2124,7 @@ def _mse_hist_kernel(
             k_step,
             zero_mask=z_min,
         )
-        _, best_min, best_max = _scan_best_candidates(
+        _, best_min, best_max = _scan_hist_ranges(
             c_min_p2,
             jnp.broadcast_to(state[2], c_min_p2.shape),
             _eval_hist_loss,
@@ -2388,6 +2156,7 @@ def _mse_hist_kernel(
         "shrink_f",
         "p_val",
         "eff_eps",
+        "rounding",
         "e8m0_rounding",
     ),
 )
@@ -2399,6 +2168,7 @@ def _mse_array_kernel(
     shrink_f: float,
     p_val: float,
     eff_eps: float,
+    rounding: str,
     e8m0_rounding: Literal["floor", "ceil"] = "floor",
 ) -> CalibratedParams:
     inner = enc.scales[0]
@@ -2409,7 +2179,7 @@ def _mse_array_kernel(
     x_view = x_f32.reshape(inner_view.x_view_shape)
     raw_min, raw_max, slice_elems = _blocked_extrema(x_view, inner_view, scale_shape)
     raw_amax = jnp.maximum(jnp.abs(raw_min), jnp.abs(raw_max))
-    norm_s = jnp.where(raw_amax > jnp.float32(0.0), raw_amax, jnp.float32(1.0))
+    norm_s = _normalizer(raw_amax)
     inv_norm_view = jnp.float32(1.0) / norm_s.reshape(s_view_shape)
     x_norm = x_view * inv_norm_view
     rms = (
@@ -2431,140 +2201,47 @@ def _mse_array_kernel(
             inner.granularity, tuple(fixed_global_amax.shape)
         )
 
-    def _eval_array_e8m0_loss(s_c: Array) -> Array:
-        x_hat = _quantize_dequantize_nearest_f32(
-            x_view, enc, s_c, None, None, s_c, s_view_shape
+    def _eval_array_scale(
+        s_c: Array, zp_c: Array | None = None, gs_c: Array | None = None
+    ) -> Array:
+        s_v = s_c.reshape(s_view_shape)
+        zp_v = (
+            None
+            if zp_c is None
+            else formats._widen_codes(zp_c).astype(jnp.float32).reshape(s_view_shape)
         )
-        err = _lp_error(jnp.abs(x_view - x_hat) * inv_norm_view, p_val)
-        if inner_view.view_reduce_axes:
-            return jnp.sum(
-                err, axis=inner_view.view_reduce_axes, keepdims=True
-            ).reshape(scale_shape)
-        return err.reshape(scale_shape)
-
-    def _eval_array_loss(c_min: Array, c_max: Array) -> Array:
-        s_c, zp_c, gs_c, _, _ = numerics.scales_from_range(
-            c_min,
-            c_max,
-            enc,
-            eps=eff_eps,
-            global_amax=fixed_global_amax,
-        )
-        s_v = s_c.astype(jnp.float32).reshape(s_view_shape)
-        zp_v = None if zp_c is None else zp_c.astype(jnp.float32).reshape(s_view_shape)
         gs_v = (
             None
             if (gs_c is None or gs_view_shape is None)
             else gs_c.astype(jnp.float32).reshape(gs_view_shape)
         )
-        x_hat = _quantize_dequantize_nearest_f32(
-            x_view, enc, s_v, zp_v, gs_v, None, None
-        )
+        x_hat = _quantize_dequantize_f32(x_view, enc, s_v, zp_v, gs_v, rounding)
         err = _lp_error(jnp.abs(x_view - x_hat) * inv_norm_view, p_val)
-        if inner_view.view_reduce_axes:
-            return jnp.sum(
-                err, axis=inner_view.view_reduce_axes, keepdims=True
-            ).reshape(scale_shape)
-        return err.reshape(scale_shape)
+        return jnp.sum(err, axis=inner_view.view_reduce_axes).reshape(scale_shape)
+
+    def _eval_array_loss(c_min: Array, c_max: Array) -> Array:
+        scale, zp, gs, _, _ = numerics.scales_from_range(
+            c_min, c_max, enc, eps=eff_eps, global_amax=fixed_global_amax
+        )
+        return _eval_array_scale(scale, zp, gs)
 
     array_scale_override: (
         tuple[Array, Array | None, Array | None, Array, Array] | None
     ) = None
     if inner.symmetric and inner.scale_dtype == "float8_e8m0fnu":
         best_min, best_max, array_scale_override = _solve_e8m0_mse(
-            raw_amax, enc, eff_eps, e8m0_rounding, _eval_array_e8m0_loss
-        )
-    elif inner.symmetric:
-        init_state = (_eval_array_loss(-raw_amax, raw_amax), -raw_amax, raw_amax)
-        m_coarse = num_candidates // 2
-        m_fine = num_candidates - m_coarse
-        zero_m = raw_amax == jnp.float32(0.0)
-        eff_shrink = jnp.where(
-            raw_amax > jnp.float32(10.0) * rms,
-            jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
-            jnp.float32(shrink_f),
-        )
-        safe_hi = jnp.maximum(raw_amax, jnp.float32(eff_eps))
-        safe_lo = jnp.clip(eff_shrink * raw_amax, jnp.float32(eff_eps), safe_hi)
-        coarse_cands = _log_grid(safe_lo, safe_hi, m_coarse, zero_mask=zero_m)
-        state_c = _scan_best_candidates(
-            -coarse_cands, coarse_cands, _eval_array_loss, init_state
-        )
-        t_coarse = state_c[2]
-        fine_lo = jnp.clip(jnp.float32(0.5) * t_coarse, jnp.float32(eff_eps), safe_hi)
-        fine_hi = jnp.clip(jnp.float32(2.0) * t_coarse, fine_lo, safe_hi)
-        fine_cands = _lin_grid(fine_lo, fine_hi, m_fine, zero_mask=zero_m)
-        _, best_min, best_max = _scan_best_candidates(
-            -fine_cands, fine_cands, _eval_array_loss, state_c
+            raw_amax, enc, eff_eps, e8m0_rounding, _eval_array_scale
         )
     else:
-        init_min = jnp.minimum(raw_min, jnp.float32(0.0))
-        init_max = jnp.maximum(raw_max, jnp.float32(0.0))
-        state = (_eval_array_loss(init_min, init_max), init_min, init_max)
-        k_step = max(1, num_candidates // 4)
-        z_max = init_max == jnp.float32(0.0)
-        z_min = init_min == jnp.float32(0.0)
-        eff_shrink_hi = jnp.where(
-            init_max > jnp.float32(10.0) * rms,
-            jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
-            jnp.float32(shrink_f),
-        )
-        eff_shrink_lo = jnp.where(
-            (-init_min) > jnp.float32(10.0) * rms,
-            jnp.minimum(jnp.float32(shrink_f), jnp.float32(1e-3)),
-            jnp.float32(shrink_f),
-        )
-        hi_safe = jnp.maximum(init_max, jnp.float32(eff_eps))
-        lo_safe = jnp.maximum(-init_min, jnp.float32(eff_eps))
-
-        c_max_p1 = _log_grid(
-            jnp.clip(eff_shrink_hi * init_max, jnp.float32(eff_eps), hi_safe),
-            hi_safe,
-            k_step,
-            zero_mask=z_max,
-        )
-        state = _scan_best_candidates(
-            jnp.broadcast_to(state[1], c_max_p1.shape),
-            c_max_p1,
+        best_min, best_max = _search_array_ranges(
+            raw_min,
+            raw_max,
+            rms,
             _eval_array_loss,
-            state,
-        )
-        c_min_p1 = -_log_grid(
-            jnp.clip(eff_shrink_lo * (-init_min), jnp.float32(eff_eps), lo_safe),
-            lo_safe,
-            k_step,
-            zero_mask=z_min,
-        )
-        state = _scan_best_candidates(
-            c_min_p1,
-            jnp.broadcast_to(state[2], c_min_p1.shape),
-            _eval_array_loss,
-            state,
-        )
-
-        c_max_p2 = _lin_grid(
-            jnp.float32(0.5) * state[2],
-            jnp.minimum(jnp.float32(2.0) * state[2], init_max),
-            k_step,
-            zero_mask=z_max,
-        )
-        state = _scan_best_candidates(
-            jnp.broadcast_to(state[1], c_max_p2.shape),
-            c_max_p2,
-            _eval_array_loss,
-            state,
-        )
-        c_min_p2 = -_lin_grid(
-            jnp.float32(0.5) * (-state[1]),
-            jnp.minimum(jnp.float32(2.0) * (-state[1]), -init_min),
-            k_step,
-            zero_mask=z_min,
-        )
-        _, best_min, best_max = _scan_best_candidates(
-            c_min_p2,
-            jnp.broadcast_to(state[2], c_min_p2.shape),
-            _eval_array_loss,
-            state,
+            symmetric=inner.symmetric,
+            num_candidates=num_candidates,
+            min_shrink=shrink_f,
+            eps=eff_eps,
         )
 
     return _finalize_array_calibration(
@@ -2623,6 +2300,9 @@ def mse(
 
     enc, eff_eps = _resolve_encoding_and_eps(encoding_or_spec, eps)
     e8m0_rounding = _resolve_e8m0_rounding(encoding_or_spec)
+    rounding = (
+        encoding_or_spec.rounding if isinstance(encoding_or_spec, QSpec) else "nearest"
+    )
     p_val = float(p_norm)
     shrink_f = float(min_shrink)
 
@@ -2634,6 +2314,7 @@ def mse(
             num_candidates=num_candidates,
             shrink_f=shrink_f,
             p_val=p_val,
+            rounding=rounding,
             eff_eps=eff_eps,
             e8m0_rounding=e8m0_rounding,
         )
@@ -2645,6 +2326,7 @@ def mse(
         num_candidates=num_candidates,
         shrink_f=shrink_f,
         p_val=p_val,
+        rounding=rounding,
         eff_eps=eff_eps,
         e8m0_rounding=e8m0_rounding,
     )

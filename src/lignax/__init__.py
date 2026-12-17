@@ -28,6 +28,7 @@ from lignax.hygiene import (
     quantization_snr,
     quantized_codes,
     quantizer_health,
+    quantizer_health_host,
     tree_nbytes,
 )
 from lignax.lifecycle import (
@@ -49,6 +50,7 @@ from lignax.packing import (
     pack_values_host,
     unpack_values_host,
     validate_codes_host,
+    validate_packed_values_host,
 )
 from lignax.paths import validate_node_integrity
 from lignax.plan import (
@@ -73,6 +75,7 @@ from lignax.plan import (
 )
 from lignax.qarray import (
     QArray,
+    gather,
     pack_tree,
     quantize,
     unpack_tree,
@@ -94,6 +97,7 @@ from lignax.roles import (
 )
 from lignax.rounding import (
     GradientEstimator,
+    inward_clip,
     round_to,
     ste_clipped,
     ste_identity,
@@ -187,7 +191,9 @@ __all__ = [
     "fake_quant",
     "fixed",
     "formats",
+    "gather",
     "grid_flip_fraction",
+    "inward_clip",
     "leaf_roles",
     "learned",
     "minmax",
@@ -208,6 +214,7 @@ __all__ = [
     "quantize",
     "quantized_codes",
     "quantizer_health",
+    "quantizer_health_host",
     "representable_range",
     "resolve",
     "roles",
@@ -223,6 +230,7 @@ __all__ = [
     "unpack_values_host",
     "validate_codes_host",
     "validate_node_integrity",
+    "validate_packed_values_host",
     "validate_sharding",
     "verify_plan_compatibility",
     "with_compute_dtype",

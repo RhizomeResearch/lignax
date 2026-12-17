@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import jax
 import jax.core
@@ -19,22 +19,29 @@ from lignax.errors import (
     _safe_getattr,
     format_key_path,
 )
-from lignax.formats import lanes_per_byte
-from lignax.packing import pack_values, unpack_values
+from lignax.formats import IntFormat, _widen_codes, lanes_per_byte
+from lignax.packing import (
+    _unpack_for_decode,
+    _unpacked_shape,
+    pack_values,
+    unpack_values,
+)
 from lignax.rounding import _check_real_floating
 from lignax.spec import (
     Block,
     Block2D,
     Encoding,
     QSpec,
+    Tensor,
     normalize_float_dtype_name,
 )
 
 if TYPE_CHECKING:
     from jax import Array
-    from jax.typing import DTypeLike
+    from jax.typing import ArrayLike, DTypeLike
 
 _LEAF_TREEDEF = jtu.tree_structure(0)
+_QArrayAux = tuple[Encoding, str, bool, int, tuple[int, ...]]
 
 
 @dataclass(frozen=True, eq=False)
@@ -54,6 +61,7 @@ class QArray(_NoDirectOpsMixin):
     compute_dtype: str
     packed: bool = False
     pad_last: int = 0
+    unpacked_tail_shape: tuple[int, ...] = ()
 
     def _check_integrity(self, *, path: str = "") -> None:
         missing: list[str] = []
@@ -86,6 +94,7 @@ class QArray(_NoDirectOpsMixin):
         compute_dtype: DTypeLike = "float32",
         packed: bool = False,
         pad_last: int = 0,
+        unpacked_tail_shape: tuple[int, ...] = (),
     ) -> QArray:
         """Validating constructor checking child presence, pad_last bounds, and Encoding.layout."""
         if not isinstance(encoding, Encoding):
@@ -98,6 +107,12 @@ class QArray(_NoDirectOpsMixin):
         if type(pad_last) is not int:
             msg = f"pad_last must be an int, got {pad_last!r}"
             raise ValueError(msg)
+        if type(unpacked_tail_shape) is not tuple or (
+            not packed and unpacked_tail_shape
+        ):
+            raise ValueError(
+                "unpacked_tail_shape must be a tuple, empty for unpacked values"
+            )
 
         if values is None or scale is None:
             msg = "values and scale must not be None"
@@ -121,18 +136,13 @@ class QArray(_NoDirectOpsMixin):
             if encoding.format.bits > 4:
                 msg = f"packed=True is only valid for formats with bits <= 4, got {encoding.format.name!r}"
                 raise ValueError(msg)
-            if len(val_shape) == 0:
-                msg = "packed=True is not valid for 0D scalar QArray"
-                raise ValueError(msg)
-            lanes = lanes_per_byte(encoding.format.bits)
-            if not (0 <= pad_last < lanes):
-                msg = f"pad_last must satisfy 0 <= pad_last < {lanes}, got {pad_last}"
-                raise ValueError(msg)
-            logical_last = val_shape[-1] * lanes - pad_last
-            if logical_last < 0:
-                msg = f"Invalid packed shape {val_shape} with pad_last={pad_last}"
-                raise ValueError(msg)
-            logical_shape = (*val_shape[:-1], logical_last)
+            logical_shape = _unpacked_shape(
+                val_shape,
+                encoding.format,
+                pad_last,
+                unpacked_tail_shape,
+                row_ndim=encoding.row_ndim,
+            )
         else:
             if pad_last != 0:
                 msg = f"pad_last must be 0 when packed=False, got {pad_last}"
@@ -174,6 +184,7 @@ class QArray(_NoDirectOpsMixin):
             compute_dtype=compute_dtype_name,
             packed=packed,
             pad_last=pad_last,
+            unpacked_tail_shape=unpacked_tail_shape,
         )
 
     @property
@@ -181,8 +192,13 @@ class QArray(_NoDirectOpsMixin):
         self._check_integrity()
         if not self.packed:
             return tuple(self.values.shape)
-        lanes = lanes_per_byte(self.encoding.format.bits)
-        return (*self.values.shape[:-1], self.values.shape[-1] * lanes - self.pad_last)
+        return _unpacked_shape(
+            self.values.shape,
+            self.encoding.format,
+            self.pad_last,
+            self.unpacked_tail_shape,
+            row_ndim=self.encoding.row_ndim,
+        )
 
     @property
     def nbytes(self) -> int:
@@ -198,22 +214,47 @@ class QArray(_NoDirectOpsMixin):
         return total
 
     def pack(self) -> QArray:
-        """Pack sub-byte values into uint8 lanes along axis=-1 (idempotent)."""
+        """Pack sub-byte values into uint8 lanes within each encoded row."""
         self._check_integrity()
         if self.packed:
             return self
-        packed_vals, did_pack, pad_last = pack_values(self.values, self.encoding.format)
+        values = self.values
+        tail = ()
+        if self.encoding.row_ndim > 1:
+            layout, _, _, tail = self.encoding._values_layout(values.shape, packed=True)
+            values = values.reshape((*layout.shape[:-1], math.prod(tail)))
+        packed_vals, did_pack, pad_last = pack_values(values, self.encoding.format)
         if not did_pack:
             return self
-        return replace(self, values=packed_vals, packed=True, pad_last=pad_last)
+        return replace(
+            self,
+            values=packed_vals,
+            packed=True,
+            pad_last=pad_last,
+            unpacked_tail_shape=tail,
+        )
+
+    def _unpacked_values(self, *, for_decode: bool) -> Array:
+        if not self.packed:
+            return self.values
+        unpack = _unpack_for_decode if for_decode else unpack_values
+        codes = unpack(self.values, self.encoding.format, self.pad_last)
+        return (
+            codes.reshape(self.logical_shape) if self.encoding.row_ndim > 1 else codes
+        )
 
     def unpack(self) -> QArray:
         """Unpack uint8 lanes back to live native ml_dtypes codes (idempotent)."""
         self._check_integrity()
         if not self.packed:
             return self
-        unpacked_vals = unpack_values(self.values, self.encoding.format, self.pad_last)
-        return replace(self, values=unpacked_vals, packed=False, pad_last=0)
+        return replace(
+            self,
+            values=self._unpacked_values(for_decode=False),
+            packed=False,
+            pad_last=0,
+            unpacked_tail_shape=(),
+        )
 
     def dequantize(self, dtype: DTypeLike | None = None) -> Array:
         """Dequantize to floating array with stop_gradient on all stored leaves."""
@@ -221,16 +262,15 @@ class QArray(_NoDirectOpsMixin):
         out_dtype_name = normalize_float_dtype_name(
             self.compute_dtype if dtype is None else dtype
         )
-        unpacked = self.unpack() if self.packed else self
-        if (
-            all(type(d) is int for d in unpacked.values.shape)
-            and math.prod(unpacked.values.shape) == 0
-        ):
-            return jnp.empty(unpacked.values.shape, dtype=jnp.dtype(out_dtype_name))
-
         mode = export_ops._get_lowering_state().mode
+        v = self._unpacked_values(for_decode=mode == "default")
+        if all(type(d) is int for d in v.shape) and math.prod(v.shape) == 0:
+            return jnp.empty(v.shape, dtype=jnp.dtype(out_dtype_name))
+
+        encoding = self.encoding
+        s, zp, gs = self.scale, self.zero_point, self.global_scale
         if mode == "qdq":
-            if not isinstance(unpacked.values, jax.core.Tracer):
+            if not isinstance(v, jax.core.Tracer):
                 msg = (
                     "QArray.dequantize() under lowering_context(mode='qdq') requires "
                     "QArray.values to be a JAX Tracer (lift QArray.values as a traced "
@@ -238,53 +278,21 @@ class QArray(_NoDirectOpsMixin):
                     "weights are not constant-folded"
                 )
                 raise ValueError(msg)
-            v = unpacked.values
-            s = unpacked.scale
-            zp = unpacked.zero_point
-            prepared = export_ops._prepare_onnx_lowering(
-                unpacked.encoding,
-                tuple(v.shape),
-                s,
-                zp,
-                rounding="nearest",
-                is_activation=False,
-            )
-            if prepared is None:
-                msg = (
-                    f"QArray with encoding={unpacked.encoding} and shape={tuple(v.shape)} "
-                    "is not eligible for ONNX Q/DQ lowering under mode='qdq'"
+        else:
+            v, s, zp, gs = jax.lax.stop_gradient((v, s, zp, gs))
+            if self.packed and v.dtype != jnp.dtype(encoding.format.native_dtype):
+                # Packed two-bit lanes already have their logical shape. Match
+                # the temporary byte dtype without carrying the packing layout.
+                encoding = replace(
+                    encoding,
+                    format=IntFormat(8, signed=v.dtype == jnp.int8),
+                    row_ndim=1,
                 )
-                raise ValueError(msg)
-            s_onnx, zp_onnx, axis, block_size = prepared
-            return export_ops.dequantize_linear(
-                v,
-                s_onnx,
-                zp_onnx,
-                axis=axis,
-                block_size=block_size,
-                out_dtype=out_dtype_name,
-            )
-
-        v = jax.lax.stop_gradient(unpacked.values)
-        s = jax.lax.stop_gradient(unpacked.scale)
-        zp = (
-            None
-            if unpacked.zero_point is None
-            else jax.lax.stop_gradient(unpacked.zero_point)
-        )
-        gs = (
-            None
-            if unpacked.global_scale is None
-            else jax.lax.stop_gradient(unpacked.global_scale)
-        )
+                if zp is not None:
+                    zp = _widen_codes(zp).astype(v.dtype)
 
         prepared = export_ops._prepare_onnx_lowering(
-            unpacked.encoding,
-            tuple(v.shape),
-            s,
-            zp,
-            rounding="nearest",
-            is_activation=False,
+            encoding, tuple(v.shape), s, zp, rounding="nearest", is_activation=False
         )
         if prepared is not None:
             s_onnx, zp_onnx, axis, block_size = prepared
@@ -296,11 +304,17 @@ class QArray(_NoDirectOpsMixin):
                 block_size=block_size,
                 out_dtype=out_dtype_name,
             )
+        if mode == "qdq":
+            msg = (
+                f"QArray with encoding={encoding} and shape={tuple(v.shape)} "
+                "is not eligible for ONNX Q/DQ lowering under mode='qdq'"
+            )
+            raise ValueError(msg)
         return numerics.dequantize(
             v,
             s,
             zp,
-            encoding=unpacked.encoding,
+            encoding=encoding,
             out_dtype=out_dtype_name,
             global_scale=gs,
         )
@@ -322,34 +336,37 @@ class QArray(_NoDirectOpsMixin):
 
 def _qarray_flatten_with_keys(
     node: QArray,
-) -> tuple[list[tuple[jtu.GetAttrKey, Any]], tuple[Encoding, str, bool, int]]:
-    children: list[tuple[jtu.GetAttrKey, Any]] = [
-        (jtu.GetAttrKey("values"), node.values),
-        (jtu.GetAttrKey("scale"), node.scale),
-    ]
+) -> tuple[list[tuple[jtu.GetAttrKey, Any]], _QArrayAux]:
+    children, aux = _qarray_flatten(node)
+    keys = [jtu.GetAttrKey("values"), jtu.GetAttrKey("scale")]
     if not node.encoding.scales[0].symmetric:
-        children.append((jtu.GetAttrKey("zero_point"), node.zero_point))
+        keys.append(jtu.GetAttrKey("zero_point"))
     if len(node.encoding.scales) == 2:
-        children.append((jtu.GetAttrKey("global_scale"), node.global_scale))
-    aux = (node.encoding, node.compute_dtype, node.packed, node.pad_last)
-    return children, aux
+        keys.append(jtu.GetAttrKey("global_scale"))
+    return list(zip(keys, children, strict=True)), aux
 
 
-def _qarray_flatten(node: QArray) -> tuple[list[Any], tuple[Encoding, str, bool, int]]:
+def _qarray_flatten(node: QArray) -> tuple[list[Any], _QArrayAux]:
     children = [node.values, node.scale]
     if not node.encoding.scales[0].symmetric:
         children.append(node.zero_point)
     if len(node.encoding.scales) == 2:
         children.append(node.global_scale)
-    aux = (node.encoding, node.compute_dtype, node.packed, node.pad_last)
+    aux = (
+        node.encoding,
+        node.compute_dtype,
+        node.packed,
+        node.pad_last,
+        node.unpacked_tail_shape,
+    )
     return children, aux
 
 
 def _qarray_unflatten(
-    aux: tuple[Encoding, str, bool, int],
+    aux: _QArrayAux,
     children: Any,
 ) -> QArray:
-    encoding, compute_dtype, packed, pad_last = aux
+    encoding, compute_dtype, packed, pad_last, tail = aux
     it = iter(children)
     values = next(it)
     scale = next(it)
@@ -364,6 +381,7 @@ def _qarray_unflatten(
         compute_dtype=compute_dtype,
         packed=packed,
         pad_last=pad_last,
+        unpacked_tail_shape=tail,
     )
 
 
@@ -405,6 +423,120 @@ def quantize(
         packed=False,
         pad_last=0,
     )
+
+
+def gather(
+    table: QArray,
+    token_ids: ArrayLike,
+    *,
+    mode: Literal["fill", "checked"] = "fill",
+    out_sharding: jax.sharding.NamedSharding | jax.sharding.PartitionSpec | None = None,
+) -> Array:
+    """Look up rows of a frozen (vocabulary, features) table before decoding.
+
+    The result has shape ``token_ids.shape + (features,)`` and the table's
+    compute dtype, which must support NaNs. Out-of-range and negative IDs
+    yield NaN rows. To report errors as well, use ``mode="checked"`` and apply ``checkify.checkify``
+    before staging. Only ordinary last-axis storage is supported.
+    """
+    if not isinstance(table, QArray):
+        raise TypeError("gather requires a QArray table")
+    if mode not in ("fill", "checked"):
+        raise ValueError("gather mode must be 'fill' or 'checked'")
+    if export_ops._get_lowering_state().mode != "default":
+        raise ValueError("Quantized gather does not support ONNX export")
+    shape = table.logical_shape
+    if len(shape) != 2 or min(shape) <= 0 or table.encoding.row_ndim != 1:
+        raise ValueError("gather requires a nonempty rank-two table with row_ndim=1")
+    if jnp.dtype(table.compute_dtype) == jnp.float4_e2m1fn:
+        raise ValueError("gather requires a compute dtype that can represent NaN")
+    vocab, features = shape
+    # Keep out-of-bounds host IDs out of range when JAX narrows to 32 bits.
+    if type(token_ids) is int and not 0 <= token_ids < vocab:
+        token_ids = -1
+    elif (
+        isinstance(token_ids, (np.integer, np.ndarray))
+        and token_ids.dtype.kind in "iu"
+        and token_ids.dtype.itemsize > 4
+        and not jax.config.x64_enabled
+    ):
+        token_ids = np.clip(
+            token_ids, -1 if token_ids.dtype.kind == "i" else 0, vocab
+        ).astype(np.int32)
+    ids = jnp.asarray(token_ids)
+    if not jnp.issubdtype(ids.dtype, jnp.integer):
+        raise TypeError("token_ids must be an integer array")
+    result_shape = (*ids.shape, features)
+    explicit = jax.sharding.get_abstract_mesh().explicit_axes
+
+    def place(values: Array) -> Array:
+        if out_sharding is not None and not explicit:
+            return jax.lax.with_sharding_constraint(
+                values.reshape(result_shape), out_sharding
+            )
+        return jnp.reshape(values, result_shape, out_sharding=out_sharding)
+
+    if ids.size == 0:
+        return place(jnp.empty(result_shape, table.compute_dtype))
+    # Promote narrow IDs before comparing to V. Preserve the full unsigned range.
+    if ids.dtype.itemsize < 4:
+        ids = _widen_codes(ids).astype(jnp.int32)
+    invalid = (ids < 0) | (ids >= vocab)
+    if mode == "checked":
+        from jax.experimental import checkify
+
+        checkify.check(~jnp.any(invalid), "token_ids outside the vocabulary")
+    # Keep token axes intact, including a sharded sequence dimension.
+    indices = jnp.atleast_1d(jnp.where(invalid, 0, ids))
+    gran = table.encoding.scales[0].granularity
+    group = 1
+    if isinstance(gran, Block2D):
+        group = gran.sizes[gran.axes.index(-2)]
+        gran = Block(-1, gran.sizes[gran.axes.index(-1)])
+    elif isinstance(gran, Block) and gran.axis == -2:
+        group = gran.size
+        # Each selected row now has its own broadcastable scale and zero point.
+        gran = Tensor()
+
+    def select(buffer: Array, rows: Array) -> Array:
+        buffer = jnp.asarray(buffer)
+        row_sharding = None
+        if explicit:
+            token_spec = jax.typeof(rows).sharding.spec
+            feature_axis = jax.typeof(buffer).sharding.spec[-1]
+            # Independent feature shards can stay local through unpacking and
+            # decoding. A mesh axis already used by the IDs cannot be reused.
+            if feature_axis is not None and not set(
+                jtu.tree_leaves(feature_axis)
+            ).isdisjoint(jtu.tree_leaves(tuple(token_spec))):
+                feature_axis = None
+            row_sharding = jax.sharding.PartitionSpec(*token_spec, feature_axis)
+        return (
+            jax.lax.stop_gradient(buffer)
+            .at[rows]
+            .get(wrap_negative_indices=False, out_sharding=row_sharding)
+        )
+
+    groups = indices if group == 1 else indices // group
+
+    def parameters(buffer: Array) -> Array:
+        if buffer.shape[0] == 1:
+            return jax.lax.stop_gradient(buffer)
+        return select(buffer, groups)
+
+    codes = select(table.values, indices)
+    if table.packed:
+        codes = _unpack_for_decode(codes, table.encoding.format, table.pad_last)
+    decoded = numerics._decode(
+        codes,
+        parameters(table.scale),
+        None if table.zero_point is None else parameters(table.zero_point),
+        None if table.global_scale is None else parameters(table.global_scale),
+        table.encoding,
+        table.compute_dtype,
+        gran,
+    )
+    return place(jnp.where(invalid[..., None], jnp.nan, decoded))
 
 
 def pack_tree(model: Any) -> Any:
@@ -468,13 +600,40 @@ def _axis_minus_one_block_size(encoding: Encoding) -> int | None:
     return None
 
 
+def _validate_row_sharding(
+    sharding: jax.sharding.NamedSharding | jax.sharding.PartitionSpec | None,
+    shape: tuple[int, ...],
+    prefix_ndim: int,
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None,
+    path: str,
+) -> None:
+    if sharding is None:
+        return
+    if isinstance(sharding, jax.sharding.NamedSharding):
+        mesh = sharding.mesh
+        sharding = sharding.spec
+    for axis, spec in enumerate(sharding):
+        if spec is None:
+            continue
+        if axis >= prefix_ndim:
+            raise ValueError(
+                f"Cannot shard a flattened row at path {path!r}, axis {axis}"
+            )
+        if spec is jax.sharding.PartitionSpec.UNCONSTRAINED or mesh is None:
+            continue
+        if shape[axis] % _mesh_axis_size(spec, mesh, path=path):
+            raise ValueError(
+                f"Non-divisible shard at path {path!r}, axis {axis}, shape {shape}"
+            )
+
+
 def validate_sharding(
     tree: Any,
     shardings: Any,
     *,
     mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
 ) -> None:
-    """Host-side guard rejecting invalid axis=-1 sharding on packed QArrays before shard_map."""
+    """Reject shards splitting packed rows or incompatible last-axis groups before shard_map."""
 
     def _walk(node: Any, sh: Any, key_path: tuple[Any, ...]) -> None:
         if isinstance(node, QArray):
@@ -491,12 +650,24 @@ def validate_sharding(
                         child_sh,
                         path=f"{path}.{field_name}" if path else field_name,
                     )
+                    if node.packed and node.encoding.row_ndim > 1:
+                        _validate_row_sharding(
+                            child_sh,
+                            getattr(node, field_name).shape,
+                            node.values.ndim - 1,
+                            mesh,
+                            f"{path}.{field_name}",
+                        )
                 val_sharding = sh.values
             else:
                 _validate_sharding_spec_obj(sh, path=path)
+                if node.packed and node.encoding.row_ndim > 1:
+                    _validate_row_sharding(
+                        sh, node.values.shape, node.values.ndim - 1, mesh, path
+                    )
                 val_sharding = sh
 
-            if not node.packed or val_sharding is None:
+            if not node.packed or val_sharding is None or node.encoding.row_ndim > 1:
                 return
 
             if isinstance(val_sharding, jax.sharding.NamedSharding):
@@ -587,6 +758,7 @@ def validate_sharding(
 
 __all__ = [
     "QArray",
+    "gather",
     "pack_tree",
     "quantize",
     "unpack_tree",

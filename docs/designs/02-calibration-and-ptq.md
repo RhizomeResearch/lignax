@@ -1,7 +1,7 @@
 # Design 02: Calibration, PTQ Solvers, and Mixed-Precision Allocation
 
 - **Author:** clementpoiret
-- **Status:** Implemented (`v0.2.0`)
+- **Status:** Implemented (`v0.3.0`)
 - **Date:** 2026-12-14
 
 ______________________________________________________________________
@@ -44,17 +44,17 @@ Two sibling JAX libraries consume `lignax`: `meristax` (Equinox model definition
 streaming calibration, quantized checkpoints, and ONNX export across its Designs `03`–`05`) and `auxinax` (Optax-based
 optimizers, quantization-aware parameter routing, and training step builders across its Designs `01`–`03`). Ownership
 across `lignax`, `meristax`, and `auxinax` follows one boundary: **`lignax` never mutates or couples two distinct
-parameter leaves and never ships iterative optimizer loops**. `auxinax` requires zero runtime, API, or spec changes for
-Design 02 (only widening its `[dependency-groups].dev` pin from `<0.2.0` to `<0.3.0`); `meristax` Design `05` owns all
-Equinox model traversal, forward-pass streaming collectors, and multi-parameter layer transforms, while `lignax`
-consolidates all single-tensor quantization, range, Cholesky, glob-escaping, and table allocation math.
+parameter leaves**. Lignax owns stateless solvers, including iterative single-matrix proximal updates. Auxinax owns
+persistent optimizer state and training. Meristax Design `05` owns Equinox model traversal, forward-pass streaming
+collectors, and multi-parameter layer transforms, while `lignax` consolidates all single-tensor quantization, range,
+Cholesky, glob-escaping, and table allocation math.
 
 | Term / Symbol                                                                                                                                                                                                              | Owner                                                 | Stability     | Definition and Role                                                                                                                                                                                                                                                                                                            |
 | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------- | :------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Histogram`                                                                                                                                                                                                                | `lignax.calibrate`                                    | `Normative`   | Immutable PyTree container holding overflow-safe bin counts, layout metadata (`"log_linear"` static IEEE-754 bit buckets or `"linear"` fixed-edge bins), sample/non-finite/tail counts, and exact associative merging.                                                                                                         |
 | `CalibratedParams` / `RangeDiagnostics`                                                                                                                                                                                    | `lignax.calibrate`                                    | `Normative`   | Intermediary range/scale results emitted by offline `minmax`, `percentile`, `mse`, and `estimate_scales`, carrying saturation/clamping diagnostics and bridging `0D` `StaticQuantizer`/`LearnedQuantizer` vs. `keepdims` `QArray`.                                                                                             |
 | `scales_from_range` / `estimate_scales`                                                                                                                                                                                    | `lignax.numerics` / `calibrate`                       | `Normative`   | Shared Layer-1 range-to-scale derivation and `Encoding`-level dynamic trial scale estimator (resolving `presets.w4_per_channel`'s `range=Learned` without errors and replacing duplicated clamp math in `meristax`).                                                                                                           |
-| `InputStats`                                                                                                                                                                                                               | `lignax.ptq`                                          | `Normative`   | Associative running-sum monoid accumulating per-input-site second-order Gram sums ($X^\top X$), sums ($X^\top \mathbf{1}$), activation L1 sums, sample counts, and non-finite row counts with optional `valid_mask`.                                                                                                           |
+| `InputStats`                                                                                                                                                                                                               | `lignax.ptq`                                          | `Normative`   | Per-site FP32 Gram sums ($X^\top X$), sums ($X^\top \mathbf{1}$), activation L1 sums, sample counts, and non-finite row counts with optional `valid_mask`.                                                                                                                                                                     |
 | `HessianFactor` / `damped_cholesky`                                                                                                                                                                                        | `lignax.ptq`                                          | `Normative`   | Reusable single reversed-Cholesky inverse factor ($U^\top U = H_{\text{damped}}^{-1}$) with dead-channel decoupling and bounded on-device adaptive damping; shared across sibling projections and `meristax` `CLoQ` (Calibrated LoRA Initialization for Quantized Models).                                                     |
 | `gptq` / `gptq_conv` / `PTQReport`                                                                                                                                                                                         | `lignax.ptq`                                          | `Normative`   | 2D-core left-looking static-`lax.scan` block-Cholesky PTQ solver (`actorder: bool`, optional frozen-scale `perm`, explicit `OIHW` Conv adapter, transient TP resharding) plus lazy-provider `QuantPlan` PTQ applier.                                                                                                           |
 | `grid_brackets` / `soft_round` / `soft_round_init`                                                                                                                                                                         | `lignax.ptq`                                          | `Normative`   | Stateless lower/upper grid neighbor extractor `(x_lo, x_hi)` / `(q_lo, q_hi)` across `IntFormat`, `FloatFormat`, asymmetric `NF4`, and `e8m0` scales plus rectified-sigmoid soft interpolation and initialization for caller-owned AdaRound loops.                                                                             |
@@ -66,9 +66,9 @@ consolidates all single-tensor quantization, range, Cholesky, glob-escaping, and
 
 ## The Problem
 
-After Design 01 (`v0.1.2`), Lignax supports QAT and round-to-nearest (RTN) weight quantization, while `meristax` Design
-`04` ships min-max activation calibration and ONNX Q/DQ export. Four concrete numerical, memory, performance, and
-cross-library gaps prevent accurate post-training quantization and mixed-precision deployment below 8 bits:
+Under Design 01, Lignax supports QAT and round-to-nearest (RTN) weight quantization, while `meristax` Design `04` ships
+min-max activation calibration and ONNX Q/DQ export. Four concrete numerical, memory, performance, and cross-library
+gaps prevent accurate post-training quantization and mixed-precision deployment below 8 bits:
 
 1. **Range calibration breaks on single-pass streams, heavy-tailed outliers, 32-bit counters, and scale-shape
    mismatches:**
@@ -90,13 +90,11 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
 
    - Independent per-weight RTN ignores input channel correlations $H = \frac{1}{N} X^\top X$, causing sharp accuracy
      drops on 4-bit integer, `nf4`, `mxfp4`, and `nvfp4` backbones.
-   - Reference `IST-DASLab/gptq` computes a double Cholesky (`cholesky(H) -> cholesky_inverse -> cholesky(H_inv)`),
-     squaring the Cholesky factor's condition number ($\kappa(L)^2 = \kappa(H)$) and doubling Cholesky FLOPs;
-     Ampere/Hopper TF32 matmuls (`10`-bit mantissa) introduce `~1e-3` drift capable of producing negative eigenvalues;
-     and XLA GPU `jnp.linalg.cholesky` cannot raise Python exceptions on rank-deficient Hessians, silently writing
-     `NaN`s that `IntFormat.encode`, `fp4_e2m1fn`, and `CodebookFormat` then silently replace with `0`. Because
-     `lignax.quantizer_health` currently skips every `QArray` leaf, a collapsed all-zero PTQ layer emits zero diagnostic
-     signal.
+   - The reference `IST-DASLab/gptq` factors the Hessian, forms its inverse and factors that inverse again. The
+     additional rounding can erase positive definiteness on ill-conditioned problems. Reduced-precision products can
+     also perturb small eigenvalues. Check Cholesky results and quantization inputs before encoding. A non-finite value
+     can become a valid code, including a zero. Opt-in `quantizer_health(..., include_qarray=True)` measures saturation
+     and scale health, but cannot recover that information from the codes.
    - Right-looking shrinking slices (`W[:, i2:] -= Err @ U[i1:i2, i2:]`) cannot run in static-shape `jax.lax.scan`,
      causing multi-minute XLA compilation if unrolled or $n_{\text{blocks}}\times$ HBM write amplification if masked.
      Holding all layers' FP32 `H` simultaneously in a `path -> stats` dict consumes 26–105 GB on 32-layer models
@@ -156,7 +154,7 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
 - **Zero-SciPy LP-hull single-budget and normalized `lignax[milp]` multi-budget allocation:** Ship versioned JSON
   `SensitivityTable` (`schema_version=1`, string `group_id` + `members`, `"keep_float"` baseline, multi-cost dict,
   separate group-union vs. sample-average merges), strictly additive scorers (`sse`, `hessian_trace`,
-  `fisher_diagonal`), a pure-Python Sinha-Zoltners LP-hull single-budget solver reporting an exact continuous LP lower
+  `fisher_diagonal`), a NumPy-based Sinha-Zoltners LP-hull single-budget solver reporting an exact continuous LP lower
   bound and instance-specific optimality gap (typically `< 0.1%` on homogeneous multi-hundred-group tables without a
   dominant split group), a normalized lazy `scipy.optimize.milp` multi-budget solver verified against exact unscaled
   integer budgets at 70B scale, external $O(\log(1/\epsilon))$ `bisect_budget`, and compact
@@ -171,8 +169,7 @@ cross-library gaps prevent accurate post-training quantization and mixed-precisi
 - Modifying Design 01's frozen `Format` required protocol, `QSpec` JSON schema, `QArray` fields (no `g_idx`), or
   `PlanManifest` v1 wire format.
 - Adding runtime dependencies on Equinox, Flax, Optax, ONNX, ONNX Runtime, TensorRT, or eager `scipy`, or requiring any
-  runtime, API, or spec changes in `auxinax` Designs `01`–`03` (only widening `auxinax`'s `[dependency-groups].dev` pin
-  from `<0.2.0` to `<0.3.0`).
+  runtime changes in `auxinax` to call the single-matrix PTQ solvers.
 - Implementing iterative gradient-based optimizer loops (`AdaRound` / `FIMA-Q`) inside `lignax` (owned by `meristax`
   Design `05` in its private `optax`/`auxinax`-free `_adaround_math.py` scanned FP32 Adam + annealed-$\beta$ block
   reconstructor).
@@ -277,7 +274,7 @@ flowchart TD
     ALLOC["Tier 13: allocate (SensitivityTable, scorers, allocate_lp_hull, allocate_milp, bisect_budget)"]
     INIT["Tier 14: __init__ (PEP 562 lazy calibrate / ptq / allocate / compute + numerics / paths / spec + validate_node_integrity)"]
     MER["Meristax Design 05: streaming collectors, SmoothQuant, RepQ-ViT, AWQ, bias_correction, AdaRound/FIMA-Q, CLoQ"]
-    AUX["Auxinax Designs 01-03: zero runtime/API changes (dev cap <0.3.0)"]
+    AUX["Auxinax Designs 01-03: optional integrations, development tests against Lignax 0.3"]
 
     L1 --> L15 --> L2 --> L3A --> L3B --> L3C
     L3C --> CAL --> PTQ --> ALLOC --> INIT
@@ -287,20 +284,13 @@ flowchart TD
     L3B -.-> AUX
 ```
 
-- **Target release, dependency bounds (`v0.2.0`), and dual-environment CI:** Design 02 ships as `lignax v0.2.0` strictly
-  after `lignax v0.1.2` is published to PyPI (preserving `v0.1.2` as a rollback baseline for `meristax` Designs
-  `03`–`04` and `auxinax` Designs `01`–`02`). Base `[project.dependencies]` moved to
-  `["jax>=0.11.2", "ml-dtypes>=0.5.0"]` in `v0.3.0`. Multi-budget exact allocation adds
-  `[project.optional-dependencies] milp = ["scipy>=1.14.1"]` and adds `"scipy.**"` to
-  `[tool.ty.analysis].allowed-unresolved-imports`. `scipy.optimize` (`milp`, `LinearConstraint`, `Bounds`) is imported
-  strictly inside `allocate_milp(...)`; when `scipy` is absent, `allocate_milp` raises an `ImportError` recommending
-  `pip install 'lignax[milp]'` or `allocate_lp_hull`. CI runs `uv run --locked coverage run --parallel-mode -m pytest`
-  in the base environment (zero `scipy`, plus the isolated `--no-dev` banned-module check covering `scipy`,
-  `lignax.calibrate`, `lignax.ptq`, and `lignax.allocate`), `--extra milp`, and the 4-CPU-device
-  `XLA_FLAGS="--xla_cpu_enable_fast_math=false --xla_force_host_platform_device_count=4"` conformance/GSPMD pass, then
-  merges branch coverage with `coverage combine` before enforcing `coverage report` (`fail_under = 90`). When `v0.2.0`
-  lands, `meristax` Design `05` updates its dependency to `lignax>=0.2.0,<0.3.0` and `auxinax` widens its dev cap to
-  `<0.3.0`.
+- **Packaging and CI.** The checkout declares `jax>=0.11.2`, `ml-dtypes>=0.5.0` and an optional `milp` extra with
+  `scipy>=1.14.1`. Meristax's dependency and Auxinax's development requirement both select `lignax>=0.3.0,<0.4.0`. Use
+  the [sibling checkouts](../getting-started.md#installation) or the same locally built wheel for integration tests.
+  Import `scipy.optimize` inside `allocate_milp`. If unavailable, the error points to `lignax[milp]` and
+  `allocate_lp_hull`. Check the minimal import separately from solver availability. CI runs the export and allocation
+  tests in the base environment, then the suite with `--extra milp` and four forced CPU devices. It combines branch
+  coverage before enforcing the 90% threshold.
 - **15-tier acyclic runtime import DAG:** `_IMPORT_TIERS` in [tests/test_export_ops.py](../../tests/test_export_ops.py)
   enforces 15 tiers: `calibrate` and Design 03's `compute/` subpackage sit as mutually disjoint siblings at Tier `11`,
   `ptq` at Tier `12`, `allocate` at Tier `13`, and `__init__` at Tier `14`. Layers 1–3 (Tiers `0`–`10`) never import
@@ -312,12 +302,11 @@ flowchart TD
   `"allocate"` in `__all__`. Top-level `lignax.minmax` remains the `MinMax()` singleton with zero symbol collision.
 - **PyTree contracts, role isolation, and concrete-vs-JIT validation boundaries:**
   - All eight array-bearing Design 02 device containers (`Histogram`, `CalibratedParams`, `RangeDiagnostics`,
-    `InputStats`, `HessianFactor`, `CholeskyStatus`, `GPTQDiagnostics`, `GridBrackets`) obey four PyTree registration
-    invariants: `@dataclass(frozen=True, eq=False)`, `register_pytree_with_keys` emitting `GetAttrKey`, plain-primitive
-    `aux_data` validated via `spec.validate_aux_data_object`, and zero shape/dtype/`None` validation inside
-    `__post_init__` or `tree_unflatten` (Whole-Node Integrity and `_NoDirectOpsMixin` remain scoped to Design 01
-    model-resident parameter/quantizer nodes, while Design 02 containers enforce explicit validation at solver entry
-    points).
+    `InputStats`, `HessianFactor`, `CholeskyStatus`, `GPTQDiagnostics`, `GridBrackets`) are frozen dataclasses with
+    `eq=False` registered via `jax.tree_util.register_dataclass`. Keys identify fields by attribute name. Mark static
+    fields such as encoding, layout and flags with `metadata={"static": True}`. Absent scales and zero points are empty
+    `None` subtrees. Validate inputs at solver boundaries so tracing and abstract reconstruction work without concrete
+    buffers. Whole-node integrity checks stay scoped to the model's parameter and quantizer nodes.
   - None of these containers is added to `paths.ATOMIC_NODE_TYPES` (reserved exclusively for model parameter/quantizer
     nodes), keeping `paths.iter_tree_leaves` unchanged so `hygiene.tree_nbytes` accounts for every buffer accurately. To
     prevent accidental inclusion inside a model PyTree from marking floating-point stat buffers as trainable or matching
@@ -326,12 +315,11 @@ flowchart TD
     attribute via duck typing—classifying all non-`None` descendant leaves as `ROLE_QUANT_FROZEN` (`"quant.frozen"`) and
     skipping them as `"non_float"` during plan matching with zero upward imports (see
     [src/lignax/EGM.md](../../src/lignax/EGM.md#pytree-node-invariants)).
-  - Pure-Python JSON/provenance records (`SensitivityTable`, `GroupSensitivity`, `CandidateScore`, `AllocationResult`,
-    `AllocationReport`, `LeafPTQReport`, `PTQReport`) are `@dataclass(frozen=True)` with value equality (`eq=True`),
-    strict `to_dict`/`from_dict`/`to_json`/`from_json` (sharing Tier-3 `spec._strict_json_dumps`/`_strict_json_loads`,
-    with `allow_nan=False` and `parse_constant` rejecting `NaN`/`Infinity`, converting non-finite/unconverged/infeasible
-    numeric fields to `None` / JSON `null`, plus exact-key validation), canonical SHA-256 `.fingerprint()`, and concise
-    `__str__` summaries matching `PlanReport.__str__`.
+  - The frozen records support `to_dict` and `from_dict`. `CandidateScore` and `GroupSensitivity` serialize through
+    their containing table. `SensitivityTable`, `AllocationResult`, `AllocationReport`, `LeafPTQReport` and `PTQReport`
+    also support `to_json`, `from_json` and string summaries. JSON uses exact keys and rejects `NaN` and infinities.
+    Reports encode unavailable metrics as `null`. `SensitivityTable`, `AllocationReport` and `PTQReport` expose
+    canonical SHA-256 fingerprints.
   - **Concrete-vs-`jax.jit` validation boundary:** Host orchestrators and deserializers (`quantize_plan`,
     `Histogram.merge_host`, `InputStats.merge_host`, `SensitivityTable`, `allocate_*`) raise fail-closed Python
     `ValueError`s directly. JIT-traceable device primitives (`Histogram.observe`, `calibrate.{minmax, percentile, mse}`,
@@ -355,8 +343,7 @@ flowchart TD
       centered_zero_point: bool = False,
       global_amax: Array | None = None,
       e8m0_rounding: Literal["floor", "ceil"] = "floor",
-  ) -> tuple[Array, Array | None, Array | None, Array, Array]:
-      ...
+  ) -> tuple[Array, Array | None, Array | None, Array, Array]: ...
   ```
 
   - Returns `(scale, zero_point, global_scale, eps_clamped, scale_clamped)`, where `eps_clamped` and `scale_clamped` are
@@ -367,8 +354,8 @@ flowchart TD
     `scale_clamped` when clamping to `[2^-9, 448.0]`), asymmetric zero-inclusive `IntFormat` zero points, and two-level
     `nvfp4` / `make_nf4(two_level_scale=True)` (computing FP32 `global_scale` from `global_amax`—shaped broadcastable to
     `r_min`/`r_max`, typically scalar `()` or `(1,) * r_min.ndim`—or `max(|r_min|, |r_max|)`, OR-broadcasting any outer
-    `global_scale` `eps`-clamping into `eps_clamped`, and quantizing inner `float8_e4m3fn` block scales). When a channel
-    or block has zero span (`raw_s == 0.0`), `zero_fallback_scale` supplies the substitute scale (defaulting to `1.0`
+    `global_scale` `eps`-clamping into `eps_clamped`, and quantizing inner `float8_e4m3fn` block scales). When the
+    zero-inclusive range is exactly `[0, 0]`, `zero_fallback_scale` supplies the substitute scale (defaulting to `1.0`
     when `None`, floored at `eps`, setting `eps_clamped = True` iff the substitute scale is `< eps`, and setting
     `scale_clamped` iff format clamping applies to the substitute scale); `centered_zero_point=True` selects the
     centered zero-point fallback (`0.0` for signed ints, `round((qmin + qmax) / 2)` for unsigned ints, cast to
@@ -414,8 +401,9 @@ flowchart TD
     in [src/lignax/quantizer.py](../../src/lignax/quantizer.py) exposes `_validate_static_scale_structure` as a public
     classmethod for `meristax.serialization`.
   - `meristax` reuses already-public `lignax.spec.normalize_float_dtype_name` directly (no top-level alias needed).
-  - `v0.2.0` pins byte-identical `v0.1.x` `QSpec`, `Encoding`, `RangeEstimator`, and `PlanManifest` `to_dict()` JSON
-    output (verified by a frozen `v0.1.x` regression fixture in CI so quantized checkpoint fingerprints never drift).
+  - The [wire fixture](../../tests/data/v0_1_wire_reference.json) checks specific `QSpec`, `Encoding`, `RangeEstimator`
+    and `PlanManifest` serializations and fingerprints. It gives no general guarantee that an older development checkout
+    can read newer models.
 
 - **Opt-in `QArray` inspection in `hygiene.quantizer_health` ([src/lignax/hygiene.py](../../src/lignax/hygiene.py)):**
 
@@ -426,29 +414,24 @@ flowchart TD
       *,
       partition_axes: tuple[str, ...] | None = None,
       include_qarray: bool = False,
-  ) -> dict[str, Any]:
-      ...
+  ) -> dict[str, Any]: ...
   ```
 
-  - Preserves Design 01's exact signature (`partition_axes: tuple[str, ...] | None = None`, rejecting bare `str` with
-    `TypeError`), validates `type(include_qarray) is bool` (`TypeError` otherwise), and preserves Design 01's default
-    behavior (`include_qarray=False` skips `QArray` leaves after `_check_integrity`, keeping existing
-    `tests/test_hygiene.py` assertions intact, preventing frozen QLoRA base weights from polluting QAT rollups, and
-    avoiding extra quantization work inside JIT QAT telemetry loops).
-  - Retains the exact existing 5-key `per_leaf` schema across `FakeQuantized`, `StaticQuantizer`, `LearnedQuantizer`,
-    and (when `include_qarray=True`) `QArray`: `scale_min`, `scale_max`, `scale_at_eps_fraction` (`0.0` on `QArray` and
-    `StaticQuantizer`, since neither retains `eps`), `nonfinite_scale_count`, and `saturation_fraction` (pointing
-    code-distribution inspection to `hygiene.quantized_codes`).
-  - When `include_qarray=True`, inspects `QArray` leaves by calling `leaf._check_integrity()`, locally unpacking
-    sub-byte `values` if `leaf.packed=True`, decoding `float8_e8m0fnu` scale extrema in `uint8` code order (avoiding XLA
-    CPU DAZ/FTZ flushing of `0x00`), computing `eff_scale = scale * global_scale` on two-level encodings, and computing
-    `saturation_fraction` as `(decoded_codes <= qmin) | (decoded_codes >= qmax)` for `IntFormat`/`FloatFormat` (via
-    `fmt.decode`) and `(raw_idx == 0) | (raw_idx == len(fmt.levels) - 1)` for `CodebookFormat` (returning `0.0` when
-    `values.size == 0` and reducing numerator/denominator counts via `_psum_over(..., axes)` under `partition_axes`).
-    Pre-encode `NaN -> 0` solver poisoning is caught fail-closed inside `gptq` and `quantize_plan` prior to encoding.
-  - Feeds global `scale_min`, `scale_max`, `nonfinite_scale_count`, and `saturation_fraction` rollups identically to
-    `FakeQuantized` (standalone weightless `StaticQuantizer` leaves have `weight=None` and do not contribute to global
-    `saturation_fraction`).
+  - Require a tuple or `None` for `partition_axes` and an exact bool for `include_qarray`. By default, skip `QArray`
+    leaves after integrity checks so a frozen base does not dominate QAT statistics. Outside transforms,
+    `quantizer_health_host(model, frozen=None, *, include_qarray=False)` returns Python scalars for the same metrics and
+    shares compiled reductions across equal layouts. It takes global arrays and no `partition_axes`. Use the JAX variant
+    above for local shards under named collectives.
+  - Each inspected leaf reports `scale_min`, `scale_max`, `nonfinite_scale_count`, `scale_at_eps_fraction` and
+    `saturation_fraction`. Only learned quantizers contribute `raw_scale <= eps` to the global fraction. Standalone
+    quantizers have no weight to test for saturation. See
+    [the metric definitions](01-core-spine.md#33-semantic-roles-masks-clip_latent-and-jit-safe-telemetry).
+  - For a `QArray`, count codes at either endpoint, using the first and last indices for codebooks. Inspect the lanes of
+    built-in packed formats directly, excluding padding. Unpack custom packed formats for decoding. Sum counts and
+    logical sizes across `partition_axes` before division. Preserve the byte ordering of `float8_e8m0fnu` scales to
+    avoid flushing the minimum value. For two-level encodings, inspect `scale * global_scale`. Check
+    `gptq(..., return_info=True)` diagnostics separately for nonfinite outputs. `quantize_plan` rejects these before
+    returning a model.
 
 ### 3. Single-Pass Outlier-Safe Range Calibration (`lignax.calibrate`)
 
@@ -503,14 +486,13 @@ flowchart TD
         reduce_axes: tuple[int, ...] | None = None,
         keepdims: bool | None = None,
         valid_mask: Array | None = None,
-        linear_bounds: tuple[Array, Array] | None = None,
+        linear_bounds: tuple[Array | float, Array | float] | None = None,
         num_bins: int | None = None,
         exp_min: int = -20,
         exp_max: int = 15,
         mantissa_bits: int = 5,
         max_channels: int = 16384,
-    ) -> Histogram:
-        ...
+    ) -> Histogram: ...
     ```
 
     - `encoding_or_spec` and `reduce_axes` are mutually exclusive (`ValueError` if both are supplied; if both are
@@ -538,8 +520,7 @@ flowchart TD
       encoding_or_spec: Encoding | QSpec,
       *,
       eps: float | None = None,
-  ) -> CalibratedParams:
-      ...
+  ) -> CalibratedParams: ...
   ```
 
   - Computes dynamic scales directly from `encoding` (`estimate_absmax` when symmetric—automatically threading
@@ -558,15 +539,17 @@ flowchart TD
     - Validates `50.0 < percentile <= 100.0`. For symmetric encodings, takes the one-sided quantile of `|x|` at
       `percentile` (`[-t, +t]`); for asymmetric encodings, takes two-sided signed quantiles at
       `[(100 - percentile) / 2, 100 - (100 - percentile) / 2]` and enforces zero-inclusive `[min(lo, 0), max(hi, 0)]`.
-      Uses piecewise-uniform within-bin CDF interpolation on `Histogram` (anchoring outer overflow/underflow tail bins
-      with `[hist.min_val, hist.max_val]`; for symmetric encodings on an asymmetric `"linear"` `Histogram` where
-      `lo != -hi`, constructs the folded `|x|` CDF by merging positive and negative bin intervals mapped to `[|a|, |b|]`
-      and splitting any bin straddling `0.0`) or exact order statistics on `Array`.
+      Use exact order statistics for arrays. For histograms, anchor the tails to observed extrema and interpolate
+      uniformly within each bin. Interpolate offsets from the endpoint nearest zero, using zero for intervals that cross
+      it. This preserves point masses and adjacent FP32 values without subtracting opposite extremes. Accumulate lower
+      and upper tails independently so a small tail survives when the other side contains millions of samples. For
+      symmetric ranges, bisect the ordered positive FP32 bit patterns and evaluate both signed tails at each threshold.
+      This also handles a linear bin straddling zero without a threshold-by-bin array.
   - `calibrate.mse(source: Array | Histogram, encoding_or_spec: Encoding | QSpec, *, num_candidates: int = 100, min_shrink: float = 0.2, p_norm: float = 2.0, eps: float | None = None) -> CalibratedParams`
-    - Validates `isinstance(num_candidates, int)` with `num_candidates >= 2`, `0.0 < min_shrink < 1.0`, and
-      `p_norm > 0.0`, and forces `"nearest"` rounding during offline `mse` evaluation (rejecting
-      `rounding == "stochastic"` with `ValueError`, since `mse` accepts no PRNG `key`).
-    - Evaluates deterministic static candidate grids inside a constant-memory `jax.lax.scan`, snapping every trial scale
+    - Require an integer `num_candidates >= 2`, `0.0 < min_shrink < 1.0` and finite `p_norm > 0.0`. Evaluate each
+      candidate with the requested `QSpec.rounding` (`"nearest"` or `"floor"`). A bare `Encoding` uses nearest rounding.
+      Reject stochastic rounding because `mse` has no PRNG key.
+    - Evaluates deterministic static candidate grids in bounded batches inside `jax.lax.scan`, snapping trial scales
       through `numerics.scales_from_range` across `float32`, `float8_e8m0fnu` (direct 16-code E8M0 sweep via
       `scale_override`, exact under both `"floor"` and `"ceil"`), `float8_e4m3fn`, two-level `nvfp4`/`nf4` (fixed outer
       `global_scale` with independent per-block inner sweeps), and asymmetric 2-pass coordinate sweeps, evaluating
@@ -582,10 +565,13 @@ flowchart TD
     `StaticQuantizer`), and `(encoding, eps)` in static `aux_data`. `RangeDiagnostics` is a device PyTree
     (`_lignax_frozen_stat_node = True`) storing `method: Literal["minmax", "percentile", "mse", "estimate"]` (static
     `aux_data`), `raw_min`, `raw_max`, `clipped_min`, `clipped_max`, `clipping_fraction`, `eps_clamped`,
-    `scale_clamped`, `degenerate_fallback: bool_[*scale_shape]` (flags zero-span `raw_s == 0` slices that used
-    `zero_fallback_scale`), and explicit split-64-bit `uint32[*scale_shape]` fields `sample_count_lo`,
-    `sample_count_hi`, `nonfinite_count_lo`, `nonfinite_count_hi`, `underflow_count_lo`, `underflow_count_hi`,
-    `overflow_count_lo`, and `overflow_count_hi`.
+    `scale_clamped`, `degenerate_fallback: bool_[*scale_shape]` (flags use of `zero_fallback_scale` for a zero-inclusive
+    range of `[0, 0]`), and explicit split-64-bit `uint32[*scale_shape]` fields `sample_count_lo`, `sample_count_hi`,
+    `nonfinite_count_lo`, `nonfinite_count_hi`, `underflow_count_lo`, `underflow_count_hi`, `overflow_count_lo`, and
+    `overflow_count_hi`. The scalar `bounds_mismatch` records incompatible linear edges. Inspect `diagnostics.valid` per
+    slice after JIT before consuming results. It checks finite extrema, nonempty counts, nonfinite observations and that
+    edge flag. Bound individual count reductions and scatter updates to chunks of at most `2**30` observations, then add
+    with carry. A single hot bin can overflow before the final reduction.
     - `.to_static_quantizer(spec: QSpec, *, target_shape: tuple[int, ...] | None = None) -> StaticQuantizer`: validates
       `spec.encoding == self.encoding`, reshapes `Tensor(reduce_axes=None)` scales to `0D` `()` when
       `target_shape is None` (matching Design 01 / `meristax` Design `04` standalone activation contracts) or to
@@ -603,7 +589,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    STATS["InputStats monoid (xxt, x_sum, act_abs_sum, 64-bit counts)"] --> FH["factor_hessian (single reversed-Cholesky, dead-col decouple, adaptive damp)"]
+    STATS["InputStats (xxt, x_sum, act_abs_sum, 64-bit counts)"] --> FH["factor_hessian (single reversed-Cholesky, dead-col decouple, adaptive damp)"]
     FH --> |"HessianFactor (reused by q/k/v, gate/up, CLoQ)"| PRE["Optional Normative asymmetric_weight_target + Provisional magr"]
     PRE --> RESHARD["Transient GSPMD TP reshard: P(None, tp) -> P(tp, None)"]
     RESHARD --> GPTQ["Left-looking static-lax.scan gptq (Precision.HIGHEST, Layer 1 numerics)"]
@@ -611,7 +597,7 @@ flowchart LR
     GUARD --> REPORT["GPTQDiagnostics + PTQReport (manifest_fingerprint) + quantizer_health"]
 ```
 
-- **`InputStats` Associative Running-Sum Monoid:**
+- **`InputStats` running sums and exact counts:**
 
   - `@dataclass(frozen=True, eq=False)` PyTree (`_lignax_frozen_stat_node = True`) storing float32 running sums
     `xxt: float32[d_in, d_in]` (accumulated with `precision=jax.lax.Precision.HIGHEST` after casting
@@ -621,10 +607,16 @@ flowchart LR
   - `InputStats.observe(x: Array, *, valid_mask: Array | None = None) -> InputStats` flattens leading batch/token axes
     `(..., d_in) -> (N, d_in)` (Conv callers extract `im2col` patches into `(..., d_in)` before calling `observe`),
     validates `valid_mask.shape == x.shape[:-1]` when supplied, counts masked-in rows containing any non-finite entry
-    into `nonfinite_count`, zeroes masked-out and non-finite rows before accumulation, and supports associative
-    `.merge(a, b)` and host NumPy `.merge_host(seq)`. Normalized views `.hessian()` (`xxt / N`), `.mean()`
-    (`x_sum / N`), and `.act_abs_mean()` (`act_abs_sum / N`) divide by exact 64-bit `N` and fail closed (`ValueError`)
-    on concrete `sample_count == 0` or `nonfinite_count > 0`.
+    into `nonfinite_count`, zeroes masked-out and non-finite rows before accumulation, and supports device
+    `InputStats.merge(a, b)` and host NumPy `InputStats.merge_host(seq)`. Counts merge exactly within their 64-bit
+    range. The FP32 arrays can vary with partitioning, merge order and GPU kernel selection. In two fresh H100
+    compilations with JAX 0.12.1, identical 384 × 384 BF16 inputs produced different FP32 Hessians. With the same 1536 ×
+    384 BF16 weights, dynamic NF4 G32 GPTQ changed 22 of 589,824 codes by one. Repeated calls to each executable agreed.
+    Two further runs using the [controlled refit settings](../calibration-and-ptq.md) reproduced the Hessian, factor,
+    codes, scales and loss exactly on this stack. Normalized views `.hessian()` (`xxt / N`), `.mean()` (`x_sum / N`),
+    and `.act_abs_mean()` (`act_abs_sum / N`) convert the split 64-bit count to FP32 before dividing. Zero valid rows or
+    any masked-in nonfinite row raise `ValueError` on concrete input. Under JIT the denominator becomes NaN so
+    `factor_hessian` reports `nonfinite_input=True` and `converged=False`.
 
 - **Single Reversed-Cholesky (`damped_cholesky`, `factor_hessian`, `HessianFactor`):**
 
@@ -635,23 +627,28 @@ flowchart LR
     `(I, CholeskyStatus(converged=False, nonfinite_input=True, ...))` if `~jnp.all(jnp.isfinite(h))`, symmetrizes
     $H \leftarrow \frac{1}{2}(H + H^\top)$ in `float32`, identifies dead columns (`dead = diag(H) <= 0`), decouples them
     (`H[dead, :] = 0; H[:, dead] = 0; H[dead, dead] = 1.0`, never zeroing `W`), computes base damping
-    $\lambda_0 = \text{percdamp} \cdot \text{mean}(\text{diag}(H_{\text{active}}))$ (when all columns are dead, returns
+    $\lambda_0 = \max(10^{-30},\, \text{percdamp} \cdot \text{mean}(\text{diag}(H_{\text{active}})))$ (when all columns
+    are dead, returns
     `(I, CholeskyStatus(converged=True, effective_damping=0.0, damp_retries=0, dead_columns=d_in, nonfinite_input=False))`),
     adds $\lambda$ exclusively to active (`~dead`) diagonal entries (keeping `dead` diagonals at `1.0`), and executes a
     bounded on-device `jax.lax.while_loop` (`retry < max_damp_retries`, escalating $\lambda \leftarrow 10\lambda$ while
     `~jnp.all(jnp.isfinite(L) & (jnp.diag(L) > 0))`, falling back to `L = I` with `converged=False` on exhaustion).
     Exposed directly for reuse by `meristax` Design `05` `CLoQ`.
-  - `factor_hessian(h_or_stats: Array | InputStats, *, percdamp: float = 0.01, adaptive_damping: bool = True, max_damp_retries: int = 6, actorder: bool = False, perm: Array | None = None) -> HessianFactor`
-    validates `not (actorder and perm is not None)`, records `dead_mask = (jnp.diag(H) <= 0)` in **original
-    (unpermuted)** column order, sets `perm = jnp.argsort(-jnp.diag(H))` when `actorder=True` (explicit
+  - `factor_hessian(h_or_stats: Array | InputStats, *, percdamp: float = 0.01, adaptive_damping: bool = True, max_damp_retries: int = 6, actorder: bool = False, perm: Array | None = None, keep_root: bool = False) -> HessianFactor`
+    validates `not (actorder and perm is not None)`, records `dead_mask = isfinite(diag(H)) & (diag(H) <= 0)` in
+    **original (unpermuted)** column order, sets `perm = jnp.argsort(-jnp.diag(H))` when `actorder=True` (explicit
     concrete-validated 1D bijection when `perm` is supplied; identity `jnp.arange(d_in)` otherwise, with inverse
-    `inv_perm`), permutes $H_p = H[\text{perm}, :][:, \text{perm}]$, and computes the upper-triangular inverse Cholesky
-    factor $U$ ($U^\top U = (H_p + \lambda I_{\text{active}})^{-1}$) in **one** reversed Cholesky plus one triangular
-    solve ($P$ reverses `[::-1, ::-1]`): $L_{\text{rev}} = \text{cholesky}(P(H_p + \lambda I_{\text{active}})P)$ and
+    `inv_perm`). Let $H_p$ denote the symmetrized matrix in permutation order after decoupling dead columns as above. On
+    convergence the solver obtains the upper-triangular inverse Cholesky factor $U$
+    ($U^\top U = (H_p + \lambda I_{\text{active}})^{-1}$) in **one** reversed Cholesky plus one triangular solve ($P$
+    reverses `[::-1, ::-1]`): $L_{\text{rev}} = \text{cholesky}(P(H_p + \lambda I_{\text{active}})P)$ and
     $U = P\,\text{solve\_triangular}(L_{\text{rev}}, I, \text{lower}=\text{True})\,P$, returning
-    `HessianFactor(u_inv=U, perm=perm, inv_perm=inv_perm, dead_mask=dead_mask, status=status, is_permuted=is_permuted)`
-    (`is_permuted: bool | None = None` stored in static `aux_data` so `@jax.jit` skips permutation gathers when
-    `actorder=False`) reusable across sibling `q/k/v` and `gate/up` projections regardless of per-weight `QSpec`.
+    `HessianFactor(u_inv=U, perm=perm, inv_perm=inv_perm, dead_mask=dead_mask, status=status, is_permuted=is_permuted, root=root)`
+    (`is_permuted: bool | None = None` stored in static `aux_data` so `@jax.jit` skips permutation gathers for
+    `actorder=False, perm=None` or a concrete identity permutation) reusable across sibling `q/k/v` and `gate/up`
+    projections regardless of per-weight `QSpec`. With `keep_root=True` retain the reversed triangular factor
+    `root = U⁻¹` for CLoQ. Its product `root @ root.T` reconstructs the damped, permuted Hessian with dead columns
+    decoupled. GPTQ alone uses the default `root=None` to avoid keeping an additional square FP32 matrix.
 
 - **2D Left-Looking Static-`lax.scan` `gptq` and Explicit `OIHW` Conv Adapter:**
 
@@ -672,16 +669,16 @@ flowchart LR
       global_scale: Array | None = None,
       compute_dtype: DTypeLike | None = None,
       return_info: bool = False,
-  ) -> QArray | tuple[QArray, GPTQDiagnostics]:
-      ...
+  ) -> QArray | tuple[QArray, GPTQDiagnostics]: ...
+
 
   def fold_weight_2d(
       weight: Array,
       encoding: Encoding,
       *,
       out_axis: int = 0,
-  ) -> tuple[Array, tuple[int, ...], Encoding]:
-      ...
+  ) -> tuple[Array, tuple[int, ...], Encoding]: ...
+
 
   def unfold_qarray_nd(
       qarray: QArray,
@@ -689,8 +686,8 @@ flowchart LR
       orig_encoding: Encoding,
       *,
       out_axis: int = 0,
-  ) -> QArray:
-      ...
+  ) -> QArray: ...
+
 
   def gptq_conv(
       weight: Array,
@@ -699,21 +696,21 @@ flowchart LR
       *,
       out_axis: int = 0,
       **gptq_kwargs: Any,
-  ) -> QArray | tuple[QArray, GPTQDiagnostics]:
-      ...
+  ) -> QArray | tuple[QArray, GPTQDiagnostics]: ...
   ```
 
   - **2D core and Conv contract:** `gptq` requires `weight.ndim == 2` `(d_out, d_in)` and `H.shape == (d_in, d_in)`.
-    `gptq_conv` calls `fold_weight_2d` to move `out_axis` to axis `0`, row-major flatten remaining axes
-    (`d_in = prod(W.shape[1:])` on Equinox/Meristax `OIHW` `(C_out, C_in, kH, kW)`, matching `per_channel_conv2d` and
-    `im2col`), and adapt `encoding`: accepting `Tensor`, `Channel` (preserving `out_axis` and mapping contracting reduce
-    axes to `(-1,)`), or trailing-axis `Block(-1, G)` whose block size divides `W.shape[-1]` (rejecting all other
-    `Block`/`Block2D` granularities with `ValueError`). Explicit N-D `scale` / `zero_point` arguments passed to
-    `gptq_conv` are folded identically to `weight` before calling `gptq`, and `unfold_qarray_nd` restores original N-D
-    `values`, `scale`, and `zero_point` shapes via `QArray.from_parts`. Callers with stacked `lax.scan` `(L, out, in)`
-    weights `jax.vmap` explicitly over axis `0`.
+    `gptq_conv` calls `fold_weight_2d` to move `out_axis` to the front and flatten the remaining axes in row-major
+    order. Use the same order for each input patch. Equinox `OIHW` contracts channel, height, width. Flax `HWIO`
+    contracts height, width, channel. A tensor or channel grid can reduce all contracting axes, the output axis alone,
+    or all axes. A convolution block grid must divide the trailing input dimension exactly, with no other reduction and
+    a non-trailing output axis. Reject `Block2D` on convolutions. Fold explicit scales and zero points consistently.
+    `unfold_qarray_nd` checks the adapted encoding and logical shape, then restores N-D payloads with
+    `QArray.from_parts`. Use `jax.vmap` over axis 0 for stacked `(L, out, in)` weights.
   - **Fail-closed flag, granularity, and preset guards:**
-    - Rejects `rounding == "stochastic"` (`ValueError`).
+    - Rejects `rounding == "stochastic"` (`ValueError`). Validate explicit permutations on concrete inputs before
+      tracing. Check the original host values before narrowing to int32. A traced array allows static shape and dtype
+      checks only.
     - When `hessian` is already a pre-factored `HessianFactor`, rejects any explicitly provided factoring kwargs
       (`percdamp`, `actorder`, `perm`, `adaptive_damping` not `None`, raising `ValueError`); when `hessian` is an
       `Array` or `InputStats`, defaults resolve to `percdamp=0.01`, `actorder=False`, `adaptive_damping=True`.
@@ -724,32 +721,37 @@ flowchart LR
       two-level encodings (`nvfp4`, two-level `nf4`), `Block2D`, or non-`Block(-1, G)` granularities (`ValueError`;
       never adds `g_idx` to `QArray`). When `dynamic_groups=True` on single-level `Block(-1, G)`, requires
       `block_size % G == 0` (`G <= block_size`) so every `G`-column group sits entirely inside the pulled `W_blk` window
-      whose prior error fronts are already flushed.
-    - Resolves initial scales via `calibrate.estimate_scales` when `scale is None` (handling `presets.w4_per_channel`'s
-      `range=Learned()`) and defaults `compute_dtype` to `weight.dtype` (preserving
-      `compile_plan().fingerprint() == extract_manifest().fingerprint()`).
-  - **Left-looking pull-based static-`lax.scan` algorithm:** Pads `d_in` to
-    `D_pad = ceil(d_in / block_size) * block_size`, keeps permuted `W` read-only across an outer block `lax.scan`
-    pulling prior-block errors in one constant-shape `Precision.HIGHEST` GEMM, and quantizes columns inside a nested
-    `B`-step scan using Layer 1 primitives while counting pre-encode `nonfinite_output_count` *before* `Format.encode`
-    can map `NaN -> 0` (scan carry/output layout and `dynamic_groups=True` scale slicing are documented in
-    [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)). `gptq` records runtime
+      whose prior errors have already been applied. Remove any padded groups. Preserve `(d_out, d_in // G)` for per-row
+      scale and zero-point arrays and `(1, d_in // G)` for `reduce_axes=(-2,)`.
+    - For a frozen grid with no explicit scale, `gptq` reuses `calibrate._estimate_params` from
+      `calibrate.estimate_scales`. It substitutes zeros for nonfinite weights only during scale initialization. The scan
+      sees the original values and records anomalies. The default `compute_dtype` is `weight.dtype`.
+  - **Left-looking pull-based static-`lax.scan` algorithm:** Pads `d_in` to `D_pad = ceil(d_in / B) * B` with
+    `B = min(block_size, d_in)` for frozen and dynamic grids, keeps permuted `W` read-only across an outer block
+    `lax.scan` pulling prior-block errors in one constant-shape `Precision.HIGHEST` GEMM, and quantizes columns inside a
+    nested `B`-step scan using Layer 1 primitives while counting pre-encode `nonfinite_output_count` *before*
+    `Format.encode` can map `NaN -> 0` (scan carry/output layout and `dynamic_groups=True` scale slicing are documented
+    in [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)). `gptq` records runtime
     device anomalies in `GPTQDiagnostics` without raising Python exceptions on device values inside `gptq` (while
     `quantize_plan` fails closed on `nonfinite_input` or `nonfinite_output_count > 0`). When `return_info=True`, emits
     `GPTQDiagnostics` (`rtn_hessian_loss`, `hessian_loss_after`, `dead_columns`, `effective_damping`, `damp_retries`,
     `cholesky_converged`, `fell_back_to_rtn = ~cholesky_converged | (dead_columns == d_in)`, `nonfinite_input`,
-    `nonfinite_output_count`), computing both damped Hessian losses
-    $\text{Tr}(\Delta W H_{\text{damped}} \Delta W^\top)$ directly from `U` via `solve_triangular` without storing raw
-    `H`.
-  - **Multi-GPU GSPMD TP resharding:** Operates on global GSPMD arrays with replicated `H` / `HessianFactor`.
-    Row-sharded `W` (`P("tp", None)`) executes with zero inner-loop collectives. Eager concrete weights sharded along
-    axis `-1` (`P(None, "tp")` or 2D `P("fsdp", "tp")`) transiently reshard to row-sharded layout for the solve and
-    restore per-child output shardings gating both axes of every `QArray` child individually by divisibility (see
-    [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)); inside an outer `jax.jit`,
-    callers pass row-sharded weights directly or invoke `quantize_plan` outside `jit`.
+    `nonfinite_output_count`), reporting damped Hessian losses. RTN uses a triangular solve against `U`. The fitted loss
+    reuses the normalized scan errors `E`. Since `W - Q = E @ U` in permutation order and `U.T @ U = inv(H_damped)`, the
+    trace loss is the sum of squared errors in `E`. Both paths avoid keeping the original Hessian.
+  - **Multi-GPU GSPMD TP resharding:** Operates on global GSPMD arrays with replicated `H` / `HessianFactor`. Accumulate
+    counts per output row and reduce once after the scan. Row-sharded `W` with frozen or row-local dynamic grids needs
+    no collective inside the column loop. Sharing a dynamic grid across rows requires a cross-shard reduction per group.
+    For eager `P(None, "tp")` or `P("fsdp", "tp")`, use `jax.device_put` on automatic and explicit meshes. Combine the
+    two axes on the rows if divisible, otherwise retain only the original row partitions or replicate. Restore each
+    output child on the original axes where divisible. With multiple row partitions, `jax.shard_map` distributes the
+    columns of the transposed RTN residual across the row owners for the triangular solve. See the
+    [placement contract](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics). In an outer `jax.jit`,
+    supply row-sharded weights directly. The compiler chooses placement for the diagnostic solve in this case and can
+    gather the right-hand sides.
 
-- **Stateless Soft-Rounding Primitives (`grid_brackets`, `soft_round`, `soft_round_init`), `Normative`
-  `asymmetric_weight_target`, and `Provisional` `magr`:**
+- **Stateless Soft-Rounding Primitives (`grid_brackets`, `rectified_sigmoid`, `soft_round`, `soft_round_init`),
+  `Normative` `asymmetric_weight_target`, and `Provisional` `magr`:**
 
   - `GridBrackets` (`_lignax_frozen_stat_node = True`) holds `(x_lo, x_hi, q_lo, q_hi, scale, zero_point, global_scale)`
     as array children and `encoding` in static `aux_data`.
@@ -760,6 +762,9 @@ flowchart LR
     optional `fmt.grid_brackets(v)` hook on custom formats (`TypeError` if absent), collapsing saturated low and high
     outliers to `x_lo == x_hi` so they never round inward (format-specific bracketing and double-where VJP guards are
     detailed in [src/lignax/EGM.md](../../src/lignax/EGM.md#calibration-ptq-and-allocation-mechanics)).
+  - `rectified_sigmoid(v_param, *, gamma=-0.1, zeta=1.1)` computes the FP32 fraction $h(V)$ used by
+    [AdaRound](https://proceedings.mlr.press/v119/nagel20a.html). Use the same fraction in penalty terms, hardening at
+    0.5 and near-binary diagnostics. Meristax owns scheduling, optimizer state and rollback.
   - `soft_round(v_param: Array, brackets: GridBrackets, *, gamma: float = -0.1, zeta: float = 1.1) -> Array` returns
     `brackets.x_lo + h(v_param) * (brackets.x_hi - brackets.x_lo)` where
     $h(V) = \text{clip}(\sigma(V)(\zeta - \gamma) + \gamma, 0, 1)$ (Nagel et al., ICML 2020, Eq. 23), and
@@ -780,22 +785,22 @@ flowchart LR
     precision prior to `magr` or `gptq`; callers quantizing a `bfloat16` weight pass `compute_dtype=orig_weight.dtype`
     to `gptq`).
   - `magr(weight: Array, hessian: Array | InputStats, *, alpha: float = 1e-4, num_iters: int = 200, ridge: float = 1e-4) -> Array`
-    (`Provisional`, Zhang et al. NeurIPS 2024): operates strictly on one 2D `(d_out, d_in)` weight and `(d_in, d_in)`
-    Hessian (or `InputStats.hessian()`) inside a fixed-count `jax.lax.fori_loop` in `float32` `Precision.HIGHEST` (zero
-    Equinox dependency, zero cross-batch optimizer state; `lignax.ptq` remains free of iterative gradient optimizer
-    loops). Validates `alpha >= 0.0`, `isinstance(num_iters, int)` with `num_iters >= 1`, and `ridge >= 0.0`;
-    symmetrizes $H_{\text{reg}} = \frac{1}{2}(H + H^\top) + \text{ridge} \cdot I$; estimates
-    $\lambda_{\max}(H_{\text{reg}})$ via 15-step `float32` `Precision.HIGHEST` power iteration (from a non-uniform
-    deterministic unit seed floored by $\|H_{\text{reg}} v_{\text{top}}\|_2$ and
-    $\max(\operatorname{diag}(H_{\text{reg}}))$, avoiding zero-row-sum constant-vector nullspaces) to bound step size
-    $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$; minimizes
-    $\frac{1}{2}\operatorname{tr}((W - W_0) H_{\text{reg}} (W - W_0)^\top) + \alpha \|W\|_\infty$ via proximal gradient
-    descent in displacement coordinates $\Delta_t = W_t - W_0$ with telescoping water-filling Moreau $\ell_1$-ball
-    projection (zero `searchsorted`, zero float32 cancellation on sub-ULP steps or tied maxima, and transient GSPMD TP
-    column-to-row resharding matching `gptq`); and returns unmutated `weight` (in `weight.dtype`) if `alpha == 0.0` or
-    any input/intermediate is non-finite, otherwise returning the preprocessed weight in `weight.dtype` (preserving
-    `float32` when composed after `asymmetric_weight_target` and preserving `weight.dtype` standalone). Composes
-    directly after `asymmetric_weight_target` and before `gptq` / `quantize`.
+    (`Provisional`, Zhang et al., NeurIPS 2024) operates on a single matrix with one independent problem per row.
+    Minimize $\tfrac12 d H_{\mathrm{reg}} d^\top + \alpha \|w\|_\infty$ with $d=w-w_0$ and
+    $H_{\mathrm{reg}}=(H+H^\top)/2+\mathrm{ridge}\,I$. Supply a positive semidefinite Gram. Use `Precision.HIGHEST` and
+    FP32 displacements so small changes can accumulate before writing a low-precision weight. Match GPTQ's transient row
+    sharding.
+    - The author code normalizes activations by their leading singular value. Here the penalty is specified in the units
+      of the supplied Gram. Rescale the Hessian, ridge and penalty together internally before estimating the spectral
+      radius. A nonuniform deterministic seed avoids the constant nullspace of a centered Gram. Use the larger of the
+      largest diagonal and the norm of the matrix times the direction after 15 power iterations. With that estimate $L$,
+      take $\eta=0.95/L$ and a Moreau projection onto an $\ell_1$ ball of radius $\eta\alpha$ in the rescaled problem.
+      Compute the threshold from cumulative gaps below the row maximum so a tied peak can move by fractions of a ULP.
+    - `alpha=0` is an identity. A zero Gram and zero ridge with positive penalty have minimizer zero. Keep the input on
+      nonfinite data or an unusable output. Reject individual proposals that increase the FP32 row objective. The fixed
+      iteration count gives an approximate solution. Verify a known optimum, changes of units, nullspaces and a direct
+      KKT residual in [the PTQ suite](../../tests/test_ptq.py). Apply before `gptq` or `quantize` and after any
+      `asymmetric_weight_target` shift.
 
 - **Lazy-Provider `QuantPlan` PTQ Applier (`quantize_plan`) and `PTQReport`:**
 
@@ -817,14 +822,14 @@ flowchart LR
       compute_dtype: DTypeLike | None = None,
       on_leaf: Callable[[str, LeafPTQReport], None] | None = None,
       **solver_kwargs: Any,
-  ) -> tuple[Any, PTQReport]:
-      ...
+  ) -> tuple[Any, PTQReport]: ...
   ```
 
   - Reuses [src/lignax/plan.py](../../src/lignax/plan.py)'s match and double-quantization validation upfront (when given
     a `PlanManifest`, verifies manifest compatibility via `verify_plan_compatibility`—raising `PlanCompatibilityError`
     on manifest path/dtype/shape/fingerprint mismatches—synthesizes `QSpec(entry.encoding, fixed)` per matched entry,
-    and defaults each leaf's `compute_dtype` to `entry.compute_dtype` unless overridden by `compute_dtype`).
+    and defaults each leaf's `compute_dtype` to `entry.compute_dtype` unless overridden by `compute_dtype`). Manifest
+    reconstruction uses nearest rounding. Pass the original `QuantPlan` to retain other rounding policies.
   - Under `method="rtn"` (and per-leaf `on_missing_stats="rtn"` fallback), quantizes via
     `calibrate.estimate_scales(weight, spec).quantize(weight, spec, compute_dtype=...)` (handling `PlanManifest`'s
     `range=Fixed` and `presets.w4_per_channel`'s `range=Learned`), and under `method="rtn"` fails closed (`ValueError`)
@@ -846,14 +851,16 @@ flowchart LR
   - Compiles per `(shape, dtype, encoding, compute_dtype, sharding_spec, flags)` signature; fails closed on any
     `nonfinite_input` or `nonfinite_output_count > 0` (annotating leaf exceptions with `(path, shape, format)`); never
     guesses sibling `.bias` paths; and emits JSON-serializable `PTQReport` / `LeafPTQReport`:
-    - `LeafPTQReport(path: str, shape: tuple[int, ...], format: str, method: Literal["rtn", "mse", "gptq"], rtn_hessian_loss: float | None, hessian_loss_after: float | None, dead_columns: int, effective_damping: float | None, damp_retries: int, cholesky_converged: bool | None, fell_back_to_rtn: bool)`
-      — converting non-finite/unconverged or non-GPTQ (`"rtn"` / `"mse"`) fields to `None` (JSON `null`) so `to_json()`
-      satisfies `allow_nan=False`.
-    - `PTQReport(schema_version: int = 1, lignax_version: str, method: str, manifest_fingerprint: str | None, leaves: tuple[LeafPTQReport, ...], regression_warnings: tuple[str, ...])`
-      — populating `manifest_fingerprint` via `extract_manifest(q_model).fingerprint()` when all quantized leaves are
-      `QArray` (or `None` when untouched `FakeQuantized` leaves remain), recording canonical leaf paths in
-      `regression_warnings` wherever both losses are non-`None` and `hessian_loss_after > rtn_hessian_loss`, and
-      excluding `lignax_version` from `.fingerprint()`.
+    - Each `LeafPTQReport` identifies the leaf by `path`, `shape` and `format`. Its `method` records the actual solver.
+      With missing stats and RTN fallback, that is `"rtn"` with `fell_back_to_rtn=True`. A failed GPTQ factorization
+      retains `"gptq"` and reports `cholesky_converged=False` and `fell_back_to_rtn=True`. Keep `dead_columns` and
+      `damp_retries` even on failure. Unavailable or nonfinite `rtn_hessian_loss`, `hessian_loss_after` and
+      `effective_damping` serialize as JSON `null`.
+    - `PTQReport(method=method, leaves=ordered_reports, manifest_fingerprint=manifest_fp, regression_warnings=warnings)`
+      records the requested method and paths where both losses are available and the fitted loss strictly exceeds RTN.
+      The two FP32 computations can differ by a rounding unit even when both sets of codes agree. `manifest_fp` comes
+      from `extract_manifest(q_model).fingerprint()` unless untouched `FakeQuantized` leaves remain, in which case it is
+      `None`. The report defaults to `schema_version=1` and excludes `lignax_version` from its fingerprint.
 
 ### 5. Key-Agnostic Mixed-Precision Allocation (`lignax.allocate`)
 
@@ -883,7 +890,8 @@ flowchart LR
     `score_hessian_trace(reference, quantized, hessian: Array | InputStats) -> Array` (2D weights,
     $\sum ((\Delta W \, H) \odot \Delta W)$ in `float32` `Precision.HIGHEST`, never materializing `(d_out, d_out)`), and
     `score_fisher_diagonal(reference, quantized, fisher_diag) -> Array` ($\sum F \odot \Delta W^2$, failing closed on
-    concrete negative or non-finite Fisher values). All three accept `QArray | FakeQuantized | Array` and reconstruct
+    concrete negative or non-finite Fisher values). The Fisher scorer computes `(F * delta) * delta` to avoid premature
+    underflow or overflow when squaring the residual. All three accept `QArray | FakeQuantized | Array` and reconstruct
     quantized leaves deterministically to `float32` via `hygiene._reconstruct_f32_deterministic` (locally unpacking
     `QArray(packed=True)` and casting plain `Array` inputs to `float32`).
   - `candidate_storage_bits(shapes_and_dtypes: Sequence[tuple[tuple[int, ...], DTypeLike]], encoding: Encoding | None, *, packed: bool = True) -> int`
@@ -899,6 +907,11 @@ flowchart LR
     1. Per group, sorts candidates by `(cost, damage, choice_id)` and builds two views: (a) the **Pareto-nondominated
        set** (dropping equal-cost higher-damage duplicates and strictly dominated points with `cost_a <= cost_b` and
        `damage_a <= damage_b`), and (b) the strict **lower convex hull** of `(cost, damage)`.
+    1. Compile a flat index per cost key. Use segmented prefix minima and adjacent hull pruning so scratch grows with
+       candidate count even when group sizes vary. For fractional costs, accumulate integer numerators under one
+       power-of-two denominator and round each prefix once. Compute the relaxation loss directly from the selected
+       vertices, interpolating the split group's damage before `math.fsum`. Subtracting upgrades from a large initial
+       total can erase a small remaining loss.
     1. Starts every group at its minimum-cost hull point and upgrades along ascending marginal slope
        `(delta_damage / delta_cost)` (Sinha & Zoltners, *Operations Research* 1979) until budget exhaustion. This yields
        the **exact continuous LP-relaxation lower bound** (`lower_bound`, with at most one fractional split group), then
@@ -911,24 +924,32 @@ flowchart LR
   - **`allocate_milp(table: SensitivityTable, *, budgets: Mapping[str, float], time_limit: float = 60.0, mip_rel_gap: float = 1e-4) -> AllocationResult`:**
     1. Lazily imports `scipy.optimize` (`milp`, `LinearConstraint`, `Bounds`) and prunes strictly dominated candidates
        before building the MILP (recording `pruned_dominated_count` consistently with `allocate_lp_hull`).
-    1. Normalizes any non-zero objective vector by `c / max(|c|)` (no `1.0` floor, scaling `~1e-9` Fisher damages up to
-       `O(1)` above HiGHS `mip_abs_gap`; skipping scaling only when `max(|c|) == 0.0`) and normalizes every non-zero
-       budget constraint row by `row_k / max(budget_k, max(row_k))` to `O(1)` before calling HiGHS with tight primal and
-       integrality tolerances (`1e-9` where supported by the installed SciPy version).
-    1. Verifies the decoded binary assignment (`sum_j x_{g,j} == 1`) against the **unscaled exact budgets** (exact
-       Python `int` arithmetic against `math.floor(budget_k)` whenever all candidate costs are integral, `float64`
-       otherwise). If HiGHS primal tolerance allows any overshoot $\Delta_k = \text{achieved}_k - \text{budget}_k > 0$,
-       executes one Pass-2 tightened re-solve with RHS `(budget_k - max(Delta_k, margin_k)) / scale_k` where
-       `margin_k = max(abs(budget_k) * 1e-9, 1.0)` (at least `1` for integer budgets, clamped above
-       `min_achievable_cost`) within remaining `time_limit`, falling back to a greedy feasible integer downgrade repair
-       ordered by ascending `(delta_damage / max(cost_saved, 1e-12), group_id, choice_id)` (or returning
-       `status="infeasible"` with `stop_reason="tolerance_overshoot_unrepairable"` if no feasible repair exists).
+    1. Discard choices that exceed a budget on their own. For integral costs, reserve the exact minimum payable by every
+       other group first. For each group subtract its minimum damage and its minimum cost on each budget axis. Divide
+       each residual constraint by the larger of the remaining budget and the largest increment, using unit scale on a
+       zero row.
+    1. Divide the residual objective by its maximum for typical inputs. When adjacent losses differ by at most `1e-8`
+       times that maximum, use a binary scale to bring the largest coefficient below `2**20`. Round remaining unresolved
+       runs down to their smallest loss for a conservative dual. Restore the offset and scale when reporting the bound.
+    1. Verify one assignment per group and check every original budget. Keep integral costs in exact integer arithmetic.
+       On overshoot, retry within the remaining time with the offending normalized limit reduced by at least `2e-9` and
+       by at least the overshoot in matching units. Use a one-unit minimum only for integral cost, and clamp the
+       remaining budget at zero. Accept a retry only after it passes the unscaled checks. Otherwise try a greedy
+       downgrade and verify again. If repair fails, return `status="infeasible"` with the reason. A tighter constraint
+       can increase the optimum, so discard that retry's dual.
+    1. With widely separated losses and time remaining, remove residuals larger than the feasible incumbent's total
+       residual. They cannot contribute to a better assignment. Rescale and solve with the original constraints, and
+       keep the best verified choice. Stop when no further candidates are excluded or the time limit is reached.
+       `mip_rel_gap` controls solver termination. Report `optimal` only for a zero gap in original units. A finite
+       incumbent can have a gap too large to represent, recorded as `null`.
   - Both allocators return `AllocationResult(choices: dict[str, str], report: AllocationReport)` where
-    `AllocationReport` is a JSON-serializable frozen dataclass:
-    `AllocationReport(schema_version: int = 1, status: Literal["optimal", "feasible", "feasible_time_limit", "infeasible", "tolerance_reached"], stop_reason: str, elapsed_seconds: float, lower_bound: float | None, upper_bound: float | None, optimality_gap: float | None, min_achievable_costs: dict[str, float], max_achievable_costs: dict[str, float], target_budgets: dict[str, float], achieved_budgets: dict[str, float] | None, exact_budget_slack: dict[str, float] | None, binding_budgets: tuple[str, ...], pruned_dominated_count: int, choice_histogram: dict[str, int], eval_count: int = 0, eval_history: tuple[dict[str, Any], ...] = ())`.
-    On `status="infeasible"`, `lower_bound`, `upper_bound`, `optimality_gap`, `achieved_budgets`, and
-    `exact_budget_slack` are `None` (JSON `null`); `choice_histogram` counts assigned member leaves per `choice_id`; and
-    `.fingerprint()` excludes `elapsed_seconds`.
+    `AllocationReport` is a frozen JSON record. Its required fields are `status`, `stop_reason`, `elapsed_seconds`,
+    `min_achievable_costs`, `max_achievable_costs`, `target_budgets` and `choice_histogram`. Schema version 1 records
+    `binding_budgets` and `pruned_dominated_count`. Bisection also populates `eval_count` and `eval_history`. Status is
+    one of `"optimal"`, `"feasible"`, `"feasible_time_limit"`, `"infeasible"` or `"tolerance_reached"`. On
+    `status="infeasible"`, `lower_bound`, `upper_bound`, `optimality_gap`, `achieved_budgets`, and `exact_budget_slack`
+    are `None` (JSON `null`); `choice_histogram` counts assigned member leaves per `choice_id`; and `.fingerprint()`
+    excludes `elapsed_seconds`.
 
 - **External Pareto Budget Bisection (`bisect_budget`) and `QuantPlan` Bridge (`to_quant_plan`):**
 
@@ -945,16 +966,16 @@ flowchart LR
       max_budget: float | None = None,
       secondary_budgets: Mapping[str, float] | None = None,
       **allocator_kwargs: Any,
-  ) -> AllocationResult:
-      ...
+  ) -> AllocationResult: ...
   ```
 
   - Runs binary search over scalar budget $B \in [B_{\min}, B_{\max}]$ assuming monotonic threshold behavior for
     `eval_fn(result) -> bool` (returns `status="infeasible"` if `eval_fn` fails at `max_budget`, returns immediately if
     `eval_fn` passes at `min_budget`, passes `{cost_key: B, **(secondary_budgets or {})}` when `allocator="milp"`,
-    deduplicates repeated discrete assignments, and terminates with `status="tolerance_reached"` once
-    `(hi - lo) / max(hi, 1.0) <= rel_tol` or `eval_count == max_evals`, requiring
-    $\lceil \log_2(1/\text{rel\_tol}) \rceil \approx 10$ evaluations at `rel_tol=1e-3`).
+    deduplicates repeated discrete assignments, and stops when the bracket width is at most `abs(hi) * rel_tol`, the
+    evaluation budget is exhausted or no representable budget is strictly between the endpoints. Use integer midpoints
+    for integer endpoints and integral cost. The last condition prevents a cached assignment from stalling the search.
+    Inspect `stop_reason` alongside `status="tolerance_reached"`).
   - `AllocationResult.to_quant_plan(table: SensitivityTable, choice_specs: Mapping[str, QSpec | None], *, filter_paths: Callable[[str], bool] | None = None) -> QuantPlan`
     fails closed (`ValueError`) if `self.report.status == "infeasible"` or if any assigned `choice_id` is absent from
     `choice_specs`; expands each group's `members`, filters out non-weight paths (such as `meristax` activation sites
@@ -1017,15 +1038,11 @@ flowchart LR
   reference implementations. Design 02 ships `actorder: bool` for 1-to-1 `IST-DASLab/gptq` parity plus an optional
   frozen-scale `perm` argument for researcher column-ordering experiments.
 
-### Alternative 5: Shipping Design 02 as Additive Patch `lignax v0.1.3`
+### Alternative 5: Retaining both Hessian factors by default
 
-- **Pros:** Keeps `auxinax`'s existing `"lignax>=0.1.2,<0.2.0"` dev pin valid without edits while `meristax` Design `05`
-  bumps only its floor to `>=0.1.3`.
-- **Cons:** Introduces three new public submodules (`calibrate`, `ptq`, `allocate`) and a new optional extra
-  (`lignax[milp]`) inside a patch increment, conflicting with `0.y.z` versioning expectations for external callers.
-- **Reason for Rejection:** Three new public submodules and a new optional extra warrant a minor increment (`v0.2.0`)
-  after `v0.1.2` publishes to PyPI, with coordinated `<0.3.0` upper-cap updates in `meristax` Design `05` and
-  `auxinax`'s dev dependencies.
+- **Pros**. A downstream whitening solve can reuse the forward factor immediately.
+- **Cons**. GPTQ only needs the inverse factor. The extra FP32 matrix costs 64 MiB at 4096 inputs and 784 MiB at 14336.
+- **Decision**. Request `keep_root=True` only for consumers such as CLoQ that also whiten residuals.
 
 ### Alternative 6: Two-Pass Fixed-Edge Linear Histograms as Sole Streaming Default
 
@@ -1048,13 +1065,14 @@ flowchart LR
 ### Alternative 8: `IST-DASLab/gptq` Double-Cholesky and Right-Looking Shrinking-Slice Loops
 
 - **Pros:** Line-by-line mirror of upstream PyTorch `gptq.py`.
-- **Cons:** Double-Cholesky (`cholesky -> cholesky_inverse -> cholesky`) squares the Cholesky factor's condition number
-  ($\kappa(L)^2 = \kappa(H)$) and doubles Cholesky FLOPs, causing silent cuSOLVER `NaN`s on GPU; right-looking shrinking
-  slices `W[:, i2:]` are illegal in static-shape `jax.lax.scan`, causing multi-minute HLO compilation when unrolled or
-  $n_{\text{blocks}}\times$ HBM write amplification when masked.
+- **Cons:** A second Cholesky factors an explicitly rounded inverse, which can lose positive definiteness. The condition
+  number of the exact inverse equals that of the Hessian. Right-looking shrinking slices `W[:, i2:]` are illegal in
+  static-shape `jax.lax.scan`, causing multi-minute HLO compilation when unrolled or $n_{\text{blocks}}\times$ HBM write
+  amplification when masked.
 - **Reason for Rejection:** Rejected in favor of mathematically equivalent single reversed-Cholesky
   ($U = P \, \text{solve\_triangular}(\text{cholesky}(P H_{\text{damped}} P), I) \, P$) plus left-looking read-only-`W`
-  static-`lax.scan` blocks (`Precision.HIGHEST`), verified 1-to-1 against `IST-DASLab/gptq` in CI.
+  static-`lax.scan` blocks (`Precision.HIGHEST`), checked against an independent
+  [NumPy inverse-Hessian oracle](../../tests/test_ptq.py).
 
 ### Alternative 9: Adding a `g_idx` Column-Permutation Field to `QArray`
 
@@ -1118,8 +1136,8 @@ flowchart LR
 ### Alternative 15: Exporting Design 02 Functions Directly in Top-Level `lignax.__init__`
 
 - **Pros:** Shorter call paths such as `lignax.gptq(...)`.
-- **Cons:** Directly collides with existing `lignax.minmax` (`MinMax()` singleton), adds ~30 symbols to an already
-  91-symbol root namespace, and slows `import lignax` for pure-QAT, inference, and `auxinax` consumers.
+- **Cons:** Directly collides with existing `lignax.minmax` (`MinMax()` singleton), expands the root namespace, and
+  slows `import lignax` for pure-QAT, inference, and `auxinax` consumers.
 - **Reason for Rejection:** Rejected in favor of PEP 562 lazy submodules (`lignax.calibrate`, `lignax.ptq`,
   `lignax.allocate`) with zero root import overhead and zero symbol collision.
 
@@ -1130,25 +1148,25 @@ ______________________________________________________________________
 - **GPU atomic contention on post-ReLU exact-zero histogram bins:**
   - *Risk:* Post-ReLU activations place 50%–95% of entries at exact `0.0`, which would serialize GPU global atomic
     `scatter_add` updates if routed into the center bin.
-  - *Mitigation:* `Histogram.observe` counts `valid_finite & (x_f32 == 0.0)` via a parallel `jnp.sum` reduction, routes
-    exact-zero, masked-out, and non-finite entries to an out-of-bounds sentinel index under `mode="drop"`, and adds the
-    reduced count once into index `1152` after the scatter (verified on RTX 4080 at `0.28x` uniform-random latency, well
-    below the `<= 1.5x` gate).
+  - *Mitigation:* In the log-linear layout, classify exact zeros by their FP32 magnitude bits. Reduce the count of valid
+    zeros separately. Route zero, masked and nonfinite entries to an out-of-bounds index with `mode="drop"`. Write the
+    count into `num_bins // 2` (default `1152`) after the scatter (verified on RTX 4080 at `0.28x` uniform-random
+    latency, well below the `<= 1.5x` gate).
 - **Non-PSD Hessians and peak `factor_hessian` HBM on wide MLP layers (`d_in >= 14336..28672`):**
   - *Risk:* Rank-deficient calibration batches or TF32 drift can trigger silent cuSOLVER `NaN`s, and holding `H`, `H_p`,
     `L_rev`, `I`, and `U` simultaneously consumes `~4.11 GB` at `d_in=14336` and `~16.4 GB` at `d_in=28672` per rank.
-  - *Mitigation:* `damped_cholesky` runs in `float32` `Precision.HIGHEST`, short-circuits non-finite inputs, decouples
-    dead columns without zeroing weights, and escalates damping on-device before falling back to `L = I`
-    (`converged=False`) with explicit `PTQReport` telemetry. `quantize_plan` enforces single-group lifetimes via
-    `stats_groups` and `jax.block_until_ready`.
+  - *Mitigation:* `damped_cholesky` works in `float32`, short-circuits non-finite inputs, decouples dead columns without
+    zeroing weights, and escalates damping on-device before falling back to `L = I` (`converged=False`) with explicit
+    `PTQReport` telemetry. `quantize_plan` enforces single-group lifetimes via `stats_groups` and
+    `jax.block_until_ready`.
 - **MCKP integrality gaps and HiGHS primal tolerance overshoots at 70B scale:**
   - *Risk:* A single dominant layer (such as `lm_head` or embeddings) can widen the continuous-LP-to-integer gap beyond
     `0.1%`, while normalizing `3e11` bits to `1.0` allows HiGHS `1e-7` tolerances to overshoot exact budgets by ~30,000
     bits.
   - *Mitigation:* `allocate_lp_hull` reports the exact instance-specific `optimality_gap` and retains
-    Pareto-nondominated non-convex candidates for integer slack fill; `allocate_milp` normalizes both tiny (`1e-9`) and
-    huge (`3e11`) scales to `O(1)`, sets tight `1e-9` HiGHS tolerances where supported, verifies exact unscaled integer
-    feasibility, and runs one tightened Pass-2 re-solve plus downgrade repair on overshoot.
+    Pareto-nondominated non-convex candidates for integer slack fill; `allocate_milp` rescales residual costs and losses
+    separately, sets tight `1e-9` HiGHS tolerances where supported, verifies exact unscaled integer feasibility, and
+    handles overshoot with a tightened retry and downgrade repair.
 - **Untrusted JSON DoS and `NaN`/`Infinity` injection:**
   - *Risk:* Python `json.loads` accepts `NaN`/`Infinity` by default, and capping only group count permits a 1-group ×
     10M-candidate payload.
@@ -1168,30 +1186,24 @@ ______________________________________________________________________
     sharded by `pspec[0]` iff `child.shape[0] % row_mesh_size == 0`, `axis 1` sharded by `pspec[1]` iff
     `child.shape[1] % tp_size == 0`, else `None`), validates `d_in` and `(d_in // G)` divisibility directly, and
     documents replicated-`H` and `jit` boundary contracts explicitly.
-- **`Provisional` API evolution and proximal step-size stability on `magr`:**
-  - *Risk:* Closed-form `asymmetric_weight_target` is `Normative` (verified against `GPTAQ`/`QEP` closed-form
-    equations), whereas proximal $\ell_\infty$ weight preprocessing (`magr`) can diverge to `NaN` if the step size
-    exceeds $1 / \lambda_{\max}(H_{\text{reg}})$ and may refine ridge/iteration defaults across `0.2.x` validation.
-  - *Mitigation:* `magr` is isolated outside `gptq` and explicitly tagged `Provisional`, bounds
-    $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$ via 15-step `Precision.HIGHEST` power iteration, and
-    falls back to unmutated `weight` on any non-finite input or intermediate, keeping the `Normative` `gptq` kernel and
-    `HessianFactor` schema insulated from changes.
+- **MagR step-size estimation.** Power iteration can underestimate the largest eigenvalue. Compare the candidate and
+  initial row objectives in FP32 before accepting a proposed reduction. Treat the penalty and ridge as tuning parameters
+  in the supplied covariance units. Measure downstream quantized error on held-out activations even if the proxy
+  improves.
 
 ______________________________________________________________________
 
 ## Open Questions
 
-None — all architectural, contract, and packaging questions have been resolved. Design 02 targets `lignax v0.2.0`
-following PyPI publication of `v0.1.2`, coordinating `<0.3.0` upper-cap updates in `meristax` Design `05` and
-`auxinax`'s dev pin.
+The default activation clipping and MagR penalty are workload dependent. Record the calibration split, input Gram
+convention and deployment metric for any proposed default change.
 
 ______________________________________________________________________
 
 ## Non-Functional Requirements
 
 - **Performance, Memory, and XLA Compilation Bounds:**
-  - *Import latency:* Base `import lignax` executes zero imports of `calibrate`, `ptq`, `allocate`, or `scipy` (`< 1 ms`
-    delta over `v0.1.2`).
+  - *Import latency.* Base `import lignax` leaves `calibrate`, `ptq`, `allocate`, `compute` and `scipy` unloaded.
   - *Histogram footprint:* One `Tensor()` `"log_linear"` `Histogram` occupies `2,305 × 8 B = 18.44 KB` (split `uint32`
     pairs); `Channel` histograms enforce `max_channels=16,384` (`~303 MB` / `~289 MiB` ceiling per site), while
     `Block`/`Block2D` histograms are rejected upfront.
@@ -1201,12 +1213,24 @@ ______________________________________________________________________
     `temp_size_in_bytes` during `factor_hessian` and `492.1 MB` / `0.458 GiB` `temp_size_in_bytes` on pre-factored
     `(4096, 14336)` `nf4`/`int4` `jax.jit(ptq.gptq)` \[`3.29 GB` / `3.06 GiB` when factoring raw `H` inline\] measured
     on RTX 4080), plus `1/TP` weight/error buffers under GSPMD, enforced across models by lazy `stats` providers,
-    `stats_groups`, and per-leaf `jax.block_until_ready`. Static-shape `lax.scan` compiles once per
-    `(d_out, D_pad, dtype, encoding, compute_dtype, sharding_spec, flags)` signature.
+    `stats_groups`, and per-leaf `jax.block_until_ready`. Static-shape `lax.scan` compiles once per input shape, dtype,
+    grid, block size, placement and static solver settings.
+  - *Distributed diagnostics.* On four H100s, the prefactored solve for a BF16 `(4096, 1024)` matrix with
+    `block_size=64` preserved every payload value and both losses when moving counts outside the column loop and
+    distributing the RTN solve by row. In optimized HLO, the per-column all-reduce and the diagnostic all-gather both
+    disappeared. On JAX 0.11.2, compiler temporary memory fell from 37 to 17 MiB for per-output W4 and from 36.13 to
+    17.13 MiB for dynamic NF4 G32. On 0.12.1 the respective changes were 36 to 18.26 MiB and 40 to 16 MiB. On four
+    B200s, the same payload and loss checks passed on both versions. Both collectives again disappeared from their
+    original sites. The row-local solves had the same final scratch estimates as on H100. For the larger NF4 case on
+    B200 with 0.12.1, scratch fell from 40 to 16 MiB and mean solve time from 17.77 to 15.37 ms. Each time averages two
+    medians from 24 synchronized calls after four warmups, reversing compilation order for the second run. These figures
+    exclude factorization, conversion to native storage and external resharding. For a smaller `(1536, 384)` W4 matrix,
+    one GPU was faster than four on both versions and both GPU families. Prefer one device for a small layer already
+    resident there.
   - *Allocator latency & conditioning:* Target latency for `allocate_lp_hull` on 3,000 four-candidate groups is `< 5 ms`
     in pure Python on a reference desktop/server CPU, returning an exact continuous LP `lower_bound` and
     instance-specific `optimality_gap` (typically `< 0.1%` on homogeneous multi-hundred-group tables); `allocate_milp`
-    normalizes non-zero objective and constraint vectors to `O(1)` before HiGHS with default `time_limit=60.0` s and
+    conditions the objective and normalizes constraint rows before HiGHS with default `time_limit=60.0` s and
     `mip_rel_gap=1e-4`.
 - **Untrusted Input Safety and Numerical Observability:**
   - All JSON deserializers (`SensitivityTable.from_json`/`from_dict`, `PTQReport.from_dict`,
@@ -1218,15 +1242,9 @@ ______________________________________________________________________
     `packing.validate_codes_host`, count pre-encode `nonfinite_output_count` inside the scan *before* `Format.encode`
     can replace `NaN` with `0`, and expose post-conversion `QArray` scale/saturation health via
     `hygiene.quantizer_health(..., include_qarray=True)` (with `hygiene.quantized_codes` for code-distribution checks).
-- **Rollout, Backward Compatibility, and Rollback (`v0.1.2` -> `v0.2.0`):**
-  - *Prerequisite:* Publish `lignax v0.1.2` to PyPI and remove temporary local path sources in `meristax/pyproject.toml`
-    before tagging `v0.2.0`, establishing an immutable baseline for `meristax` Designs `03`–`04` and `auxinax` Designs
-    `01`–`02`.
-  - *Compatibility and rollback:* Because `v0.2.0` makes zero changes to Design 01's `QArray` / `StaticQuantizer` PyTree
-    schemas and pins byte-identical `v0.1.x` `QSpec` / `Encoding` / `PlanManifest` `to_dict()` JSON output (verified by
-    a frozen `v0.1.x` regression test), weight and activation checkpoints written under `v0.2.0` remain loadable under
-    `v0.1.2`, enabling package rollback with zero checkpoint migration. `meristax` Design `05` bumps its pin to
-    `lignax>=0.2.0,<0.3.0` and `auxinax` widens its dev pin to `<0.3.0`.
+- **Consumer validation.** Verify manifest fingerprints and model round trips against the selected consumer versions.
+  Exercise both source checkouts and clean wheel installs. Checkpoints with unsupported encodings or mismatched
+  fingerprints fail closed.
 
 ______________________________________________________________________
 
@@ -1238,30 +1256,58 @@ ______________________________________________________________________
   - [Core Engineering Guide (`src/lignax/EGM.md`)](../../src/lignax/EGM.md)
   - [Repository Agent Guidelines (`AGENTS.md`)](../../AGENTS.md)
   - Companion consumer specs in sibling repositories: `meristax` (`docs/designs/03-core-qat-and-qlora.md`,
-    `04-activation-quantization-and-onnx.md`, drafted `05-calibration-and-ptq.md`) and `auxinax`
+    `04-activation-quantization-and-onnx.md`, `05-calibration-and-ptq.md`) and `auxinax`
     (`docs/designs/01-quantization-routing-and-steps.md`, `02-qat-recipes-cautious-adamw-and-dynamic-projection.md`,
     `03-low-precision-storage-and-codecs.md`).
 - **Literature & Reference Implementations:**
-  - Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-Trained Transformers* (ICLR 2023,
-    `arXiv:2210.17323`, `IST-DASLab/gptq`).
-  - Li et al., *GPTAQ: Efficient Finetuning-Free Quantization for Asymmetric Calibration* (ICML 2025,
-    `arXiv:2504.02692`).
-  - Arai et al., *Quantization Error Propagation: Revisiting Layer-Wise Post-Training Quantization* (2025).
-  - Zhang et al., *MagR: Weight Magnitude Reduction for Enhancing Post-Training Quantization* (NeurIPS 2024).
-  - Nagel et al., *Up or Down? Adaptive Rounding for Post-Training Quantization* (ICML 2020, `arXiv:2004.10568`,
-    `quic/aimet`).
-  - Sinha & Zoltners, *The Multiple-Choice Knapsack Problem* (*Operations Research* 27(3), 1979,
-    `DOI:10.1287/opre.27.3.503`).
-  - Dong et al., *HAWQ-V3: Dyadic Neural Network Quantization* (ICML 2021, `arXiv:2011.10680`, `Zhen-Dong/HAWQ`).
-  - Pandey et al., *A Practical Mixed-Precision Quantization Framework* (`arXiv:2302.05397`, `quic/aimet`).
-  - Dettmers et al., *QLoRA: Efficient Finetuning of Quantized LLMs* (NeurIPS 2023, `arXiv:2305.14314`, `NF4`).
-  - *CLoQ: Calibrated LoRA Initialization for Quantized LLMs* (TMLR 2025).
-  - Rouhani et al., *OCP Microscaling Formats (MX) Specification v1.0* (`arXiv:2310.10537`).
+  - [A White Paper on Neural Network Quantization](https://arxiv.org/abs/2106.08295) and
+    [Qwix PTQ](https://qwix.readthedocs.io/en/latest/ptq.html) give background on range choice and post-training
+    conversion.
+  - Frantar et al., [GPTQ](https://arxiv.org/abs/2210.17323) and
+    [reference solver](https://github.com/IST-DASLab/gptq/blob/main/gptq.py).
+  - Li et al., [GPTAQ](https://arxiv.org/abs/2504.02692) and
+    [reference implementation](https://github.com/Intelligent-Computing-Lab-Panda/GPTAQ).
+  - Arai and Ichikawa, [Quantization Error Propagation](https://arxiv.org/abs/2504.09629) and
+    [reference implementation](https://github.com/FujitsuResearch/qep).
+  - Zhang et al., [MagR](https://arxiv.org/abs/2406.00800), Algorithm 1 and the
+    [authors' proximal solver](https://github.com/AozhongZhang/MagR/blob/main/MagR.py).
+  - Nagel et al., [AdaRound](https://arxiv.org/abs/2004.10568) and [AIMET](https://github.com/quic/aimet). Lignax owns
+    the grid interpolation. The reconstruction loop belongs to the model library.
+  - Sinha and Zoltners,
+    [The Multiple-Choice Knapsack Problem](https://ideas.repec.org/a/inm/oropre/v27y1979i3p503-515.html). Each target
+    contributes one candidate to the allocation.
+  - Yao et al., [HAWQ-V3](https://arxiv.org/abs/2011.10680) and [HAWQ](https://github.com/Zhen-Dong/HAWQ), and Pandey et
+    al., [A Practical Mixed Precision Algorithm for Post-Training Quantization](https://arxiv.org/abs/2302.05397).
+    Compare the budget definition and score model before comparing allocations.
+  - Dettmers et al., [QLoRA](https://arxiv.org/abs/2305.14314) for NF4, and Deng et al.,
+    [CLoQ](https://arxiv.org/abs/2501.18475) for calibration-aware adapter initialization.
+  - Rouhani et al., [Microscaling Data Formats for Deep Learning](https://arxiv.org/abs/2310.10537) and the
+    [OCP MX specification](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1.0-spec-final-pdf/). The
+    [compute design](03-low-precision-compute.md) separates format requirements from execution policies.
 
 ______________________________________________________________________
 
 ## Future Improvements
 
+- **Data-free convolution rounding.** [SQuant](https://arxiv.org/abs/2202.07471)
+  ([implementation](https://github.com/clevercool/SQuant)) balances kernel and output-channel rounding errors. Revisit
+  if RTN and MSE leave accuracy gaps on small filters without calibration examples. Verify residual sums after each
+  adjustment on dense and depthwise filters. Measure filters per second and peak scratch space, keeping the inference
+  graph unchanged.
+- **Scale and integer refinement.** [JointQ](https://arxiv.org/abs/2611.20384)
+  ([OneCompression](https://github.com/FujitsuResearch/OneCompression/blob/main/example/example_jointq.py)) offers
+  limited evidence of gains over tuned GPTQ for W4 with groups of 128. On W2 and coarse-group W4, compare grouped GPTQ
+  and MSE-initialized GPTQ with a damped fixed-code scale refit. Then vary one integer, refit its scale and periodically
+  solve for coupled group scales. Check scalar optima and tiny exhaustive searches on the deployable grid. Reject
+  increases in the same fitted objective beyond solver tolerance. Require held-out gains over refitting alone and report
+  fit time and factorization memory.
+- **Weight-only fitting without examples.** [HQQ](https://dropbox.github.io/hqq_blog/)
+  ([optimizer](https://github.com/dropbox/hqq/blob/master/hqq/core/optimize.py)) can fit fractional offsets. Check
+  alternating updates and reject offsets the integer zero point cannot represent.
+  [SINQ](https://arxiv.org/abs/2509.22944) ([implementation](https://github.com/huawei-csl/SINQ)) adds a second axis
+  scale. The block-plus-global layout cannot encode arbitrary row and column scales. Verify reconstruction after folding
+  or measure the extra runtime operation. Require gains over grouped RTN and MSE at equal packed bytes including scales,
+  with fit time and inference cost reported.
 - **Multi-stage segmented left-looking `lax.scan` in `gptq`:** Split the outer scan into 2–4 segments if profiling on
   tall projections (`d_out >= 32768`) shows the trailing-zero region of `Err @ U[:, k]` contributing measurable wall
   time (cutting GEMM FLOPs from `2.0x` toward `~1.25x` while preserving $O(1)$ compile time).

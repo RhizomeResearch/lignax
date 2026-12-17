@@ -14,6 +14,7 @@ import pytest
 from tests.conftest import assert_aux_data_allowed
 
 from lignax import (
+    AbsMax,
     Block,
     Channel,
     Encoding,
@@ -73,8 +74,8 @@ def _reference_ist_daslab_gptq(
     actorder: bool = False,
     dynamic_groups: bool = False,
     block_size: int = 16,
-) -> np.ndarray:
-    """Standalone right-looking IST-DASLab/gptq reference returning float32 dequantized weights."""
+) -> tuple[np.ndarray, float]:
+    """Right-looking GPTQ with Lignax's dead-column and damping conventions."""
     w = np.array(w_np, dtype=np.float64, copy=True)
     h = 0.5 * (np.array(h_np, dtype=np.float64) + np.array(h_np, dtype=np.float64).T)
     d_out, d_in = w.shape
@@ -82,33 +83,27 @@ def _reference_ist_daslab_gptq(
     fmt = enc.format
     gran = enc.scales[0].granularity
 
-    # Precompute frozen scales in original column order unless dynamic_groups=True
-    if not dynamic_groups:
-        cal = calibrate.estimate_scales(jnp.asarray(w_np, dtype=jnp.float32), spec)
-        s_full = np.broadcast_to(
-            np.asarray(
-                cal.scale.astype(jnp.float32)
-                if not isinstance(gran, Block)
-                else jnp.repeat(cal.scale.astype(jnp.float32), gran.size, axis=1)
-            ),
-            (d_out, d_in),
-        ).copy()
-        zp_full = (
-            np.zeros((d_out, d_in), dtype=np.float64)
-            if cal.zero_point is None
-            else np.broadcast_to(
-                np.asarray(
-                    fmt.decode(cal.zero_point)
-                    if not isinstance(gran, Block)
-                    else jnp.repeat(fmt.decode(cal.zero_point), gran.size, axis=1)
-                ),
-                (d_out, d_in),
-            ).copy()
+    def fit_grid(group: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        axes = (0, -1) if isinstance(gran, Block) and gran.reduce_axes else (-1,)
+        if enc.scales[0].symmetric:
+            raw = np.abs(group).max(axis=axes, keepdims=True) / fmt.qmax
+        else:
+            lo = np.minimum(group.min(axis=axes, keepdims=True), 0.0)
+            hi = np.maximum(group.max(axis=axes, keepdims=True), 0.0)
+            raw = (hi - lo) / (fmt.qmax - fmt.qmin)
+        scale = np.where(raw == 0, 1.0, np.maximum(raw, spec.eps))
+        zero = (
+            np.zeros_like(scale)
+            if enc.scales[0].symmetric
+            else np.clip(np.rint(fmt.qmin - lo / scale), fmt.qmin, fmt.qmax)
         )
-    else:
-        assert isinstance(gran, Block) and gran.axis == -1
-        s_full = np.ones((d_out, d_in), dtype=np.float64)
-        zp_full = np.zeros((d_out, d_in), dtype=np.float64)
+        return scale, zero
+
+    grp_size = gran.size if isinstance(gran, Block) else d_in
+    s_full, zp_full = (
+        np.repeat(a[..., 0], grp_size, axis=1)
+        for a in fit_grid(w.reshape(d_out, -1, grp_size))
+    )
 
     dead = np.diag(h) <= 0.0
     if actorder:
@@ -135,12 +130,9 @@ def _reference_ist_daslab_gptq(
 
     # IST-DASLab/gptq inverse Hessian Cholesky: U = cholesky(H^{-1}, upper=True)
     h_inv = np.linalg.inv(h_damped)
-    # Upper-triangular Cholesky of h_inv via reversed lower Cholesky: L_rev L_rev^T = P H^{-1} P -> U^T U = H^{-1}?
-    # Wait: IST-DASLab computes Hinv = cholesky(inv(H_damped))^T (upper triangular such that Hinv @ Hinv.T = H^{-1})!
     u_ref = np.linalg.cholesky(h_inv).T
 
     q_deq = np.zeros_like(w)
-    grp_size = gran.size if isinstance(gran, Block) else d_in
 
     for i1 in range(0, d_in, block_size):
         i2 = min(i1 + block_size, d_in)
@@ -153,28 +145,16 @@ def _reference_ist_daslab_gptq(
         for i in range(count):
             col = i1 + i
             if dynamic_groups and (col % grp_size == 0):
-                g_slice = jnp.asarray(w1[:, i : i + grp_size], dtype=jnp.float32)
-                g_cal = calibrate.estimate_scales(g_slice, spec)
-                s_g = np.asarray(g_cal.scale.astype(jnp.float32))
-                zp_g = (
-                    np.zeros_like(s_g)
-                    if g_cal.zero_point is None
-                    else np.asarray(fmt.decode(g_cal.zero_point))
-                )
+                s_g, zp_g = fit_grid(w1[:, i : i + grp_size])
                 s_p[:, col : col + grp_size] = s_g
                 zp_p[:, col : col + grp_size] = zp_g
 
             w_col = w1[:, i]
             s_col = s_p[:, col]
             zp_col = zp_p[:, col]
-            v_col = jnp.asarray(w_col / s_col, dtype=jnp.float32)
-            if enc.scales[0].symmetric:
-                q_scaled = np.asarray(fmt.quantize_elements(v_col, "nearest", None))
-                w_hat = q_scaled * s_col
-            else:
-                q_int = np.clip(np.rint(w_col / s_col) + zp_col, fmt.qmin, fmt.qmax)
-                w_hat = (q_int - zp_col) * s_col
-
+            round_fn = np.floor if spec.rounding == "floor" else np.rint
+            q_int = np.clip(round_fn(w_col / s_col) + zp_col, fmt.qmin, fmt.qmax)
+            w_hat = (q_int - zp_col) * s_col
             q1[:, i] = w_hat
             err_col = (w_col - w_hat) / hinv1[i, i]
             err1[:, i] = err_col
@@ -185,7 +165,9 @@ def _reference_ist_daslab_gptq(
         if i2 < d_in:
             w[:, i2:] -= err1 @ u_ref[i1:i2, i2:]
 
-    return q_deq[:, inv_perm].astype(np.float32)
+    delta = w_np[:, perm] - q_deq
+    loss = np.sum((delta @ h_damped) * delta)
+    return q_deq[:, inv_perm].astype(np.float32), float(loss)
 
 
 @dataclass(frozen=True)
@@ -268,6 +250,8 @@ class TestInputStatsAndCholesky:
         assert int(s_nan.nonfinite_count_lo) == 1
         with pytest.raises(ValueError, match="non-finite"):
             s_nan.hessian()
+        status = jax.jit(factor_hessian)(s_nan).status
+        assert bool(status.nonfinite_input) and not bool(status.converged)
 
         # Empty batch identity
         s_empty = InputStats.observe(jnp.zeros((0, 4), dtype=jnp.float32))
@@ -296,9 +280,10 @@ class TestInputStatsAndCholesky:
         assert not bool(status.nonfinite_input)
         assert l_mat.shape == (12, 12)
 
-        # Verify single reversed-Cholesky mathematical identity: U @ U^T == P (H_damped)^{-1} P^T
+        assert factor_hessian(stats).root is None
+        # Reverse Cholesky must yield U.T @ U = inv(P @ H_damped @ P.T).
         for act in (False, True):
-            hf = factor_hessian(stats, percdamp=0.02, actorder=act)
+            hf = factor_hessian(stats, percdamp=0.02, actorder=act, keep_root=True)
             assert isinstance(hf, HessianFactor)
             assert bool(hf.status.converged)
             assert int(hf.status.dead_columns) == 2
@@ -309,6 +294,8 @@ class TestInputStatsAndCholesky:
 
             p_np = np.asarray(hf.perm)
             inv_p_np = np.asarray(hf.inv_perm)
+            expected = np.argsort(-np.diag(h), kind="stable") if act else np.arange(12)
+            np.testing.assert_array_equal(p_np, expected)
             np.testing.assert_array_equal(p_np[inv_p_np], np.arange(12))
 
             h_p = np.asarray(h, dtype=np.float64)[np.ix_(p_np, p_np)]
@@ -319,16 +306,17 @@ class TestInputStatsAndCholesky:
             )
             lam = float(hf.status.effective_damping)
             h_damped = h_dec + np.diag(np.where(act_p, lam, 0.0))
-            # In IST-DASLab / Design 02, U^T U = H_damped^{-1} (unique upper-triangular inverse Cholesky factor):
+            root = np.asarray(hf.root, dtype=np.float64)
+            np.testing.assert_allclose(root @ root.T, h_damped, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(u_np @ root, np.eye(12), atol=1e-5)
             np.testing.assert_allclose(
                 u_np.T @ u_np, np.linalg.inv(h_damped), rtol=1e-4, atol=1e-4
             )
 
-        # Zero sort ops in lowered HLO when actorder=False
         hlo_no_act = (
             jax.jit(lambda m: factor_hessian(m, actorder=False)).lower(h).as_text()
         )
-        assert "sort(" not in hlo_no_act
+        assert "stablehlo.sort" not in hlo_no_act
 
         # Adaptive damping heals indefinite matrix (tiny negative eigenvalue)
         h_indef = jnp.eye(6, dtype=jnp.float32).at[0, 1].set(1.05).at[1, 0].set(1.05)
@@ -343,6 +331,20 @@ class TestInputStatsAndCholesky:
         _, st_dead = damped_cholesky(jnp.zeros((4, 4), dtype=jnp.float32))
         assert bool(st_dead.converged) and int(st_dead.dead_columns) == 4
 
+        # A minimum-normal diagonal remains active when its half is subnormal.
+        h_min = jnp.eye(4, dtype=jnp.float32) * jnp.finfo(jnp.float32).tiny
+        _, st_min = jax.jit(damped_cholesky)(h_min)
+        assert bool(st_min.converged) and int(st_min.dead_columns) == 0
+
+        h_large = jnp.eye(4, dtype=jnp.float32) * jnp.float32(2**127)
+        lower, st_large = jax.jit(damped_cholesky)(h_large)
+        assert bool(st_large.converged)
+        np.testing.assert_allclose(
+            np.asarray(lower, dtype=np.float64) ** 2,
+            np.eye(4) * float(2**127) * 1.01,
+            rtol=2e-6,
+        )
+
         # Non-finite Hessian short-circuits cleanly on device
         _, st_nf = damped_cholesky(jnp.eye(4, dtype=jnp.float32).at[0, 0].set(jnp.nan))
         assert not bool(st_nf.converged) and bool(st_nf.nonfinite_input)
@@ -350,11 +352,42 @@ class TestInputStatsAndCholesky:
         # Invalid percdamp / perm rejections
         with pytest.raises(ValueError, match="percdamp"):
             damped_cholesky(h, percdamp=0.0)
+        wide = np.arange(12, dtype=np.uint64)
+        wide[0] = 2**32
         with pytest.raises(ValueError, match="bijection"):
-            factor_hessian(h, perm=jnp.zeros((12,), dtype=jnp.int32))
+            factor_hessian(h, perm=wide)
 
 
 class TestGPTQAndConvAndSharding:
+    def test_identity_order_respects_element_and_scale_rounding(self) -> None:
+        # A stable activation sort of equal diagonal entries returns identity.
+        h = jnp.eye(32, dtype=jnp.float32)
+        factor = jax.jit(lambda h: factor_hessian(h, actorder=True))(h)
+        w = jnp.tile(jnp.array([7.0, 1.9, -1.2, 0.0]), (3, 8))
+        floor = replace(presets.w4_per_channel, rounding="floor")
+        q = gptq(w, factor, floor)
+        assert isinstance(q, QArray)
+        np.testing.assert_array_equal(q.dequantize(), np.floor(w))
+
+        # With amax = 7 and FP4 max = 6, E8M0 ceil gives scale 2, floor gives 1.
+        mx = replace(presets.mxfp4, range=AbsMax("ceil"))
+        for dynamic in (False, True):
+            # The Cholesky branches and GPTQ scan carry must agree even if
+            # JAX would promote integer reductions to 64 bits.
+            with jax.enable_x64(True):
+                result = gptq(w, h, mx, dynamic_groups=dynamic, return_info=True)
+            assert isinstance(result, tuple)
+            q, info = result
+            assert (
+                info.dead_columns.dtype
+                == info.nonfinite_output_count.dtype
+                == jnp.int32
+            )
+            np.testing.assert_array_equal(q.scale.astype(jnp.float32), 2.0)
+            np.testing.assert_allclose(
+                info.hessian_loss_after, info.rtn_hessian_loss, rtol=1e-6
+            )
+
     def test_gptq_ist_daslab_parity_all_encodings_and_hlo_no_sort(self) -> None:
         rng = jax.random.key(77)
         x = jax.random.normal(rng, (128, 32), dtype=jnp.float32) @ jax.random.normal(
@@ -383,7 +416,7 @@ class TestGPTQAndConvAndSharding:
             spec_minmax,
         )
 
-        # 1. Exact 1-to-1 IST-DASLab numerical parity across frozen & dynamic_groups modes
+        # Compare left-looking updates with the right-looking GPTQ recurrence.
         for sp, act, dyn in (
             (presets.w4_per_channel, False, False),
             (presets.w4_per_channel, True, False),
@@ -414,7 +447,7 @@ class TestGPTQAndConvAndSharding:
             # GPTQ lowers damped Hessian reconstruction loss below RTN
             assert float(diag.hessian_loss_after) < float(diag.rtn_hessian_loss)
 
-            ref_deq = _reference_ist_daslab_gptq(
+            ref_deq, ref_loss = _reference_ist_daslab_gptq(
                 w_np,
                 h_np,
                 sp,
@@ -426,7 +459,9 @@ class TestGPTQAndConvAndSharding:
             np.testing.assert_allclose(
                 np.asarray(qa.dequantize(jnp.float32)), ref_deq, atol=1e-4, rtol=1e-4
             )
-            # Dead column 5 was NOT zeroed!
+            np.testing.assert_allclose(
+                float(diag.hessian_loss_after), ref_loss, rtol=5e-5
+            )
             assert float(jnp.max(jnp.abs(qa.dequantize(jnp.float32)[:, 5]))) > 0.0
 
         # 2. NF4, MXFP4 (including all-zero row -> E8M0 code 0x00), NVFP4 1D, and NVFP4 2D (Block2D)
@@ -453,14 +488,13 @@ class TestGPTQAndConvAndSharding:
             assert bool(jnp.all(jnp.isfinite(qa_64.dequantize(jnp.float32))))
             assert float(d_64.hessian_loss_after) <= float(d_64.rtn_hessian_loss) + 1e-4
 
-        # 3. Verify lowered HLO of actorder=False NF4 and INT4 GPTQ emits ZERO sort ops
         for sp_hlo in (presets.nf4, presets.w4_per_channel):
             hlo_txt = (
                 jax.jit(lambda mw, mhf, s=sp_hlo: gptq(mw, mhf, s, block_size=32))
                 .lower(w_64, hf_64)
                 .as_text()
             )
-            assert "sort(" not in hlo_txt
+            assert "stablehlo.sort" not in hlo_txt
 
         # 4. Pre-encode nonfinite_output_count catches NaN in W before Format.encode turns NaN -> 0
         w_bad = w.at[2, 7].set(jnp.nan)
@@ -491,6 +525,39 @@ class TestGPTQAndConvAndSharding:
             )
         with pytest.raises(ValueError, match="divisible by Block.size"):
             gptq(w, stats, spec_blk_sym, dynamic_groups=True, block_size=4)
+
+    @pytest.mark.parametrize("symmetric", [True, False])
+    def test_dynamic_groups_share_one_grid_across_rows(self, symmetric: bool) -> None:
+        spec = QSpec(
+            Encoding(
+                formats.get("int4_narrow" if symmetric else "uint4"),
+                (ScaleLevel(Block(-1, 4, reduce_axes=(-2,)), "float32", symmetric),),
+            ),
+            absmax if symmetric else spec_minmax,
+        )
+        # The second scan block contains one real group and one padding group.
+        rng = np.random.default_rng(42)
+        w = rng.standard_normal((3, 12), dtype=np.float32)
+        x = rng.standard_normal((48, 12), dtype=np.float32)
+        h = x.T @ x
+        q, info = gptq(
+            jnp.asarray(w),
+            jnp.asarray(h),
+            spec,
+            block_size=8,
+            dynamic_groups=True,
+            return_info=True,
+        )
+        assert q.scale.shape == (1, 3)
+        if symmetric:
+            assert q.zero_point is None
+        else:
+            assert q.zero_point.shape == (1, 3)
+        expected, loss = _reference_ist_daslab_gptq(
+            w, h, spec, block_size=8, dynamic_groups=True
+        )
+        np.testing.assert_allclose(q.dequantize(jnp.float32), expected, atol=1e-6)
+        np.testing.assert_allclose(info.hessian_loss_after, loss, rtol=5e-6)
 
     @pytest.mark.parametrize("dynamic_groups", [False, True])
     @pytest.mark.parametrize(
@@ -570,8 +637,10 @@ class TestGPTQAndConvAndSharding:
         )
         assert isinstance(q_conv_ext, QArray) and q_conv_ext.scale.shape == (8, 1, 1, 1)
 
-        # HWIO (out_axis=-1)
-        w_hwio = jnp.moveaxis(w_conv, 0, -1)
+        # HWIO contracts in (height, width, input channel) order.
+        w_hwio = w_conv.transpose(2, 3, 1, 0)
+        patches = x_patches.reshape(64, 4, 3, 3).transpose(0, 2, 3, 1)
+        stats_hwio = InputStats.observe(patches.reshape(64, 36))
         spec_hwio = QSpec(
             Encoding(
                 formats.get("int4_narrow"),
@@ -579,8 +648,20 @@ class TestGPTQAndConvAndSharding:
             ),
             absmax,
         )
-        q_hwio = gptq_conv(w_hwio, stats_conv, spec_hwio, out_axis=-1, block_size=12)
-        assert isinstance(q_hwio, QArray) and q_hwio.logical_shape == (4, 3, 3, 8)
+        q_hwio = gptq_conv(w_hwio, stats_hwio, spec_hwio, out_axis=-1, block_size=12)
+        expected = gptq(
+            w_hwio.reshape(36, 8).T, stats_hwio, QSpec(enc_2d, absmax), block_size=12
+        )
+        assert q_hwio.scale.shape == (1, 1, 1, 8)
+        np.testing.assert_array_equal(
+            q_hwio.dequantize(), expected.dequantize().T.reshape(3, 3, 4, 8)
+        )
+
+        # A square matrix fits either orientation even when the grids differ.
+        column = Encoding(formats.get("int4_narrow"), (ScaleLevel(Channel((-2,))),))
+        wrong = gptq(jnp.ones((4, 4)), jnp.eye(4), column)
+        with pytest.raises(ValueError, match="Folded QArray encoding"):
+            unfold_qarray_nd(wrong, (4, 1, 2, 2), spec_conv.encoding)
 
         # Rejections: Block2D and non-divisible / non-trailing Block
         with pytest.raises(ValueError, match="Block2D"):
@@ -590,9 +671,88 @@ class TestGPTQAndConvAndSharding:
         with pytest.raises(ValueError, match="Block"):
             fold_weight_2d(w_conv, presets.nvfp4.encoding)
 
+    @pytest.mark.skipif(jax.device_count() < 2, reason="Requires two row shards")
+    def test_row_sharded_gptq_counts_nonfinite_entries_after_the_scan(self):
+        from jax.sharding import Mesh, NamedSharding
+        from jax.sharding import PartitionSpec as P
+
+        mesh = Mesh(np.array(jax.devices()[:2]), ("rows",))
+        # One bad element per shard in the last real column of a padded block.
+        w = jnp.ones((8, 12)).at[::4, -1].set(jnp.nan)
+        rows = jax.device_put(w, NamedSharding(mesh, P("rows", None)))
+        h = jax.device_put(jnp.eye(12), NamedSharding(mesh, P()))
+
+        def fit(weight, hessian):
+            return gptq(
+                weight, hessian, presets.w4_per_channel, block_size=8, return_info=True
+            )
+
+        compiled = jax.jit(fit).lower(rows, h).compile()
+        _, info = compiled(rows, h)
+        assert int(info.nonfinite_output_count) == 2
+        assert not any(
+            "all-reduce" in line and "while/body" in line
+            for line in compiled.as_text().splitlines()
+        )
+
+    @pytest.mark.skipif(jax.device_count() < 4, reason="Requires a 2D mesh")
+    @pytest.mark.parametrize(
+        "axis_type", [jax.sharding.AxisType.Auto, jax.sharding.AxisType.Explicit]
+    )
+    def test_row_solvers_restore_two_axis_layouts(self, axis_type) -> None:
+        from jax.sharding import Mesh, NamedSharding
+        from jax.sharding import PartitionSpec as P
+
+        mesh = Mesh(
+            np.asarray(jax.devices()[:4]).reshape(2, 2),
+            ("rows", "cols"),
+            axis_types=(axis_type, axis_type),
+        )
+        w = jax.random.normal(jax.random.key(42), (16, 32))
+        h = InputStats.observe(
+            jax.random.normal(jax.random.key(43), (48, 32))
+        ).hessian()
+        spec = Encoding(
+            formats.get("uint4"),
+            (ScaleLevel(Block(-1, 4, reduce_axes=(-2,)), symmetric=False),),
+        )
+
+        def fit(weight, hessian):
+            return gptq(
+                weight,
+                hessian,
+                spec,
+                block_size=8,
+                dynamic_groups=True,
+                return_info=True,
+            )
+
+        reference, expected = fit(w, h)
+        projected = magr(w, h, num_iters=3)
+        with jax.set_mesh(mesh):
+            weights = jax.device_put(w, NamedSharding(mesh, P("rows", "cols")))
+            stats = jax.device_put(h, NamedSharding(mesh, P()))
+            q, info = fit(weights, stats)
+            assert q.values.sharding.spec == P("rows", "cols")
+            assert (
+                q.scale.sharding.spec == q.zero_point.sharding.spec == P(None, "cols")
+            )
+            np.testing.assert_array_equal(q.values, reference.values)
+            np.testing.assert_array_equal(q.zero_point, reference.zero_point)
+            np.testing.assert_allclose(q.scale, reference.scale, rtol=3e-6)
+            np.testing.assert_allclose(
+                info.rtn_hessian_loss, expected.rtn_hessian_loss, rtol=5e-6
+            )
+            np.testing.assert_allclose(
+                info.hessian_loss_after, expected.hessian_loss_after, rtol=5e-6
+            )
+            result = magr(weights, stats, num_iters=3)
+            assert result.sharding.spec == P("rows", "cols")
+            np.testing.assert_allclose(result, projected, atol=2e-6, rtol=1e-5)
+
     @pytest.mark.skipif(
         jax.device_count() < 4,
-        reason="Requires 4 CPU devices for GSPMD TP sharding test",
+        reason="Requires 4 devices for GSPMD TP sharding test",
     )
     def test_gspmd_tp_and_2d_fsdp_tp_sharding_parity(self) -> None:
         from jax.sharding import Mesh, NamedSharding
@@ -736,12 +896,24 @@ class TestGPTQAndConvAndSharding:
         assert "all-to-all" not in row_hlo
         assert "collective-permute" not in row_hlo
         ar_lines = [ln for ln in row_hlo.splitlines() if "all-reduce(" in ln]
-        assert ar_lines and all(
+        assert len(ar_lines) == 2 and all(
             "pred[]" in ln and "f32[" not in ln and "bf16[" not in ln for ln in ar_lines
         )
 
 
 class TestSoftRoundingGPTAQAndQuantizePlan:
+    def test_adaround_fraction_and_gradient_match_rectified_sigmoid(self) -> None:
+        # Nagel et al. (2020), Eq. 23, sampled on both sides of each clamp.
+        x = np.array([-12, -2.5, -2, 0, 2, 2.5, 12], dtype=np.float64)
+        p = 1 / (1 + np.exp(-x))
+        h = np.clip(1.2 * p - 0.1, 0, 1)
+        dh = np.where((h > 0) & (h < 1), 1.2 * p * (1 - p), 0)
+        actual = jax.jit(ptq.rectified_sigmoid)(jnp.array(x, jnp.bfloat16))
+        assert actual.dtype == jnp.float32
+        np.testing.assert_allclose(actual, h, atol=1e-7)
+        grad = jax.grad(lambda v: jnp.sum(ptq.rectified_sigmoid(v)))
+        np.testing.assert_allclose(grad(jnp.array(x, jnp.float32)), dh, atol=1e-7)
+
     def test_grid_brackets_soft_round_zero_nan_vjp_and_custom_format(self) -> None:
         # Include exact grid points, interior points, and negative/positive saturated outliers!
         x = jnp.array(
@@ -1154,7 +1326,7 @@ class TestSoftRoundingGPTAQAndQuantizePlan:
         with pytest.raises(ValueError, match="at least one InputStats"):
             InputStats.merge_host([])
         with pytest.raises(TypeError, match="Expected InputStats"):
-            InputStats.merge_host(["bad"])  # ty: ignore[list-item]
+            InputStats.merge_host(["bad"])  # ty: ignore[invalid-argument-type]
         with pytest.raises(ValueError, match="mismatched shapes"):
             InputStats.merge_host([st, InputStats.observe(jnp.ones((2, 4)))])
         with pytest.raises(ValueError, match="square 2D"):
@@ -1509,6 +1681,22 @@ class TestSoftRoundingGPTAQAndQuantizePlan:
                 np.asarray(out_bad), np.asarray(w_narrow.astype(jnp.float32))
             )
 
+    def test_magr_respects_changes_of_units_in_the_row_objective(self) -> None:
+        w = np.array([[1.0, 0.2, 0.3]])
+        h = 0.25 * np.eye(3) + 0.75
+        # The first coordinate stays the unique positive maximum, so the
+        # optimum solves (W - W0) (H + ridge I) = -alpha * e_1.
+        expected = w - np.linalg.solve(h + 0.1 * np.eye(3), [0.1, 0, 0])
+        assert expected[0, 0] > np.max(np.abs(expected[0, 1:]))
+        for scale in (2.0**-120, 1.0, 2.0**64, 2.0**124):
+            actual = magr(
+                jnp.array(w, jnp.float32),
+                jnp.array(h * scale, jnp.float32),
+                alpha=0.1 * scale,
+                ridge=0.1 * scale,
+            )
+            np.testing.assert_allclose(actual, expected, rtol=2e-6)
+
     def test_magr_kkt_optimality_nullspace_stability_composition_and_fallbacks(
         self,
     ) -> None:
@@ -1592,7 +1780,7 @@ class TestSoftRoundingGPTAQAndQuantizePlan:
             num_iters=5,
             ridge=0.0,
         )
-        assert bool(jnp.all(jnp.isfinite(w_zero_h)))
+        np.testing.assert_array_equal(w_zero_h, jnp.zeros_like(w0))
 
         # Sub-ULP proximal step accumulation at default alpha=1e-4 under ill-conditioned Hessian
         # (tau = eta * alpha = 9.5e-8 < 0.5 * ulp(2.5)) and exact L1 radius on tied bfloat16 maxima
@@ -1612,6 +1800,19 @@ class TestSoftRoundingGPTAQAndQuantizePlan:
         collapse_t, proj_t = ptq._moreau_l1_ball_rows(z_tied, jnp.float32(2.0e-7))
         assert not bool(collapse_t[0])
         assert float(jnp.sum(jnp.abs(proj_t))) == pytest.approx(2.0e-7, rel=1e-5)
+
+        # Duchi et al. (2008), sorted support in double precision. Include
+        # dense projections and points already inside the L1 ball.
+        z = np.asarray(w0, dtype=np.float64)
+        ordered = np.sort(np.abs(z), axis=1)[:, ::-1]
+        for tau in (1e-5, 1.0, 7.0, 32.0):
+            excess = (ordered.cumsum(axis=1) - tau) / np.arange(1, z.shape[1] + 1)
+            support = (ordered > excess).sum(axis=1) - 1
+            cutoff = np.maximum(excess[np.arange(len(z)), support], 0)
+            expected = np.sign(z) * np.maximum(np.abs(z) - cutoff[:, None], 0.0)
+            collapse, projected = ptq._moreau_l1_ball_rows(w0, jnp.float32(tau))
+            np.testing.assert_array_equal(collapse, np.abs(z).sum(axis=1) <= tau)
+            np.testing.assert_allclose(projected, expected, rtol=2e-6, atol=1e-6)
 
         # Dtype preservation standalone (bfloat16, float16) and float32 composition after asymmetric_weight_target
         for dt in (jnp.bfloat16, jnp.float16, jnp.float32):

@@ -37,10 +37,9 @@ from lignax.rounding import (
     GradientEstimator,
     _grad_scale,
     _hard_clip,
-    _ste_box_bound,
     _ste_decoupled,
-    _ste_lower_bound,
     _stochastic_bits_u32,
+    inward_clip,
     round_to,
     ste_clipped,
     ste_identity,
@@ -198,10 +197,15 @@ class TestOnnxParityAndLayer1Equivalence:
         fmt = formats.get(fmt_name)
         rng = np.random.default_rng(0)
         # Include exact half-integer ties for odd and even zero points
-        scale_np = np.array([[0.25], [0.5], [0.125], [0.3]], dtype=np.float32)
+        # A rounded reciprocal moves some of the quotients by one ULP
+        # across a threshold. Cover both ordinary and extreme exponents.
+        scale_np = np.array(
+            [0.25, 0.5, 0.125, 0.3, 1 / 7, 1 / 127, 0.3 * 2.0**-100, 0.3 * 2.0**104],
+            dtype=np.float32,
+        )[:, None]
         ties = np.arange(-12, 13, dtype=np.float32) * 0.5
-        base = np.broadcast_to(ties[None, :8], (4, 8)) * scale_np
-        noise = rng.normal(0.0, 2.0, size=(4, 8)).astype(np.float32)
+        base = ties * scale_np
+        noise = rng.normal(0.0, 2.0, size=(len(scale_np), 8)).astype(np.float32)
         x_np = np.concatenate([base, noise], axis=-1)
 
         symmetric = fmt.name.startswith("int") and fmt.name != "int2"
@@ -212,9 +216,9 @@ class TestOnnxParityAndLayer1Equivalence:
         else:
             # Use odd and even integer zero points
             if fmt.qmin == 0.0:
-                zp_np = np.array([[1], [2], [3], [0]], dtype=np.float32)
+                zp_np = np.array([1, 2, 3, 0] * 2, dtype=np.float32)[:, None]
             else:
-                zp_np = np.array([[-1], [0], [1], [-2]], dtype=np.float32)
+                zp_np = np.array([-1, 0, 1, -2] * 2, dtype=np.float32)[:, None]
             enc = Encoding(fmt, (ScaleLevel(per_channel_linear(), "float32", False),))
             spec = QSpec(enc, fixed)
 
@@ -380,6 +384,12 @@ class TestOnnxParityAndLayer1Equivalence:
             np.asarray(s_tiny), np.full((4, 1), 1e-7, dtype=np.float32)
         )
 
+        # Dividing a nonzero normal by the integer span may flush to zero.
+        smallest = jnp.full((4, 8), jnp.finfo(jnp.float32).tiny)
+        for spec in (presets.w8_per_channel, spec_asym):
+            _, s, _, _ = quantize_raw(smallest, spec)
+            np.testing.assert_array_equal(s, np.float32(spec.eps))
+
         # Overflow-safe minmax on huge finite values (-2e38, +2e38): r_max - r_min would overflow float32!
         x_huge = jnp.array([-2e38, 2e38], dtype=jnp.float32)
         spec_mm = QSpec(
@@ -388,6 +398,128 @@ class TestOnnxParityAndLayer1Equivalence:
         )
         _, s_huge, _, _ = quantize_raw(x_huge, spec_mm)
         assert bool(jnp.all(jnp.isfinite(s_huge)))
+
+    def test_nvfp4_block_scales_round_once_at_e4m3_boundaries(self) -> None:
+        # Exercise every positive E4M3 bin boundary and one float on each side.
+        fmt = jnp.dtype("float8_e4m3fn")
+        levels = np.arange(1, 127, dtype=np.uint8).view(fmt).astype(np.float32)
+        global_peak = np.array([0.001, 2.84375, 1e38], np.float32)[:, None]
+        outer = global_peak / (448 * 6)
+        denom = 6 * outer
+        mid = ((levels[1:] + levels[:-1]) / 2) * denom
+        peaks = np.column_stack(
+            (np.nextafter(mid, 0), mid, np.nextafter(mid, np.inf), global_peak)
+        )
+        expected = (peaks / denom).astype(fmt).astype(np.float32)
+        enc = presets.nvfp4.encoding
+
+        @jax.jit
+        @jax.vmap
+        def block_scales(block_max):
+            dynamic, _, _ = estimate_absmax(
+                jnp.broadcast_to(block_max[:, None], (block_max.size, 16)), enc, 1e-7
+            )
+            calibrated, *_ = scales_from_range(-block_max, block_max, enc)
+            return dynamic[:, 0].astype(jnp.float32), calibrated.astype(jnp.float32)
+
+        for result in block_scales(jnp.asarray(peaks)):
+            np.testing.assert_array_equal(result, expected)
+
+    def test_nvfp4_two_level_halfways_and_neighbours_round_to_even(self) -> None:
+        # All products are exact in FP32. Multiplication by a rounded
+        # reciprocal can put a tie or a neighbouring value on the wrong side.
+        fmt = "float8_e4m3fn"
+        inner = jnp.asarray([0.15625, 1.75, 4.5, 144, 448], dtype=fmt)
+        outer = jnp.asarray([[27 / 8192]], jnp.float32)
+        levels = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
+        mid = (levels[1:] + levels[:-1]) / 2
+        ties = np.r_[mid, 6, -mid, -6].astype(np.float32)
+        scale = np.asarray(inner, np.float32)[:, None] * np.asarray(outer)
+        x = ties * scale
+        x = np.concatenate((np.nextafter(x, -np.inf), x, np.nextafter(x, np.inf)))
+        scale = np.tile(scale, (3, 1))
+        spec = QSpec(presets.nvfp4.encoding, fixed)
+
+        @jax.jit
+        def encode(values, s, g):
+            codes, *_ = quantize_raw(values, spec, scale=s, global_scale=g)
+            return codes.astype(jnp.float32), fake_quant(
+                values, spec, scale=s, global_scale=g
+            )
+
+        codes, decoded = encode(jnp.asarray(x), jnp.tile(inner[:, None], (3, 1)), outer)
+        # Compare with exact scaled boundaries. A tie picks the even index.
+        boundaries = scale[:, :, None] * mid
+        magnitudes = np.abs(x[:, :, None])
+        above = (magnitudes > boundaries) | (
+            (magnitudes == boundaries) & (np.arange(mid.size) % 2 == 1)
+        )
+        expected = np.copysign(levels[above.sum(axis=-1)], x)
+        np.testing.assert_array_equal(codes, expected)
+        np.testing.assert_array_equal(decoded, expected * scale)
+
+    def test_dynamic_scales_propagate_isolated_nonfinite_inputs_in_jit(self) -> None:
+        # Isolated NaNs in different lanes can disappear in a vectorized max.
+        x = np.ones((128, 128), np.float32)
+        idx = np.arange(0, 128, 2)
+        x[idx, idx] = np.resize([np.nan, np.inf, -np.inf], len(idx))
+        bad = ~np.isfinite(x)
+        asymmetric = QSpec(
+            Encoding(formats.get("int8"), (ScaleLevel(per_token(), "float32", False),)),
+            minmax,
+        )
+        for spec, width in (
+            (presets.a8_dynamic_per_token, 128),
+            (asymmetric, 128),
+            (presets.mxfp4, 32),
+            (presets.mxfp8, 32),
+            (presets.nvfp4, x.size),
+        ):
+
+            @jax.jit
+            def observe(values, spec=spec):
+                _, scale, _, _ = quantize_raw(values, spec)
+                return scale.astype(jnp.float32), fake_quant(values, spec)
+
+            scales, decoded = observe(jnp.asarray(x))
+            invalid = bad.reshape(-1, width).any(axis=1)
+            np.testing.assert_array_equal(
+                jnp.isnan(decoded), np.repeat(invalid, width).reshape(x.shape)
+            )
+            np.testing.assert_array_equal(
+                jnp.isnan(scales),
+                np.broadcast_to(invalid, (scales.size,)).reshape(scales.shape),
+            )
+
+    def test_finite_e5m2_overflow_saturates_with_clipped_gradients(self) -> None:
+        # The largest input overflows even the initial 2^64 multiply for
+        # the smallest E8M0 scale. Actual infinities retain E5M2's semantics.
+        x = jnp.array([1e33, -1e15, jnp.inf, -jnp.inf], jnp.float32)
+        fmt = formats.get("fp8_e5m2")
+        fp32 = jnp.array([1e-7], jnp.float32)
+        mx = jax.lax.bitcast_convert_type(jnp.uint8([0]), jnp.float8_e8m0fnu)
+
+        for scale, unit in ((fp32, 1e-7), (mx, 2.0**-127)):
+            enc = Encoding(fmt, (ScaleLevel(Tensor(), str(scale.dtype)),))
+            spec = QSpec(enc, fixed)
+
+            @jax.jit
+            def evaluate(x, scale, spec=spec):
+                codes, *_ = quantize_raw(x, spec, scale=scale)
+                decoded, pullback = jax.vjp(
+                    lambda v: fake_quant(v, spec, scale=scale), x
+                )
+                return codes.astype(jnp.float32), decoded, pullback(jnp.ones_like(x))[0]
+
+            codes, decoded, dx = evaluate(x, scale)
+            expected = np.array([57344, -57344, np.inf, -np.inf], np.float32)
+            np.testing.assert_array_equal(codes, expected)
+            np.testing.assert_array_equal(decoded, expected * unit)
+            np.testing.assert_array_equal(dx, 0.0)
+
+        fixed_e5 = QSpec(Encoding(fmt, (ScaleLevel(Tensor()),)), fixed)
+        ds = jax.grad(lambda s: fake_quant(x[:1], fixed_e5, scale=s).sum())(fp32)
+        np.testing.assert_array_equal(ds, 57344.0)
 
     def test_nonfinite_propagation_and_validation_errors(self) -> None:
         enc_i8 = Encoding(formats.get("int8"), (ScaleLevel(Tensor(), "float32", True),))
@@ -576,6 +708,15 @@ class TestRoundingAndSTEAutodiff:
         # At v = -7.0 and +7.0: q - v = 0; at v = 0.4: q=0, q - v = -0.4
         np.testing.assert_allclose(np.asarray(ds), -0.4, atol=1e-6)
 
+        # The LSQ slope depends on x / s. It is invariant to a simultaneous
+        # change of units, even if s² cannot be represented in FP32.
+        units = jnp.exp2(jnp.array([-100.0, 0.0, 100.0], dtype=jnp.float32))
+        samples = jnp.array([0.25, 0.875, 12.0], dtype=jnp.float32)
+        scaled_grad = jax.jit(jax.vmap(jax.grad(_f_sym, argnums=(0, 1))))
+        dx_units, ds_units = scaled_grad(units[:, None] * samples, units)
+        np.testing.assert_array_equal(dx_units, np.tile([1, 1, 0], (3, 1)))
+        np.testing.assert_array_equal(ds_units, -0.25 + 0.125 + 7)
+
         # Strictly outside [qmin, qmax] on FloatFormat: dx_hat/dx == 0.0, dx_hat/ds == ±qmax
         fp4 = formats.get("fp4_e2m1fn")
         x_out = jnp.array([-10.0, 10.0], dtype=jnp.float32)
@@ -718,40 +859,6 @@ class TestRoundingAndSTEAutodiff:
             np.array([3.0, 3.0, 3.0]),
         )
 
-        # _ste_lower_bound across grad / vjp / vmap
-        u = jnp.array([-0.5, 0.1, 1.0], dtype=jnp.float32)
-        # g = -1 (pushes upward -> passes at u <= eps)
-        _, vjp_lb = jax.vjp(lambda v: _ste_lower_bound(v, 0.1), u)
-        np.testing.assert_allclose(
-            np.asarray(vjp_lb(jnp.array([-1.0, -1.0, -1.0]))[0]),
-            np.array([-1.0, -1.0, -1.0]),
-        )
-        # g = +1 (pushes downward -> blocked at u <= eps, passes at u > eps)
-        np.testing.assert_allclose(
-            np.asarray(vjp_lb(jnp.array([1.0, 1.0, 1.0]))[0]), np.array([0.0, 0.0, 1.0])
-        )
-        # vmap works
-        vmapped_lb = jax.vmap(jax.grad(lambda v: -_ste_lower_bound(v, 0.1)))(u)
-        np.testing.assert_allclose(np.asarray(vmapped_lb), np.array([-1.0, -1.0, -1.0]))
-
-        # _ste_box_bound across grad / vjp / vmap
-        ub = jnp.array([-0.2, 0.0, 0.5, 1.0, 1.2], dtype=jnp.float32)
-        _, vjp_bb = jax.vjp(lambda v: _ste_box_bound(v, 0.0, 1.0), ub)
-        # g = -1 (upward): passes at <=0 and interior, blocked at >=1
-        np.testing.assert_allclose(
-            np.asarray(vjp_bb(jnp.full((5,), -1.0))[0]),
-            np.array([-1.0, -1.0, -1.0, 0.0, 0.0]),
-        )
-        # g = +1 (downward): blocked at <=0, passes at interior and >=1
-        np.testing.assert_allclose(
-            np.asarray(vjp_bb(jnp.full((5,), 1.0))[0]),
-            np.array([0.0, 0.0, 1.0, 1.0, 1.0]),
-        )
-        vmapped_bb = jax.vmap(jax.grad(lambda v: _ste_box_bound(v, 0.0, 1.0)))(ub)
-        np.testing.assert_allclose(
-            np.asarray(vmapped_bb), np.array([0.0, 0.0, 1.0, 1.0, 1.0])
-        )
-
         # _hard_clip exact boundary derivative
         assert (
             float(jax.grad(lambda v: _hard_clip(v, -1.0, 1.0))(jnp.float32(1.0))) == 1.0
@@ -760,6 +867,25 @@ class TestRoundingAndSTEAutodiff:
             float(jax.grad(lambda v: _hard_clip(v, -1.0, 1.0))(jnp.float32(-1.0)))
             == 1.0
         )
+
+    @pytest.mark.parametrize("upper", [None, 1.0])
+    def test_inward_clip_accepts_only_recovery_gradients_at_bounds(self, upper):
+        x = jnp.array([-0.2, 0.0, 0.5, 1.0, 1.2], jnp.float32)
+
+        def clip(v):
+            return inward_clip(v, 0.0, upper)
+
+        y, pullback = jax.vjp(clip, x)
+        np.testing.assert_array_equal(y, np.clip(np.asarray(x), 0.0, upper))
+        for sign in (-1.0, 1.0):
+            expected = np.full(5, sign)
+            if sign > 0:
+                expected[:2] = 0
+            elif upper is not None:
+                expected[-2:] = 0
+            np.testing.assert_array_equal(pullback(jnp.full_like(x, sign))[0], expected)
+            grad = jax.jit(jax.vmap(jax.grad(lambda v, sign=sign: sign * clip(v))))(x)
+            np.testing.assert_array_equal(grad, expected)
 
 
 class TestMicroscalingAndSpecValidation:
@@ -797,18 +923,40 @@ class TestMicroscalingAndSpecValidation:
                 lo_mx, hi_mx = representable_range(mx_spec.encoding, s_sub)
                 assert bool(jnp.all(hi_mx > 0.0)) and bool(jnp.all(lo_mx < 0.0))
 
-        # +Inf block saturates E8M0 scale to 2^127 (0xFE) without NaN; float32 subnormal clamps to 2^-127
-        x_inf_sub = (
-            jnp.zeros((2, 32), dtype=jnp.float32)
-            .at[0, 0]
-            .set(jnp.inf)
-            .at[1, 0]
-            .set(np.float32(2.0**-130))
+        # MX §6.3 invalidates the block even when the elements have no NaN.
+        peaks = jnp.array([jnp.inf, -jnp.inf, jnp.nan, 2.0**-130, 1.0], jnp.float32)
+        blocks = jnp.zeros((5, 32), jnp.float32).at[:, 0].set(peaks)
+        for spec in (presets.mxfp4, presets.mxfp8):
+
+            def edges(x, spec=spec):
+                _, scale, _, _ = quantize_raw(x, spec)
+                return jax.lax.bitcast_convert_type(scale, jnp.uint8), fake_quant(
+                    x, spec
+                )
+
+            codes, rounded = jax.jit(edges)(blocks)
+            np.testing.assert_array_equal(codes[:4, 0], [255, 255, 255, 0])
+            assert bool(jnp.all(jnp.isnan(rounded[:3])))
+            assert bool(jnp.all(jnp.isfinite(rounded[3:])))
+
+        # 2^126 / 2^127 is exactly representable. Forming a float32
+        # reciprocal first can flush that quotient to zero on either backend.
+        high = jnp.full((1, 32), 2.0**126, jnp.float32)
+        max_scale = jax.lax.bitcast_convert_type(
+            jnp.full((1, 1), 254, jnp.uint8), jnp.float8_e8m0fnu
         )
-        _, s_edge, _, _ = quantize_raw(x_inf_sub, presets.mxfp4)
-        s_edge_u8 = np.asarray(jax.lax.bitcast_convert_type(s_edge, jnp.uint8))
-        assert s_edge_u8[0, 0] == 254  # 2^127
-        assert s_edge_u8[1, 0] == 0  # 2^-127
+
+        def at_scale(values, scale, spec):
+            codes, *_ = quantize_raw(values, spec, scale=scale)
+            return (
+                dequantize(codes, scale, encoding=spec.encoding, out_dtype=jnp.float32),
+                fake_quant(values, spec, scale=scale),
+            )
+
+        for mx in (presets.mxfp4, presets.mxfp8):
+            spec = QSpec(mx.encoding, fixed)
+            for result in jax.jit(at_scale, static_argnums=2)(high, max_scale, spec):
+                np.testing.assert_array_equal(result, high)
 
         # Custom GradientEstimator is invoked (not bypassed) on E8M0 code 0x00 (2^-127)
         s_e8m0_zero = jax.lax.bitcast_convert_type(
@@ -1063,6 +1211,9 @@ class TestMicroscalingAndSpecValidation:
         with pytest.raises(ValueError, match="positive finite float"):
             Learned(grad_scale=-0.5)
         assert Learned(grad_scale=2, zero_init_scale=1).grad_scale == 2.0
+        for invalid in (1e-40, 1e40):
+            with pytest.raises(ValueError, match="normal float32"):
+                QSpec(presets.a8_per_tensor.encoding, AbsMax(), eps=invalid)
 
         # Local function estimator rejected by aux_data; top-level custom estimator valid in QSpec but rejects to_dict
         def _local_dummy_est(
@@ -1335,21 +1486,22 @@ class TestComputeFoundationsPhase1:
 
         # 4-word RBG key and legacy uint32 (2,) / (4,) keys
         rbg_key = jax.random.key(7, impl="rbg")
-        rbg_raw = np.asarray(jax.random.key_data(rbg_key), dtype=np.uint32)
-        rbg_folded = np.bitwise_xor(rbg_raw[:2], rbg_raw[2:])
-        np.testing.assert_array_equal(
-            np.asarray(_stochastic_bits_u32(rbg_key, (3, 4))),
-            _ref_threefry_2x32_12(rbg_folded, (3, 4)),
-        )
+        for child in (rbg_key, *jax.random.split(rbg_key, 2)):
+            words = jax.random.key_data(child)
+            expected = _ref_threefry_2x32_12(np.asarray(words[:2]), (3, 4))
+            for representation in (child, words):
+                np.testing.assert_array_equal(
+                    _stochastic_bits_u32(representation, (3, 4)), expected
+                )
         legacy2 = jnp.asarray(raw_words, dtype=jnp.uint32)
         np.testing.assert_array_equal(
             np.asarray(_stochastic_bits_u32(legacy2, (3, 4))),
             _ref_threefry_2x32_12(raw_words, (3, 4)),
         )
-        legacy4 = jnp.asarray(rbg_raw, dtype=jnp.uint32)
+        legacy4 = jnp.array([2, 1, 4, 9], dtype=jnp.uint32)
         np.testing.assert_array_equal(
             np.asarray(_stochastic_bits_u32(legacy4, (3, 4))),
-            _ref_threefry_2x32_12(rbg_folded, (3, 4)),
+            _ref_threefry_2x32_12(np.array([6, 8], dtype=np.uint32), (3, 4)),
         )
 
         # vmap over batched keys matches elementwise unbatched calls bit-for-bit
@@ -1470,8 +1622,8 @@ class TestComputeFoundationsPhase1:
             assert codes_u8[6] == 127  # nextafter(qmax, 0) -> 2^0
             assert codes_u8[7] == 127  # qmax -> 2^0
             assert codes_u8[8] == 128  # nextafter(qmax, inf) -> 2^1
-            assert codes_u8[9] == 254 and bool(clamped_c[9])  # +Inf -> 0xFE
-            assert codes_u8[10] == 255 and not bool(clamped_c[10])  # NaN -> 0xFF
+            np.testing.assert_array_equal(codes_u8[9:], [255, 255])
+            assert not bool(jnp.any(clamped_c[9:]))
 
         # zero_fallback_scale under floor vs ceil (power-of-two vs non-power-of-two)
         s_f, _, _, _, _ = scales_from_range(

@@ -13,13 +13,11 @@ import jax.tree_util as jtu
 
 from lignax import export_ops, numerics
 from lignax.errors import PartitionedNodeError, _NoDirectOpsMixin, _safe_getattr
-from lignax.formats import IntFormat
 from lignax.rounding import (
     _check_real_floating,
     _grad_scale,
-    _ste_box_bound,
     _ste_decoupled,
-    _ste_lower_bound,
+    inward_clip,
 )
 from lignax.spec import (
     AbsMax,
@@ -142,12 +140,17 @@ class DynamicQuantizer:
         key: Array | None = None,
         out_dtype: DTypeLike | None = None,
     ) -> Array:
-        if export_ops._get_lowering_state().mode == "qdq":
+        mode = export_ops._get_lowering_state().mode
+        if mode == "qdq":
             msg = (
                 "DynamicQuantizer cannot be lowered under lowering_context(mode='qdq'); "
                 "use lowering_context(mode='plain_onnx') or calibrate to a StaticQuantizer"
             )
             raise ValueError(msg)
+        if mode == "plain_onnx":
+            return export_ops._plain_fake_quant(
+                x, self.spec, key=key, out_dtype=out_dtype
+            )
         return numerics.fake_quant(x, self.spec, key=key, out_dtype=out_dtype)
 
     def __repr__(self) -> str:
@@ -409,7 +412,12 @@ class StaticQuantizer:
                 estimator=self.spec.estimator,
             )
 
-        return numerics.fake_quant(
+        fake_quant = (
+            export_ops._plain_fake_quant
+            if mode == "plain_onnx"
+            else numerics.fake_quant
+        )
+        return fake_quant(
             x,
             self.spec,
             scale=self.scale,
@@ -497,6 +505,7 @@ class LearnedQuantizer:
             raise PartitionedNodeError(path, "LearnedQuantizer", tuple(missing))
 
     @classmethod
+    @jax.jit(static_argnames=("cls", "spec"), inline=True)
     def init(cls, spec: QSpec, example: Array) -> LearnedQuantizer:
         """Initialize base_scale s_0, unit raw_scale, and optional normalized raw_zero_point from ``example``."""
         if not isinstance(spec, QSpec) or not isinstance(spec.range, Learned):
@@ -504,63 +513,14 @@ class LearnedQuantizer:
             raise ValueError(msg)
         _check_real_floating(example, name="example")
 
-        enc = spec.encoding
-        fmt = enc.format
-        sym = enc.scales[0].symmetric
-        init_mode = (
-            spec.range.init
-            if spec.range.init is not None
-            else ("absmax" if sym else "minmax")
-        )
-
-        x_f32 = example.astype(jnp.float32)
-        view = compute_blocked_view(enc.scales[0].granularity, x_f32.shape)
-
-        if init_mode == "absmax":
-            amax = numerics._reduce_blocked_absmax(x_f32, view)
-            raw_s = amax / jnp.float32(fmt.qmax)
-            zero_s0 = jnp.float32(spec.range.zero_init_scale / fmt.qmax)
-            s_0 = jnp.where(
-                raw_s == jnp.float32(0.0),
-                zero_s0,
-                jnp.maximum(raw_s, jnp.float32(spec.eps)),
-            )
-            base_scale = jax.lax.stop_gradient(s_0)
-            return cls(
-                base_scale=base_scale,
-                raw_scale=jnp.ones_like(base_scale),
-                raw_zero_point=None,
-                spec=spec,
-            )
-
-        # Asymmetric minmax init
-        r_min, r_max = numerics._reduce_blocked_minmax(x_f32, view)
-
-        qmin = jnp.float32(fmt.qmin)
-        qmax = jnp.float32(fmt.qmax)
-        span = jnp.float32(fmt.qmax - fmt.qmin)
-        raw_s = r_max / span - r_min / span
-        is_zero = raw_s == jnp.float32(0.0)
-        zero_s0 = jnp.float32(spec.range.zero_init_scale / (fmt.qmax - fmt.qmin))
-        s_0 = jnp.where(is_zero, zero_s0, jnp.maximum(raw_s, jnp.float32(spec.eps)))
-
-        is_signed = isinstance(fmt, IntFormat) and fmt.signed
-        centered_zp = 0.0 if is_signed else float(round((fmt.qmin + fmt.qmax) / 2.0))
-        zp_normal = jnp.clip(jnp.rint(qmin - r_min / s_0), qmin, qmax)
-        zp_init = jnp.where(is_zero, jnp.float32(centered_zp), zp_normal)
-        raw_zp = jnp.clip(
-            (zp_init.astype(jnp.float32) - qmin) / span,
-            jnp.float32(0.0),
-            jnp.float32(1.0),
-        )
-
-        base_scale = jax.lax.stop_gradient(s_0)
-        return cls(
-            base_scale=base_scale,
-            raw_scale=jnp.ones_like(base_scale),
-            raw_zero_point=jax.lax.stop_gradient(raw_zp),
-            spec=spec,
-        )
+        level = spec.encoding.scales[0]
+        x = example.astype(jnp.float32)
+        view = compute_blocked_view(level.granularity, x.shape)
+        if level.symmetric:
+            peak = numerics._reduce_blocked_absmax(x, view)
+            return cls._from_bounds(-peak, peak, spec)
+        lo, hi = numerics._reduce_blocked_minmax(x, view)
+        return cls._from_bounds(lo, hi, spec)
 
     @classmethod
     def from_range(cls, r_min: Array, r_max: Array, spec: QSpec) -> LearnedQuantizer:
@@ -578,9 +538,7 @@ class LearnedQuantizer:
         r_max_f32 = jnp.asarray(r_max, dtype=jnp.float32)
         _validate_concrete_range_bounds(r_min_f32, r_max_f32)
         enc = spec.encoding
-        fmt = enc.format
-        lvl = enc.scales[0]
-        gran = lvl.granularity
+        gran = enc.scales[0].granularity
         if isinstance(gran, Tensor) and gran.reduce_axes is None:
             if r_min_f32.size != 1:
                 msg = f"Tensor() LearnedQuantizer.from_range requires size-1 range arrays, got shape {tuple(r_min_f32.shape)}"
@@ -590,40 +548,33 @@ class LearnedQuantizer:
 
         _validate_static_scale_structure(enc, tuple(r_min_f32.shape), None, None)
 
+        return cls._from_bounds(r_min_f32, r_max_f32, spec)
+
+    @classmethod
+    def _from_bounds(cls, lo: Array, hi: Array, spec: QSpec) -> LearnedQuantizer:
+        # Keep initialization on device. Only user-supplied ranges need the
+        # concrete bounds check and rank-independent Tensor() scalar above.
+        assert isinstance(spec.range, Learned)
+        enc = spec.encoding
+        fmt = enc.format
+        lvl = enc.scales[0]
         denom = fmt.qmax if lvl.symmetric else (fmt.qmax - fmt.qmin)
         zero_fb = spec.range.zero_init_scale / denom
         s_0, zp_native, _gs, _eps_c, _sc_c = numerics.scales_from_range(
-            r_min_f32,
-            r_max_f32,
+            lo,
+            hi,
             enc,
             eps=spec.eps,
             zero_fallback_scale=zero_fb,
             centered_zero_point=True,
         )
         base_scale = jax.lax.stop_gradient(s_0)
-        if lvl.symmetric:
-            return cls(
-                base_scale=base_scale,
-                raw_scale=jnp.ones_like(base_scale),
-                raw_zero_point=None,
-                spec=spec,
-            )
-
-        assert zp_native is not None
-        qmin = jnp.float32(fmt.qmin)
-        span = jnp.float32(fmt.qmax - fmt.qmin)
-        zp_f32 = fmt.decode(zp_native)
-        raw_zp = jnp.clip(
-            (zp_f32 - qmin) / span,
-            jnp.float32(0.0),
-            jnp.float32(1.0),
-        )
-        return cls(
-            base_scale=base_scale,
-            raw_scale=jnp.ones_like(base_scale),
-            raw_zero_point=jax.lax.stop_gradient(raw_zp),
-            spec=spec,
-        )
+        raw_zp = None
+        if zp_native is not None:
+            span = jnp.float32(fmt.qmax - fmt.qmin)
+            zp = (fmt.decode(zp_native) - jnp.float32(fmt.qmin)) / span
+            raw_zp = jax.lax.stop_gradient(jnp.clip(zp, 0.0, 1.0))
+        return cls(base_scale, jnp.ones_like(base_scale), raw_zp, spec)
 
     def _grad_scale_factor(self, n_group: int | None) -> float | None:
         if not isinstance(self.spec.range, Learned):
@@ -644,23 +595,32 @@ class LearnedQuantizer:
     def scale(self, *, n_group: int | None = None) -> Array:
         """Compute effective positive float32 scale s = base_scale * max(raw_scale, eps)."""
         self._check_integrity()
-        u = _ste_lower_bound(self.raw_scale.astype(jnp.float32), self.spec.eps)
+        u = inward_clip(self.raw_scale.astype(jnp.float32), self.spec.eps)
         factor = self._grad_scale_factor(n_group)
         if factor is not None:
             u = _grad_scale(u, factor)
-        return jax.lax.stop_gradient(self.base_scale.astype(jnp.float32)) * u
+        scale = jax.lax.stop_gradient(self.base_scale.astype(jnp.float32)) * u
+        # Both factors can reach eps. A subnormal product can flush to zero.
+        if self.spec.eps < 2.0**-63:
+            scale = inward_clip(scale, 2.0**-126)
+        return scale
 
     def zero_point(self, *, n_group: int | None = None) -> Array | None:
         """Compute effective float32 rounded zero point (or None for symmetric encodings)."""
         self._check_integrity()
         if self.spec.encoding.scales[0].symmetric:
             return None
-        u_zp = _ste_box_bound(self.raw_zero_point.astype(jnp.float32), 0.0, 1.0)
+        u_zp = inward_clip(self.raw_zero_point.astype(jnp.float32), 0.0, 1.0)
         factor = self._grad_scale_factor(n_group)
         if factor is not None:
             u_zp = _grad_scale(u_zp, factor)
         fmt = self.spec.encoding.format
-        z_c = jnp.float32(fmt.qmin) + u_zp * jnp.float32(fmt.qmax - fmt.qmin)
+        offset = u_zp * jnp.float32(fmt.qmax - fmt.qmin)
+        if fmt.qmin != 0:
+            # Contracting the multiply and signed shift can move an FP32
+            # halfway value across a rounding boundary under JIT.
+            offset = jax.lax.optimization_barrier(offset)
+        z_c = jnp.float32(fmt.qmin) + offset
         return _ste_decoupled(z_c, jnp.rint(z_c))
 
     def __call__(
@@ -819,6 +779,20 @@ class FakeQuantized(_NoDirectOpsMixin):
             raise TypeError(msg)
         q_path = f"{path}.quantizer" if path else "quantizer"
         self.quantizer._check_integrity(path=q_path)
+
+    def _freeze_params(
+        self, key: Array | None = None
+    ) -> tuple[QSpec, Array | None, Array | None, Array | None]:
+        """Resolve the same grid for frozen conversion, code snapshots and diagnostics."""
+        q = self.quantizer
+        spec = q.spec
+        if spec.rounding == "stochastic" and key is None:
+            spec = replace(spec, rounding="nearest")
+        if isinstance(q, DynamicQuantizer):
+            return spec, None, None, None
+        if isinstance(q, StaticQuantizer):
+            return spec, q.scale, q.zero_point, q.global_scale
+        return spec, q.scale(n_group=None), q.zero_point(n_group=None), None
 
     def __repr__(self) -> str:
         w_info = (

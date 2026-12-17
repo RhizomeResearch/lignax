@@ -229,6 +229,12 @@ class TestQuantizerNodes:
         np.testing.assert_array_equal(
             np.asarray(lq(ex)[0]), np.zeros((4,), dtype=jnp.float32)
         )
+        # A nonempty range can have an unrepresentably small quotient. It
+        # uses the scale floor, never the deliberately wider zero initializer.
+        tiny = jnp.finfo(jnp.float32).tiny
+        small = jnp.array([[tiny, 0.0]], dtype=jnp.float32)
+        lower = jax.jit(lambda x: LearnedQuantizer.init(spec_sym, x))(small)
+        np.testing.assert_array_equal(lower.base_scale, np.float32(spec_sym.eps))
 
         # Asymmetric unsigned with zero slice -> centered zp_init == round((0 + 15)/2) == 8
         spec_u4 = QSpec(
@@ -239,6 +245,9 @@ class TestQuantizerNodes:
             learned(zero_init_scale=0.15),
         )
         lq_u4 = LearnedQuantizer.init(spec_u4, ex)
+        lower_u4 = LearnedQuantizer.init(spec_u4, small)
+        np.testing.assert_array_equal(lower_u4.base_scale, np.float32(spec_u4.eps))
+        np.testing.assert_array_equal(lower_u4.zero_point(), 0)
         assert [p[0].name for p, _ in jtu.tree_flatten_with_path(lq_u4)[0]] == [
             "base_scale",
             "raw_scale",
@@ -276,8 +285,37 @@ class TestQuantizerNodes:
         assert exc_info.value.node_type == "LearnedQuantizer"
         assert exc_info.value.missing_fields == ("base_scale",)
 
+    def test_small_normalized_scale_stays_positive_and_can_recover(self) -> None:
+        spec = QSpec(presets.a8_per_tensor.encoding, learned(), eps=1e-25)
+
+        def objective(raw):
+            quantizer = LearnedQuantizer(jnp.float32(1e-23), raw, None, spec)
+            return -quantizer.scale()
+
+        value, grad = jax.jit(jax.value_and_grad(objective))(jnp.float32(-1))
+        assert -value == np.finfo(np.float32).tiny
+        assert grad == np.float32(-1e-23)
+
+    @pytest.mark.parametrize("name", ["int4", "int8_narrow"])
+    def test_signed_zero_point_midpoints_preserve_fp32_rounding(self, name):
+        fmt = formats.get(name)
+        level = ScaleLevel(per_channel_linear(), symmetric=False)
+        spec = QSpec(Encoding(fmt, (level,)), learned())
+        span = np.float32(fmt.qmax - fmt.qmin)
+        mid = (np.arange(int(span), dtype=np.float32) + 0.5) / span
+        raw = np.concatenate((np.nextafter(mid, 0), mid, np.nextafter(mid, 1)))[:, None]
+        offset = np.multiply(raw, span, dtype=np.float32)
+        expected = np.rint(np.float32(fmt.qmin) + offset)
+        ones = jnp.ones(raw.shape, dtype=jnp.float32)
+        q = LearnedQuantizer(ones, ones, jnp.asarray(raw), spec)
+
+        np.testing.assert_array_equal(q.zero_point(), expected)
+        np.testing.assert_array_equal(jax.jit(LearnedQuantizer.zero_point)(q), expected)
+        grad = jax.jit(jax.grad(lambda q: q.zero_point().sum()))(q)
+        np.testing.assert_array_equal(grad.raw_zero_point, span)
+
     def test_learned_quantizer_ste_recovery_grad_scale_and_input_only_jvp(self) -> None:
-        # 1. _ste_lower_bound recovery from u <= eps without negative-trench drift
+        # 1. inward_clip recovery from u <= eps without negative-trench drift
         spec_lsq = QSpec(
             Encoding(
                 formats.get("int4_narrow"), (ScaleLevel(Tensor(), "float32", True),)
@@ -324,7 +362,7 @@ class TestQuantizerNodes:
         )
         x_a = jnp.array([[-3.0, -1.0, 2.0, 10.0]], dtype=jnp.float32)
         q_none = LearnedQuantizer.init(spec_asym_none, x_a)
-        # Put raw_zero_point at boundary 0.0 to also verify _ste_box_bound recovery
+        # Put raw_zero_point at boundary 0.0 to also verify inward_clip recovery
         q_none = LearnedQuantizer(
             base_scale=q_none.base_scale,
             raw_scale=jnp.array([[0.5]], dtype=jnp.float32),
@@ -345,7 +383,7 @@ class TestQuantizerNodes:
         g_lsq = jax.grad(_asym_loss)(q_lsq)
         g_const = jax.grad(_asym_loss)(q_const)
 
-        # At raw_zero_point == 0.0, negative outlier -3.0 wants zp to grow (g < 0 -> passes through _ste_box_bound!)
+        # At raw_zero_point == 0.0, negative outlier -3.0 wants zp to grow (g < 0 -> passes through inward_clip!)
         assert float(g_none.raw_zero_point[0, 0]) < 0.0
         lsq_factor = 1.0 / math.sqrt(x_a.size * formats.get("uint4").qmax)
         np.testing.assert_allclose(
@@ -375,6 +413,21 @@ class TestQuantizerNodes:
         )
         grads_v = jax.vmap(jax.grad(_asym_loss))(q_batch)
         assert grads_v.raw_scale.shape == (2, 1, 1)
+
+        # A scale shared across mapped rows sees the whole group's count.
+        # Repeating this loss four times multiplies the LSQ gradient by sqrt(4).
+        batch = jnp.stack([x_a] * 4)
+
+        def shared_loss(q):
+            values = jax.vmap(lambda row: q(row, n_group=batch.size))(batch)
+            return jnp.sum((values - batch) ** 2)
+
+        shared = jax.jit(jax.grad(shared_loss))(q_lsq)
+        for actual, single in (
+            (shared.raw_scale, g_lsq.raw_scale),
+            (shared.raw_zero_point, g_lsq.raw_zero_point),
+        ):
+            np.testing.assert_allclose(actual, 2 * single, rtol=1e-5)
 
         # 4. Input-only jax.jvp with closed-over LearnedQuantizer state (eager and jit)
         y_jvp, dy_jvp = jax.jvp(lambda v: q_lsq(v), (x_a,), (jnp.ones_like(x_a),))
@@ -454,7 +507,7 @@ class TestQuantizerNodes:
             fq_missing._check_integrity(path="w")
         assert fq_exc.value.missing_fields == ("weight", "quantizer")
 
-        # _ste_box_bound upper-bound recovery from 1.0 and outward zeroing at 0.0 & 1.0
+        # inward_clip upper-bound recovery from 1.0 and outward zeroing at 0.0 & 1.0
         q_hi = LearnedQuantizer(
             base_scale=q_none.base_scale,
             raw_scale=jnp.array([[0.5]], dtype=jnp.float32),

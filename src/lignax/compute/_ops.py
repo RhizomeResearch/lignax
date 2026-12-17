@@ -5,8 +5,8 @@ from __future__ import annotations
 import functools
 import math
 import string
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.core
@@ -15,12 +15,17 @@ import jax.tree_util as jtu
 import numpy as np
 
 from lignax.compute._capabilities import (
+    _block_alignment_error,
     _check_hardware_lowering,
+    _compute_contracting_pad,
+    _frozen_backward_pass,
+    _resolve_qarray_desc,
     _resolve_target_device,
 )
 from lignax.compute._policy import (
     _VALID_BACKENDS,
     _VALID_VMAP_AXES,
+    HIGH_PRECISION,
     BackendName,
     GemmSpec,
     HighPrecisionPass,
@@ -28,13 +33,11 @@ from lignax.compute._policy import (
     Policy,
     ShardAxes,
     VmapAxesMode,
-    _block2d_free_and_contract_sizes,
     _canonicalize_qarray_encoding,
     _has_outer_scale,
     _is_transposition_invariant_canonical,
     _normalize_dot_dims,
     _NormalizedDotDims,
-    _operand_contract_multiple,
     classify_gemm_operands,
 )
 from lignax.compute._prim import (
@@ -50,7 +53,6 @@ from lignax.qarray import QArray
 from lignax.quantizer import FakeQuantized
 from lignax.rounding import _is_real_float_dtype
 from lignax.spec import (
-    Block2D,
     Encoding,
     Tensor,
     normalize_float_dtype_name,
@@ -87,10 +89,8 @@ class _StaticDotConfig:
     rhs_canon_encoding: Encoding | None
     lhs_raw_qarray: bool
     rhs_raw_qarray: bool
-    lhs_dequantize_hp_bwd: bool
-    rhs_dequantize_hp_bwd: bool
-    cache_lhs_xq: bool
     xq_spec: _OperandLeafSpec | None
+    forward_pad: int
     lhs_tangent_dtype: str
     rhs_tangent_dtype: str
 
@@ -160,7 +160,6 @@ def _uncanonicalize_output(y_canon: Array, dims: _NormalizedDotDims) -> Array:
 def _prepare_prim_operand(
     op: Array | QArray,
     *,
-    is_qarray: bool,
     raw_qarray: bool,
     canon_encoding: Encoding | None,
     batch_axes: tuple[int, ...],
@@ -171,13 +170,11 @@ def _prepare_prim_operand(
     k_flat: Any,
     widen_subbyte: bool = False,
 ) -> tuple[list[Array], _OperandLeafSpec]:
-    if not is_qarray:
-        assert not isinstance(op, QArray)
+    if not isinstance(op, QArray):
         arr_c = _canonicalize_float_operand(
             op, batch_axes, free_axes, contract_axes, b_flat, free_flat, k_flat
         )
         return _pack_operand(arr_c, widen_subbyte=False)
-    assert isinstance(op, QArray)
     if raw_qarray:
         perm = (*batch_axes, *free_axes, *contract_axes)
         return _pack_operand(
@@ -206,77 +203,91 @@ def _prepare_side(
     op: Array | QArray,
     side: str,
     *,
-    widen_subbyte: bool = False,
+    backward: PassSpec | None = None,
 ) -> tuple[list[Array], _OperandLeafSpec]:
     dims = cfg.dims
-    if side == "lhs":
-        return _prepare_prim_operand(
-            op,
-            is_qarray=cfg.lhs_is_qarray,
-            raw_qarray=cfg.lhs_raw_qarray,
-            canon_encoding=cfg.lhs_canon_encoding,
-            batch_axes=dims.lhs_batch,
-            free_axes=dims.lhs_free,
-            contract_axes=dims.lhs_contract,
-            b_flat=dims.b_flat,
-            free_flat=dims.m_flat,
-            k_flat=dims.k_flat,
-            widen_subbyte=widen_subbyte,
-        )
-    return _prepare_prim_operand(
+    lhs = side == "lhs"
+    leaves, spec = _prepare_prim_operand(
         op,
-        is_qarray=cfg.rhs_is_qarray,
-        raw_qarray=cfg.rhs_raw_qarray,
-        canon_encoding=cfg.rhs_canon_encoding,
-        batch_axes=dims.rhs_batch,
-        free_axes=dims.rhs_free,
-        contract_axes=dims.rhs_contract,
+        raw_qarray=cfg.lhs_raw_qarray if lhs else cfg.rhs_raw_qarray,
+        canon_encoding=cfg.lhs_canon_encoding if lhs else cfg.rhs_canon_encoding,
+        batch_axes=dims.lhs_batch if lhs else dims.rhs_batch,
+        free_axes=dims.lhs_free if lhs else dims.rhs_free,
+        contract_axes=dims.lhs_contract if lhs else dims.rhs_contract,
         b_flat=dims.b_flat,
-        free_flat=dims.n_flat,
+        free_flat=dims.m_flat if lhs else dims.n_flat,
         k_flat=dims.k_flat,
-        widen_subbyte=widen_subbyte,
+        # CUDA scan residuals must use whole-byte storage.
+        widen_subbyte=backward is not None,
     )
-
-
-def _validate_bwd_qarray_peer(
-    cfg: _StaticDotConfig,
-    *,
-    gemm: str,
-    pass_spec: PassSpec,
-    peer_side: str,
-    peer_canon_enc: Encoding | None,
-    peer_free: tuple[int, ...],
-    peer_contract: tuple[int, ...],
-    dequantize_hp: bool,
-) -> None:
-    if dequantize_hp or not isinstance(pass_spec, GemmSpec):
-        return
-    if isinstance(pass_spec.rhs, HighPrecisionPass):
-        return
-    t_ok = peer_canon_enc is not None and _is_transposition_invariant_canonical(
-        peer_canon_enc,
-        num_free_axes=len(peer_free),
-        num_contract_axes=len(peer_contract),
-    )
-    if not t_ok:
-        raise ComputeCompatibilityError(
-            cfg.backend,
-            gemm,
-            f"frozen {peer_side} QArray is not transposition-invariant for {gemm}; "
-            "use Tensor()/square Block2D encoding or Policy(..., qarray_bwd='dequantize_hp')",
-        )
-    if pass_spec.rht is not None:
-        raise ComputeCompatibilityError(
-            cfg.backend,
-            gemm,
-            f"online RHT cannot be used on {gemm} when {peer_side} is a frozen QArray",
-        )
+    fprop = cfg.policy.fprop
+    if (
+        cfg.policy.backward_from_forward
+        and not spec.is_qarray
+        and isinstance(fprop, GemmSpec)
+        and isinstance(backward, GemmSpec)
+    ):
+        source = fprop.lhs if lhs else fprop.rhs
+        if not isinstance(source, HighPrecisionPass):
+            spec = replace(spec, forward_quantizer=source, forward_pad=cfg.forward_pad)
+    return leaves, spec
 
 
 def _has_nonzero_tangent(tangent: Any) -> bool:
     return any(
         type(leaf) is not jax.custom_derivatives.SymbolicZero
         for leaf in jtu.tree_leaves(tangent)
+    )
+
+
+def _emulated_pass(
+    spec: PassSpec, *, frozen_lhs: bool = False, frozen_rhs: bool = False
+) -> PassSpec:
+    """A materialized QArray is already on its grid. Only cast its peer."""
+    if isinstance(spec, HighPrecisionPass) or not (frozen_lhs or frozen_rhs):
+        return spec
+    return GemmSpec(
+        HIGH_PRECISION if frozen_lhs else spec.lhs,
+        HIGH_PRECISION if frozen_rhs else spec.rhs,
+    )
+
+
+def _bind_fprop(
+    cfg: _StaticDotConfig,
+    lhs: Array | QArray,
+    rhs: Array | QArray,
+    key: Array | None,
+    *,
+    save_xq: bool,
+) -> tuple[Array, ...]:
+    spec = cfg.policy.fprop
+    if cfg.backend == "emulated":
+        spec = _emulated_pass(
+            spec, frozen_lhs=cfg.lhs_is_qarray, frozen_rhs=cfg.rhs_is_qarray
+        )
+    lhs_leaves, lhs_spec = _prepare_side(cfg, lhs, "lhs")
+    rhs_leaves, rhs_spec = _prepare_side(cfg, rhs, "rhs")
+    has_key = key is not None
+    key_leaves = (key,) if has_key else ()
+    return compute_fprop_p.bind(
+        *lhs_leaves,
+        *rhs_leaves,
+        *key_leaves,
+        lhs_spec=lhs_spec,
+        rhs_spec=rhs_spec,
+        has_key=has_key,
+        pass_spec=spec,
+        gemm="fprop",
+        backend=cfg.backend,
+        pad_contracting=cfg.policy.pad_contracting,
+        preferred_element_type=cfg.preferred_element_type,
+        precision=cfg.precision,
+        shard_axes=cfg.shard_axes,
+        require_hardware=cfg.require_hardware,
+        vmap_axes=cfg.vmap_axes,
+        return_lhs_xq=save_xq,
+        xq_spec=cfg.xq_spec if save_xq else None,
+        coalesced_batch_dims=(),
     )
 
 
@@ -287,31 +298,55 @@ def _execute_dot_jvp(
     rhs: Any,
     key: Any,
 ) -> Array:
-    lhs_leaves, lhs_spec = _prepare_side(cfg, lhs, "lhs")
-    rhs_leaves, rhs_spec = _prepare_side(cfg, rhs, "rhs")
-    has_key = key is not None
-    key_leaves = (key,) if has_key else ()
-    (y_canon,) = compute_fprop_p.bind(
-        *lhs_leaves,
-        *rhs_leaves,
-        *key_leaves,
-        lhs_spec=lhs_spec,
-        rhs_spec=rhs_spec,
-        has_key=has_key,
-        pass_spec=cfg.policy.fprop,
-        gemm="fprop",
+    (y_canon,) = _bind_fprop(cfg, lhs, rhs, key, save_xq=False)
+    return _uncanonicalize_output(y_canon, cfg.dims)
+
+
+def _bind_adjoint(
+    cfg: _StaticDotConfig,
+    tangent: Array,
+    peer: tuple[list[Array], _OperandLeafSpec],
+    key: Array | None,
+    *,
+    pass_spec: PassSpec,
+    linear_is_lhs: bool,
+    vmap_axes: VmapAxesMode,
+) -> Array:
+    dims = cfg.dims
+    canonical = _canonicalize_float_operand(
+        tangent,
+        dims.lhs_batch if linear_is_lhs else dims.rhs_batch,
+        dims.lhs_free if linear_is_lhs else dims.rhs_free,
+        dims.lhs_contract if linear_is_lhs else dims.rhs_contract,
+        dims.b_flat,
+        dims.m_flat if linear_is_lhs else dims.n_flat,
+        dims.k_flat,
+    )
+    leaves, spec = peer
+    if cfg.backend == "emulated":
+        # A decoded forward cast can still require a new backward grid.
+        pass_spec = _emulated_pass(
+            pass_spec, frozen_rhs=spec.is_qarray and spec.forward_quantizer is None
+        )
+    prim = compute_dgrad_adjoint_p if linear_is_lhs else compute_wgrad_adjoint_p
+    return prim.bind(
+        canonical,
+        *leaves,
+        *((key,) if key is not None else ()),
+        peer_spec=spec,
+        has_key=key is not None,
+        pass_spec=pass_spec,
         backend=cfg.backend,
         pad_contracting=cfg.policy.pad_contracting,
         preferred_element_type=cfg.preferred_element_type,
+        tangent_dtype=cfg.lhs_tangent_dtype if linear_is_lhs else cfg.rhs_tangent_dtype,
         precision=cfg.precision,
         shard_axes=cfg.shard_axes,
         require_hardware=cfg.require_hardware,
-        vmap_axes=cfg.vmap_axes,
-        return_lhs_xq=False,
-        xq_spec=None,
+        vmap_axes=vmap_axes,
         coalesced_batch_dims=(),
+        independent_batch_specs=(),
     )
-    return _uncanonicalize_output(y_canon, cfg.dims)
 
 
 def _execute_dot_jvp_rule(
@@ -326,131 +361,64 @@ def _execute_dot_jvp_rule(
     lhs_pert = (not cfg.lhs_is_qarray) and _has_nonzero_tangent(t_lhs)
     rhs_pert = (not cfg.rhs_is_qarray) and _has_nonzero_tangent(t_rhs)
 
-    # Validate backward compatibility eagerly for any active perturbed backward pass.
+    grad_lhs, grad_rhs = cfg.policy.grad_lhs, cfg.policy.grad_rhs
+    wgrad_axes = cfg.vmap_axes
     if lhs_pert and cfg.rhs_is_qarray:
-        _validate_bwd_qarray_peer(
-            cfg,
+        grad_lhs = _frozen_backward_pass(
+            cfg.policy,
             gemm="grad_lhs",
-            pass_spec=cfg.policy.grad_lhs,
-            peer_side="rhs",
+            backend=cfg.backend,
             peer_canon_enc=cfg.rhs_canon_encoding,
-            peer_free=dims.rhs_free,
-            peer_contract=dims.rhs_contract,
-            dequantize_hp=cfg.rhs_dequantize_hp_bwd,
+            peer_axes=(len(dims.rhs_free), len(dims.rhs_contract)),
         )
     if rhs_pert and cfg.lhs_is_qarray:
-        _validate_bwd_qarray_peer(
-            cfg,
+        grad_rhs = _frozen_backward_pass(
+            cfg.policy,
             gemm="grad_rhs",
-            pass_spec=cfg.policy.grad_rhs,
-            peer_side="lhs",
+            backend=cfg.backend,
             peer_canon_enc=cfg.lhs_canon_encoding,
-            peer_free=dims.lhs_free,
-            peer_contract=dims.lhs_contract,
-            dequantize_hp=cfg.lhs_dequantize_hp_bwd,
+            peer_axes=(len(dims.lhs_free), len(dims.lhs_contract)),
         )
 
-    save_xq = bool(cfg.cache_lhs_xq and rhs_pert)
-    lhs_leaves, lhs_spec = _prepare_side(cfg, lhs, "lhs")
-    rhs_leaves, rhs_spec = _prepare_side(cfg, rhs, "rhs")
-    has_key = key is not None
-    key_leaves = (key,) if has_key else ()
+        # A frozen tensor-scale activation cannot share one scale across
+        # examples. Keep its cotangent quantization local on both backends.
+        if (
+            isinstance(grad_rhs, GemmSpec)
+            and not isinstance(grad_rhs.lhs, HighPrecisionPass)
+            and cfg.lhs_canon_encoding is not None
+            and _has_outer_scale(cfg.lhs_canon_encoding)
+        ):
+            wgrad_axes = "independent"
 
-    fprop_outs = compute_fprop_p.bind(
-        *lhs_leaves,
-        *rhs_leaves,
-        *key_leaves,
-        lhs_spec=lhs_spec,
-        rhs_spec=rhs_spec,
-        has_key=has_key,
-        pass_spec=cfg.policy.fprop,
-        gemm="fprop",
-        backend=cfg.backend,
-        pad_contracting=cfg.policy.pad_contracting,
-        preferred_element_type=cfg.preferred_element_type,
-        precision=cfg.precision,
-        shard_axes=cfg.shard_axes,
-        require_hardware=cfg.require_hardware,
-        vmap_axes=cfg.vmap_axes,
-        return_lhs_xq=save_xq,
-        xq_spec=cfg.xq_spec if save_xq else None,
-        coalesced_batch_dims=(),
-    )
-    y_canon = fprop_outs[0]
-    xq_leaves = fprop_outs[1:] if save_xq else ()
-
+    save_xq = cfg.xq_spec is not None and rhs_pert
+    y_canon, *xq_leaves = _bind_fprop(cfg, lhs, rhs, key, save_xq=save_xq)
     t_out_canon: Array | None = None
 
     if lhs_pert:
-        t_lhs_c = _canonicalize_float_operand(
+        t_out_canon = _bind_adjoint(
+            cfg,
             t_lhs,
-            dims.lhs_batch,
-            dims.lhs_free,
-            dims.lhs_contract,
-            dims.b_flat,
-            dims.m_flat,
-            dims.k_flat,
-        )
-        # Widen sub-byte QArray residuals to whole bytes for CUDA lax.scan compatibility.
-        rhs_res_leaves, rhs_res_spec = _prepare_side(
-            cfg, rhs, "rhs", widen_subbyte=cfg.rhs_is_qarray
-        )
-        t_out_canon = compute_dgrad_adjoint_p.bind(
-            t_lhs_c,
-            *rhs_res_leaves,
-            *key_leaves,
-            rhs_spec=rhs_res_spec,
-            has_key=has_key,
-            pass_spec=cfg.policy.grad_lhs,
-            backend=cfg.backend,
-            pad_contracting=cfg.policy.pad_contracting,
-            preferred_element_type=cfg.preferred_element_type,
-            lhs_tangent_dtype=cfg.lhs_tangent_dtype,
-            precision=cfg.precision,
-            shard_axes=cfg.shard_axes,
-            require_hardware=cfg.require_hardware,
+            _prepare_side(cfg, rhs, "rhs", backward=grad_lhs),
+            key,
+            pass_spec=grad_lhs,
+            linear_is_lhs=True,
             vmap_axes=cfg.vmap_axes,
-            rhs_dequantize_hp=cfg.rhs_dequantize_hp_bwd,
-            coalesced_batch_dims=(),
-            independent_batch_specs=(),
         )
 
     if rhs_pert:
-        t_rhs_c = _canonicalize_float_operand(
-            t_rhs,
-            dims.rhs_batch,
-            dims.rhs_free,
-            dims.rhs_contract,
-            dims.b_flat,
-            dims.n_flat,
-            dims.k_flat,
+        lhs_peer = (
+            (xq_leaves, cfg.xq_spec)
+            if cfg.xq_spec is not None
+            else _prepare_side(cfg, lhs, "lhs", backward=grad_rhs)
         )
-        if save_xq:
-            assert cfg.xq_spec is not None
-            lhs_res_leaves = list(xq_leaves)
-            lhs_res_spec = cfg.xq_spec
-        else:
-            lhs_res_leaves, lhs_res_spec = _prepare_side(
-                cfg, lhs, "lhs", widen_subbyte=cfg.lhs_is_qarray
-            )
-        t_y_rhs = compute_wgrad_adjoint_p.bind(
-            t_rhs_c,
-            *lhs_res_leaves,
-            *key_leaves,
-            lhs_spec=lhs_res_spec,
-            has_key=has_key,
-            pass_spec=cfg.policy.grad_rhs,
-            backend=cfg.backend,
-            pad_contracting=cfg.policy.pad_contracting,
-            preferred_element_type=cfg.preferred_element_type,
-            rhs_tangent_dtype=cfg.rhs_tangent_dtype,
-            precision=cfg.precision,
-            shard_axes=cfg.shard_axes,
-            require_hardware=cfg.require_hardware,
-            vmap_axes=cfg.vmap_axes,
-            lhs_dequantize_hp=cfg.lhs_dequantize_hp_bwd,
-            coalesced_batch_dims=(),
-            independent_batch_specs=(),
+        t_y_rhs = _bind_adjoint(
+            cfg,
+            t_rhs,
+            lhs_peer,
+            key,
+            pass_spec=grad_rhs,
+            linear_is_lhs=False,
+            vmap_axes=wgrad_axes,
         )
         t_out_canon = t_y_rhs if t_out_canon is None else (t_out_canon + t_y_rhs)
 
@@ -468,9 +436,13 @@ _execute_dot_jvp.defjvp(_execute_dot_jvp_rule, symbolic_zeros=True)
 # ---------------------------------------------------------------------------
 
 
-def _validate_compute_operand(
-    op: Any, *, name: str
-) -> tuple[Array | QArray, tuple[Any, ...], jnp.dtype, bool]:
+class _Operand(NamedTuple):
+    value: Array | QArray
+    shape: tuple[Any, ...]
+    dtype: jnp.dtype
+
+
+def _validate_compute_operand(op: Any, *, name: str) -> _Operand:
     if isinstance(op, FakeQuantized):
         msg = (
             f"{name} is a FakeQuantized node, which is not accepted directly by lignax.compute; "
@@ -485,7 +457,7 @@ def _validate_compute_operand(
                 "call lignax.unpack_tree(model) or qarray.unpack() before lignax.compute"
             )
             raise ValueError(msg)
-        return op, tuple(op.values.shape), jnp.dtype(op.compute_dtype), True
+        return _Operand(op, tuple(op.values.shape), jnp.dtype(op.compute_dtype))
     if not isinstance(op, (jax.Array, jax.core.Tracer, np.ndarray)):
         msg = f"{name} must be a JAX Array or unpacked QArray, got {type(op).__name__}"
         raise TypeError(msg)
@@ -496,7 +468,7 @@ def _validate_compute_operand(
             f"got {arr.dtype}"
         )
         raise TypeError(msg)
-    return arr, tuple(arr.shape), arr.dtype, False
+    return _Operand(arr, tuple(arr.shape), arr.dtype)
 
 
 def _stop_gradient_qarray(q: QArray) -> QArray:
@@ -519,16 +491,10 @@ def _stop_gradient_qarray(q: QArray) -> QArray:
 def _compute_cache_lhs_xq(
     *,
     policy: Policy,
-    backend: BackendName,
     vmap_axes: VmapAxesMode,
-    lhs_is_qarray: bool,
-    rhs_is_qarray: bool,
-    rhs_canon_encoding: Encoding | None,
     dims: _NormalizedDotDims,
     lhs_dtype_name: str,
-) -> tuple[bool, _OperandLeafSpec | None]:
-    if lhs_is_qarray:
-        return False, None
+) -> _OperandLeafSpec | None:
     fprop = policy.fprop
     grad_rhs = policy.grad_rhs
     if (
@@ -536,63 +502,40 @@ def _compute_cache_lhs_xq(
         or isinstance(fprop.lhs, HighPrecisionPass)
         or isinstance(grad_rhs, HighPrecisionPass)
     ):
-        return False, None
-    if fprop.rht is not None or grad_rhs.rht is not None:
-        return False, None
-    if fprop.lhs != grad_rhs.rhs or fprop.lhs.requires_key:
-        return False, None
+        return None
+    # Replaying the forward cast permits any backward layout. Direct
+    # reuse requires the same deterministic, transpose-invariant grid.
+    if not policy.backward_from_forward and (
+        fprop.rht is not None
+        or grad_rhs.rht is not None
+        or fprop.lhs != grad_rhs.rhs
+        or fprop.lhs.requires_key
+    ):
+        return None
     enc = fprop.lhs.encoding
     if not isinstance(enc.format, FloatFormat) or not enc.scales[0].symmetric:
-        return False, None
-    gran = enc.scales[0].granularity
-    is_tensor_all = isinstance(gran, Tensor) and gran.reduce_axes is None
-    is_sq_b2d = (
-        isinstance(gran, Block2D)
-        and set(gran.axes) == {-2, -1}
-        and gran.sizes[0] == gran.sizes[1]
-        and len(dims.lhs_free) == 1
-        and len(dims.lhs_contract) == 1
-    )
-    if not (is_tensor_all or is_sq_b2d):
-        return False, None
-    if vmap_axes == "coalesce" and _has_outer_scale(enc):
-        return False, None
-    if is_sq_b2d:
-        assert isinstance(gran, Block2D)
-        free_blk, _ = _block2d_free_and_contract_sizes(gran)
-        if (
-            type(dims.m_flat) is not int
-            or dims.m_flat == 0
-            or dims.m_flat % free_blk != 0
+        return None
+    if not policy.backward_from_forward:
+        if not _is_transposition_invariant_canonical(
+            enc,
+            num_free_axes=len(dims.lhs_free),
+            num_contract_axes=len(dims.lhs_contract),
         ):
-            return False, None
+            return None
+        if vmap_axes == "coalesce" and _has_outer_scale(enc):
+            return None
+    if _block_alignment_error(enc, dims.m_flat, axis=-2):
+        return None
 
-    # Require unpadded K_flat in fprop.
-    if type(dims.k_flat) is not int:
-        return False, None
-    rhs_desc: Any = (
-        fprop.rhs
-        if (not rhs_is_qarray or isinstance(fprop.rhs, HighPrecisionPass))
-        else (rhs_canon_encoding if rhs_canon_encoding is not None else fprop.rhs)
-    )
-    cls = classify_gemm_operands(fprop.lhs, rhs_desc, backend)
-    req_div = math.lcm(
-        _operand_contract_multiple(fprop.lhs),
-        _operand_contract_multiple(rhs_desc),
-        cls.hw_contract_align,
-    )
-    if dims.k_flat == 0 or dims.k_flat % req_div != 0:
-        return False, None
-
-    xq_spec = _OperandLeafSpec(
+    return _OperandLeafSpec(
         is_qarray=True,
         encoding=enc,
         compute_dtype=lhs_dtype_name,
         has_zp=False,
         has_gs=(len(enc.scales) == 2),
         widened_subbyte=True,
+        forward_quantizer=fprop.lhs if policy.backward_from_forward else None,
     )
-    return True, xq_spec
 
 
 def _make_sds_proxy(op: Array | QArray, dtype: jnp.dtype) -> jax.ShapeDtypeStruct:
@@ -605,31 +548,9 @@ def _make_sds_proxy(op: Array | QArray, dtype: jnp.dtype) -> jax.ShapeDtypeStruc
     return jax.ShapeDtypeStruct(tuple(arr.shape), dtype, sharding=sharding)
 
 
-def _resolve_fprop_qarray_desc(
-    op: Array | QArray,
-    pass_slot: Any,
-    canon_enc: Encoding | None,
-    q_err: str | None,
-    *,
-    backend: BackendName,
-    side: str,
-) -> Any:
-    if not isinstance(op, QArray) or isinstance(pass_slot, HighPrecisionPass):
-        return pass_slot
-    if backend == "native":
-        if q_err is not None or canon_enc is None:
-            raise ComputeCompatibilityError(
-                backend, "fprop", q_err or f"incompatible {side} QArray"
-            )
-        return canon_enc
-    return op.encoding
-
-
 def _needs_raw_qarray(
     op: Array | QArray,
     canon_enc: Encoding | None,
-    fprop: PassSpec,
-    slot: Any,
     backend: BackendName,
 ) -> bool:
     return bool(
@@ -637,8 +558,6 @@ def _needs_raw_qarray(
         and (
             backend == "emulated"
             or canon_enc is None
-            or isinstance(fprop, HighPrecisionPass)
-            or isinstance(slot, HighPrecisionPass)
             or not op.encoding.scales[0].symmetric
             or not isinstance(op.encoding.format, FloatFormat)
         )
@@ -646,8 +565,8 @@ def _needs_raw_qarray(
 
 
 def _dot_general_core(
-    lhs: Any,
-    rhs: Any,
+    lhs: _Operand,
+    rhs: _Operand,
     dimension_numbers: Any,
     *,
     policy: Policy,
@@ -699,8 +618,10 @@ def _dot_general_core(
         )
         raise TypeError(msg)
 
-    lhs_op, lhs_shape, lhs_f_dt, lhs_is_q = _validate_compute_operand(lhs, name="lhs")
-    rhs_op, rhs_shape, rhs_f_dt, rhs_is_q = _validate_compute_operand(rhs, name="rhs")
+    lhs_op, lhs_shape, lhs_f_dt = lhs
+    rhs_op, rhs_shape, rhs_f_dt = rhs
+    lhs_is_q = isinstance(lhs_op, QArray)
+    rhs_is_q = isinstance(rhs_op, QArray)
 
     if preferred_element_type is None:
         out_dt_name = normalize_float_dtype_name(jnp.result_type(lhs_f_dt, rhs_f_dt))
@@ -758,6 +679,8 @@ def _dot_general_core(
         )
 
     fprop = policy.fprop
+    forward_pad = 0
+    xq_spec = None
     if isinstance(fprop, GemmSpec):
         if fprop.rht is not None and (lhs_is_q or rhs_is_q):
             raise ComputeCompatibilityError(
@@ -765,22 +688,59 @@ def _dot_general_core(
                 "fprop",
                 "online RHT cannot be used on fprop when consuming a frozen QArray",
             )
-        fprop_lhs_desc = _resolve_fprop_qarray_desc(
-            lhs_op, fprop.lhs, lhs_canon_enc, lhs_q_err, backend=backend, side="lhs"
+        fprop_lhs_desc = _resolve_qarray_desc(
+            fprop.lhs,
+            lhs_op,
+            lhs_canon_enc,
+            lhs_q_err,
+            backend=backend,
+            gemm="fprop",
+            side="lhs",
         )
-        fprop_rhs_desc = _resolve_fprop_qarray_desc(
-            rhs_op, fprop.rhs, rhs_canon_enc, rhs_q_err, backend=backend, side="rhs"
+        fprop_rhs_desc = _resolve_qarray_desc(
+            fprop.rhs,
+            rhs_op,
+            rhs_canon_enc,
+            rhs_q_err,
+            backend=backend,
+            gemm="fprop",
+            side="rhs",
         )
         cls = classify_gemm_operands(fprop_lhs_desc, fprop_rhs_desc, backend)
         if cls.lowering == "unsupported":
             raise ComputeCompatibilityError(
                 backend, "fprop", cls.reason or "unsupported fprop configuration"
             )
+        # A frozen side rules out replay and the activation cache. For two
+        # floating operands, match the full forward alignment on replay.
+        if not (lhs_is_q or rhs_is_q) and type(dims.k_flat) is int and dims.k_flat:
+            forward_pad = _compute_contracting_pad(
+                dims.k_flat,
+                fprop.lhs,
+                fprop.rhs,
+                fprop.rht,
+                cls,
+                pad_contracting=policy.pad_contracting,
+                backend=backend,
+                gemm="fprop",
+            )
+            if not forward_pad:
+                xq_spec = _compute_cache_lhs_xq(
+                    policy=policy,
+                    vmap_axes=vmap_axes,
+                    dims=dims,
+                    lhs_dtype_name=lhs_f_dt.name,
+                )
         if require_hardware and cls.lowering in ("xla_fp8", "scaled_matmul"):
             dev = _resolve_target_device(lhs_op, rhs_op, gemm="fprop")
             _check_hardware_lowering(
                 cls.lowering, cls.scaled_matmul_format, dev, gemm="fprop"
             )
+
+    def _finish(y: Array, bi: Array | None) -> Array:
+        if bi is not None:
+            y = y + bi.astype(y.dtype)
+        return y if post_perm is None else jnp.transpose(y, post_perm)
 
     # AxisType.Explicit mesh detection and out_sharding resolution.
     explicit_axes = jax.sharding.get_abstract_mesh().explicit_axes
@@ -804,11 +764,7 @@ def _dot_general_core(
 
             def _infer_fn(a: Any, b: Any, bi: Any) -> Any:
                 y = jax.lax.dot_general(a, b, norm_dn, preferred_element_type=out_dt)
-                if bi is not None:
-                    y = y + bi.astype(y.dtype)
-                if post_perm is not None:
-                    y = jnp.transpose(y, post_perm)
-                return y
+                return _finish(y, bi)
 
             inferred = jax.eval_shape(_infer_fn, lhs_proxy, rhs_proxy, bias_proxy)
             resolved_out_sharding = inferred.sharding
@@ -818,58 +774,19 @@ def _dot_general_core(
         type(d) is int and d == 0
         for d in (dims.b_flat, dims.m_flat, dims.n_flat, dims.k_flat)
     ):
-        final_shape = (
-            tuple(dims.out_shape[i] for i in post_perm)
-            if post_perm is not None
-            else dims.out_shape
-        )
+        # An empty contraction still projects onto the bias and carries its gradient.
+        def _empty(bi: Array | None) -> Array:
+            return _finish(jnp.zeros(dims.out_shape, dtype=out_dt), bi)
+
         if use_auto_axes:
-            return jax.sharding.auto_axes(
-                lambda: jnp.zeros(final_shape, dtype=out_dt),
-                out_sharding=resolved_out_sharding,
-            )()
-        return jnp.zeros(final_shape, dtype=out_dt)
+            return jax.sharding.auto_axes(_empty, out_sharding=resolved_out_sharding)(
+                bias_arr
+            )
+        return _empty(bias_arr)
 
     # Determine QArray backward mode and raw-QArray flag.
-    fprop_lhs_slot = (
-        None if isinstance(policy.fprop, HighPrecisionPass) else policy.fprop.lhs
-    )
-    fprop_rhs_slot = (
-        None if isinstance(policy.fprop, HighPrecisionPass) else policy.fprop.rhs
-    )
-    lhs_raw_qarray = _needs_raw_qarray(
-        lhs_op, lhs_canon_enc, policy.fprop, fprop_lhs_slot, backend
-    )
-    rhs_raw_qarray = _needs_raw_qarray(
-        rhs_op, rhs_canon_enc, policy.fprop, fprop_rhs_slot, backend
-    )
-    lhs_t_inv = lhs_canon_enc is not None and _is_transposition_invariant_canonical(
-        lhs_canon_enc,
-        num_free_axes=len(dims.lhs_free),
-        num_contract_axes=len(dims.lhs_contract),
-    )
-    rhs_t_inv = rhs_canon_enc is not None and _is_transposition_invariant_canonical(
-        rhs_canon_enc,
-        num_free_axes=len(dims.rhs_free),
-        num_contract_axes=len(dims.rhs_contract),
-    )
-    lhs_dequantize_hp_bwd = bool(
-        lhs_is_q and not lhs_t_inv and policy.qarray_bwd == "dequantize_hp"
-    )
-    rhs_dequantize_hp_bwd = bool(
-        rhs_is_q and not rhs_t_inv and policy.qarray_bwd == "dequantize_hp"
-    )
-
-    cache_lhs_xq, xq_spec = _compute_cache_lhs_xq(
-        policy=policy,
-        backend=backend,
-        vmap_axes=vmap_axes,
-        lhs_is_qarray=lhs_is_q,
-        rhs_is_qarray=rhs_is_q,
-        rhs_canon_encoding=rhs_canon_enc,
-        dims=dims,
-        lhs_dtype_name=lhs_f_dt.name,
-    )
+    lhs_raw_qarray = _needs_raw_qarray(lhs_op, lhs_canon_enc, backend)
+    rhs_raw_qarray = _needs_raw_qarray(rhs_op, rhs_canon_enc, backend)
 
     cfg = _StaticDotConfig(
         dims=dims,
@@ -886,10 +803,8 @@ def _dot_general_core(
         rhs_canon_encoding=rhs_canon_enc,
         lhs_raw_qarray=lhs_raw_qarray,
         rhs_raw_qarray=rhs_raw_qarray,
-        lhs_dequantize_hp_bwd=lhs_dequantize_hp_bwd,
-        rhs_dequantize_hp_bwd=rhs_dequantize_hp_bwd,
-        cache_lhs_xq=cache_lhs_xq,
         xq_spec=xq_spec,
+        forward_pad=forward_pad,
         lhs_tangent_dtype=lhs_f_dt.name,
         rhs_tangent_dtype=rhs_f_dt.name,
     )
@@ -901,12 +816,7 @@ def _dot_general_core(
 
     def _run_body(l_arg: Any, r_arg: Any, k_arg: Any, b_arg: Any) -> Array:
         l_arg, r_arg, k_arg = _align_operand_vma(l_arg, r_arg, k_arg)
-        y = _execute_dot_jvp(cfg, l_arg, r_arg, k_arg)
-        if b_arg is not None:
-            y = y + b_arg.astype(y.dtype)
-        if post_perm is not None:
-            y = jnp.transpose(y, post_perm)
-        return y
+        return _finish(_execute_dot_jvp(cfg, l_arg, r_arg, k_arg), b_arg)
 
     if use_auto_axes:
         return jax.sharding.auto_axes(_run_body, out_sharding=resolved_out_sharding)(
@@ -970,8 +880,8 @@ def dot_general(
 ) -> Array:
     """Pure-JAX low-precision ``dot_general`` over canonical ``(B_flat, Free, Contracting)`` GEMMs."""
     return _dot_general_core(
-        lhs,
-        rhs,
+        _validate_compute_operand(lhs, name="lhs"),
+        _validate_compute_operand(rhs, name="rhs"),
         dimension_numbers,
         policy=policy,
         backend=backend,
@@ -1000,10 +910,10 @@ def linear(
     require_hardware: bool = False,
 ) -> Array:
     """Low-precision linear layer ``x @ weight.T + bias`` with ``weight: (out_features, in_features)``."""
-    _validate_compute_operand(x, name="x")
-    _validate_compute_operand(weight, name="weight")
-    x_ndim = len(x.values.shape) if isinstance(x, QArray) else x.ndim
-    w_ndim = len(weight.values.shape) if isinstance(weight, QArray) else weight.ndim
+    lhs = _validate_compute_operand(x, name="x")
+    rhs = _validate_compute_operand(weight, name="weight")
+    x_ndim = len(lhs.shape)
+    w_ndim = len(rhs.shape)
     if x_ndim < 1:
         msg = f"compute.linear requires x.ndim >= 1, got ndim={x_ndim}"
         raise ValueError(msg)
@@ -1011,8 +921,8 @@ def linear(
         msg = f"compute.linear requires 2D weight (out_features, in_features), got ndim={w_ndim}"
         raise ValueError(msg)
     return _dot_general_core(
-        x,
-        weight,
+        lhs,
+        rhs,
         (((-1,), (-1,)), ((), ())),
         policy=policy,
         backend=backend,
@@ -1234,14 +1144,14 @@ def einsum(
     require_hardware: bool = False,
 ) -> Array:
     """Strict 2-operand low-precision contraction lowering 1-to-1 to ``dot_general`` + optional transpose."""
-    _, lhs_shape, _, _ = _validate_compute_operand(lhs, name="lhs")
-    _, rhs_shape, _, _ = _validate_compute_operand(rhs, name="rhs")
+    left = _validate_compute_operand(lhs, name="lhs")
+    right = _validate_compute_operand(rhs, name="rhs")
     contract_pair, batch_pair, post_perm = _parse_two_operand_einsum(
-        subscripts, lhs_shape, rhs_shape
+        subscripts, left.shape, right.shape
     )
     return _dot_general_core(
-        lhs,
-        rhs,
+        left,
+        right,
         (contract_pair, batch_pair),
         policy=policy,
         backend=backend,

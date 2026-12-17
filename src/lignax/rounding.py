@@ -65,7 +65,9 @@ def _key_to_words(key: Array) -> Array:
     if raw.shape == (2,):
         return raw
     if raw.shape == (4,):
-        return jax.lax.bitwise_xor(raw[:2], raw[2:])
+        # RBG duplicates the two seed words. XOR alone cancels every such key.
+        left, right = raw[:2], raw[2:]
+        return jnp.where(jnp.all(left == right), left, left ^ right)
     if is_typed:
         return jax.random.bits(key, (2,), dtype=jnp.uint32)
     msg = f"Expected a single PRNG key with shape (2,) or (4,), got shape {raw.shape!r}"
@@ -253,51 +255,39 @@ def _ste_decoupled_jvp(
     return primal, d_surrogate
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
-def _ste_lower_bound(u: Array, eps: float) -> Array:
-    """Inward-passing lower-bound STE for positive learned scales."""
-    return jnp.maximum(u, jnp.asarray(eps, dtype=u.dtype))
-
-
-def _ste_lower_bound_fwd(u: Array, eps: float) -> tuple[Array, Array]:
-    return jnp.maximum(u, jnp.asarray(eps, dtype=u.dtype)), u
-
-
-def _ste_lower_bound_bwd(eps: float, u: Array, g: Array) -> tuple[Array]:
-    eps_arr = jnp.asarray(eps, dtype=u.dtype)
-    zero = jnp.asarray(0.0, dtype=g.dtype)
-    pass_grad = (u > eps_arr) | (g < zero)
-    return (jnp.where(pass_grad, g, jnp.zeros_like(g)),)
-
-
-_ste_lower_bound.defvjp(_ste_lower_bound_fwd, _ste_lower_bound_bwd)
-
-
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
-def _ste_box_bound(u: Array, lo: float, hi: float) -> Array:
-    """Two-sided inward-passing box STE for normalized learned zero points."""
-    return jnp.clip(u, jnp.asarray(lo, dtype=u.dtype), jnp.asarray(hi, dtype=u.dtype))
+def inward_clip(x: Array, lower: float, upper: float | None = None) -> Array:
+    """Clip a parameter and pass only inward updates at or beyond a bound.
+
+    The bounds are static scalars. Under gradient descent, a negative gradient
+    increases a value at the lower bound and a positive one decreases a value
+    at the upper bound. This surrogate depends on the incoming gradient and
+    therefore supports reverse mode only.
+    """
+    _check_real_floating(x)
+    if upper is not None and not lower < upper:
+        raise ValueError("inward_clip requires lower < upper")
+    lo = jnp.asarray(lower, dtype=x.dtype)
+    hi = None if upper is None else jnp.asarray(upper, dtype=x.dtype)
+    return jnp.clip(x, lo, hi)
 
 
-def _ste_box_bound_fwd(u: Array, lo: float, hi: float) -> tuple[Array, Array]:
-    return jnp.clip(
-        u, jnp.asarray(lo, dtype=u.dtype), jnp.asarray(hi, dtype=u.dtype)
-    ), u
+def _inward_clip_fwd(
+    x: Array, lower: float, upper: float | None
+) -> tuple[Array, Array]:
+    return inward_clip(x, lower, upper), x
 
 
-def _ste_box_bound_bwd(lo: float, hi: float, u: Array, g: Array) -> tuple[Array]:
-    lo_arr = jnp.asarray(lo, dtype=u.dtype)
-    hi_arr = jnp.asarray(hi, dtype=u.dtype)
-    zero = jnp.asarray(0.0, dtype=g.dtype)
-    pass_grad = (
-        ((u > lo_arr) & (u < hi_arr))
-        | ((u <= lo_arr) & (g < zero))
-        | ((u >= hi_arr) & (g > zero))
-    )
-    return (jnp.where(pass_grad, g, jnp.zeros_like(g)),)
+def _inward_clip_bwd(
+    lower: float, upper: float | None, x: Array, g: Array
+) -> tuple[Array]:
+    keep = (x > jnp.asarray(lower, dtype=x.dtype)) | (g < 0)
+    if upper is not None:
+        keep &= (x < jnp.asarray(upper, dtype=x.dtype)) | (g > 0)
+    return (jnp.where(keep, g, jnp.zeros_like(g)),)
 
 
-_ste_box_bound.defvjp(_ste_box_bound_fwd, _ste_box_bound_bwd)
+inward_clip.defvjp(_inward_clip_fwd, _inward_clip_bwd)
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
@@ -335,6 +325,72 @@ class GradientEstimator(Protocol):
     ) -> Array: ...
 
 
+@jax.jit
+def _grid_divide(x: Array, scale: Array) -> Array:
+    """Keep FP32 division at rounding thresholds on reciprocal-multiply backends."""
+    # Keep the low terms of the product normal, even for extreme scales.
+    adjust = jnp.where(
+        scale > jnp.float32(2**90),
+        jnp.float32(2.0**-64),
+        jnp.where(scale < jnp.float32(2.0**-78), jnp.float32(2.0**64), jnp.float32(1)),
+    )
+    x, scale = x * adjust, scale * adjust
+    q = jax.lax.reduce_precision(x / scale, 8, 23)
+    # Dekker's split into half-width significands makes the leading
+    # product exact. Computing x - q * scale directly loses the residual
+    # on devices without a fused multiply-add for this expression.
+    q_hi = jax.lax.reduce_precision(q, 8, 11)
+    s_hi = jax.lax.reduce_precision(scale, 8, 11)
+    q_lo, s_lo = q - q_hi, scale - s_hi
+    error = x - q_hi * s_hi
+    error = (error - q_hi * s_lo) - q_lo * s_hi
+    error = error - q_lo * s_lo
+    # Far outside the grids, saturation handles infinities too.
+    # A zero residual added to -0.0 would erase its sign on floating grids.
+    return jnp.where((q != 0) & (jnp.abs(q) < 2**24), q + error / scale, q)
+
+
+def _finite_grid_overflow(
+    x: Array, scaled: Array, fmt: Format, *, scale: Array | None = None
+) -> Array:
+    """Keep E5M2's genuine infinities distinct from overflow during scaling."""
+    if fmt.name != "fp8_e5m2":
+        return scaled
+    # A finite sentinel outside the grid preserves the clipped STE's zero
+    # input derivative. Substituting qmax here would put it on the boundary.
+    limit = jnp.float32(2**16)
+    overflow = jnp.isfinite(x) & jnp.isinf(scaled)
+    if scale is not None:
+        overflow &= scale > 0
+    return jnp.where(overflow, jnp.where(scaled < 0, -limit, limit), scaled)
+
+
+def _scale_input(
+    x: Array, scale: Array, fmt: Format, *, pre_mul: Array | None = None
+) -> Array:
+    """Scale into grid coordinates, optionally with a split E8M0 power of two."""
+    if pre_mul is None and (not fmt.is_floating or fmt.bits == 4):
+        return _grid_divide(x, scale)
+    # A reciprocal of a scale above 2^126 is subnormal. Even x / scale
+    # can flush to zero when XLA lowers it to a reciprocal multiply.
+    # Keep the select at the scale shape. Selecting directly over x can
+    # retain a full FP32 activation per layer through the backward pass.
+    adjust = jnp.where(scale > jnp.float32(2.0**126), jnp.float32(0.25), jnp.float32(1))
+    scale = scale * adjust
+    if pre_mul is not None:
+        scaled = (x * pre_mul) * adjust / scale
+    elif fmt.is_floating and fmt.bits == 8:
+        # FP8 current scaling multiplies by a float32 factor. Derive it
+        # once per stored scale so CPU and CUDA agree at halfway values.
+        with jax.enable_x64(True):
+            inverse = jnp.reciprocal(scale.astype(jnp.float64))
+            factor = jax.lax.reduce_precision(inverse, 8, 23).astype(jnp.float32)
+        scaled = (x * adjust) * factor
+    else:
+        scaled = (x * adjust) / scale
+    return _finite_grid_overflow(x, scaled, fmt, scale=scale)
+
+
 def _ste_forward(
     x_f32: Array,
     scale: Array,
@@ -347,22 +403,31 @@ def _ste_forward(
     inner_ste: bool,
 ) -> Array:
     eff_scale = scale if global_scale is None else scale * global_scale
-    v = x_f32 / eff_scale
+    v = _scale_input(
+        jax.lax.stop_gradient(x_f32), jax.lax.stop_gradient(eff_scale), format
+    )
+    lo, hi = jnp.float32(format.qmin), jnp.float32(format.qmax)
     if zp_f32 is None:
         q = format.quantize_elements(v, rounding, key)
         if not format.is_floating:
             q = _canonicalize_zero_f32(q)
-        if inner_ste:
-            u = _hard_clip(v, jnp.float32(format.qmin), jnp.float32(format.qmax))
-            q = _ste_decoupled(u, q)
     else:
-        lo_g = jnp.float32(format.qmin) - zp_f32
-        hi_g = jnp.float32(format.qmax) - zp_f32
-        u = _hard_clip(v, lo_g, hi_g)
+        lo, hi = lo - zp_f32, hi - zp_f32
+        u = _hard_clip(v, lo, hi)
         q = _canonicalize_zero_f32(round_to(u, rounding, key=key))
-        if inner_ste:
-            q = _ste_decoupled(u, q)
-    return (q * scale) if global_scale is None else (q * scale) * global_scale
+    decoded = (q * scale) if global_scale is None else (q * scale) * global_scale
+    if not inner_ste:
+        return decoded
+
+    # LSQ, Eq. 3. Differentiating x / s and then multiplying by s forms
+    # 1 / s², which can overflow or underflow even if v and q are small.
+    inside = (lo <= v) & (v <= hi)
+    slope = jax.lax.stop_gradient(q - jnp.where(inside, v, 0.0))
+    if zp_f32 is not None:
+        # A clipped affine output moves by -s for a unit zero-point shift.
+        slope = _ste_decoupled(jnp.where(inside, 0.0, -zp_f32), slope)
+    surrogate = jnp.where(inside, x_f32, 0.0) + slope * eff_scale
+    return _ste_decoupled(surrogate, decoded)
 
 
 def ste_clipped(
@@ -406,9 +471,8 @@ __all__ = [
     "GradientEstimator",
     "_grad_scale",
     "_hard_clip",
-    "_ste_box_bound",
     "_ste_decoupled",
-    "_ste_lower_bound",
+    "inward_clip",
     "round_to",
     "ste_clipped",
     "ste_identity",

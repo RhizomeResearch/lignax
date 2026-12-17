@@ -16,6 +16,7 @@ from jax.sharding import PartitionSpec as P
 from tests.conftest import (
     assert_aux_data_allowed,
     assert_bitwise_equal,
+    assert_int4_scan_gradient,
     combine_tree_with_none,
     partition_tree_with_none,
 )
@@ -118,13 +119,12 @@ def _ref_four_over_six_np(
 
     amax_b = np.max(np.abs(xv), axis=red_axes)
     amax_g = np.max(amax_b, keepdims=True)
-    tiny = np.float32(np.finfo(np.float32).tiny)
+    scale_floor = np.finfo(np.float32).tiny / 2.0**-9
     s_global = np.where(
         amax_g == 0.0,
-        np.float32(1.0),
-        np.maximum(amax_g / np.float32(6.0 * 256.0), tiny),
+        1.0,
+        np.maximum(amax_g.astype(np.float64) / (6.0 * 256.0), scale_floor),
     ).astype(np.float32)
-    z = xv / s_global.reshape((1,) * xv.ndim)
     ab = amax_b / s_global
 
     def _q_e4m3(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -141,21 +141,32 @@ def _ref_four_over_six_np(
 
     s6_c, s6_f = _q_e4m3(ab / np.float32(6.0))
     s4_c, s4_f = _q_e4m3(ab / np.float32(4.0))
-    q6_c, q6_f = _q_fp4(z / s6_f.reshape(sv_shape))
-    q4_c, q4_f = _q_fp4(z / s4_f.reshape(sv_shape))
+    q6_c, q6_f = _q_fp4(xv / (s6_f.reshape(sv_shape) * s_global.item()))
+    q4_c, q4_f = _q_fp4(xv / (s4_f.reshape(sv_shape) * s_global.item()))
 
-    safe_ab = np.where(ab > tiny, ab, np.float32(1.0))
-    inv_ab = np.where(ab > tiny, np.float32(1.0) / safe_ab, np.float32(0.0)).reshape(
-        sv_shape
+    # Compute reference errors directly on the decoded grids in
+    # float64, including at the smallest and largest FP32 scales.
+    g = np.float64(s_global.item())
+    err6 = (
+        xv.astype(np.float64) - (s6_f.reshape(sv_shape) * q6_f).astype(np.float64) * g
     )
-    err6 = (z - s6_f.reshape(sv_shape) * q6_f) * inv_ab
-    err4 = (z - s4_f.reshape(sv_shape) * q4_f) * inv_ab
+    err4 = (
+        xv.astype(np.float64) - (s4_f.reshape(sv_shape) * q4_f).astype(np.float64) * g
+    )
     mse6 = np.sum(err6 * err6, axis=red_axes)
     mse4 = np.sum(err4 * err4, axis=red_axes)
     use_four = mse4 < mse6
     s_best = np.where(use_four, s4_c, s6_c).reshape(s_shape)
     q_best = np.where(use_four.reshape(sv_shape), q4_c, q6_c).reshape(x.shape)
     return q_best, s_best, s_global
+
+
+def _ref_decoded_four_over_six(x: jax.Array | np.ndarray) -> np.ndarray:
+    k = x.shape[-1]
+    padded = np.pad(np.asarray(x), ((0, 0), (0, -k % 16)))
+    codes, scale, outer = _ref_four_over_six_np(padded[None])
+    steps = np.repeat(scale.astype(np.float32), 16, axis=-1) * outer.item()
+    return (codes.astype(np.float32) * steps)[0, :, :k]
 
 
 def _ref_deepseek_fp8_blockwise_np(x_np: np.ndarray, w_np: np.ndarray) -> np.ndarray:
@@ -256,7 +267,7 @@ class TestPolicyDescriptorsAndSerialization:
             assert isinstance(pol, Policy)
             assert_aux_data_allowed(pol)
             d = pol.to_dict()
-            assert d["schema_version"] == 1
+            assert d["schema_version"] == (2 if name == "nvfp4_quartet_ii" else 1)
             assert Policy.from_dict(d) == pol
             j = pol.to_json()
             assert Policy.from_json(j) == pol
@@ -265,10 +276,23 @@ class TestPolicyDescriptorsAndSerialization:
             assert fp not in seen_fps
             seen_fps.add(fp)
 
+        # Version 1 cast descriptors preserve their numeric meaning even as presets evolve.
+        quartet = presets.nvfp4_quartet_ii
+        descriptor = quartet.to_dict()
+        descriptor.pop("backward_from_forward")
+        descriptor["schema_version"] = 1
+        independent = Policy.from_dict(descriptor)
+        assert independent == replace(quartet, backward_from_forward=False)
+        assert independent.to_dict() == descriptor
+
         # Policy.requires_key reflects stochastic/RHT passes accurately
         assert presets.fp8_tensorwise.requires_key is False
         assert presets.fp8_rowwise.requires_key is False
         assert presets.mxfp8.requires_key is False
+        assert presets.mxfp8_hybrid.requires_key is False
+        assert presets.mxfp8.grad_lhs == presets.mxfp8.grad_rhs == presets.mxfp8.fprop
+        assert presets.mxfp8_hybrid.grad_lhs == presets.mxfp8_hybrid.grad_rhs
+        assert presets.mxfp8_hybrid.fprop == presets.mxfp8.fprop
         assert presets.nvfp4.requires_key is True
         assert presets.nvfp4.fprop.requires_key is False
         assert presets.mxfp4.requires_key is True
@@ -317,7 +341,19 @@ class TestPolicyDescriptorsAndSerialization:
 
     def test_policy_from_dict_rejects_bad_version_and_extra_keys(self) -> None:
         with pytest.raises(ValueError, match="schema_version"):
+            Policy.from_dict({**presets.fp8_rowwise.to_dict(), "schema_version": 3})
+        with pytest.raises(ValueError, match="backward_from_forward"):
             Policy.from_dict({**presets.fp8_rowwise.to_dict(), "schema_version": 2})
+        with pytest.raises(ValueError, match="Invalid Policy descriptor keys"):
+            Policy.from_dict(
+                {**presets.nvfp4_quartet_ii.to_dict(), "schema_version": 1}
+            )
+        with pytest.raises(ValueError, match="must be a bool"):
+            Policy.from_dict(
+                {**presets.nvfp4_quartet_ii.to_dict(), "backward_from_forward": 1}
+            )
+        with pytest.raises(ValueError, match="deterministic"):
+            replace(presets.nvfp4_quartet_ii, fprop=presets.nvfp4.grad_rhs)
         with pytest.raises(ValueError, match="Invalid Policy descriptor keys"):
             Policy.from_dict({**presets.fp8_rowwise.to_dict(), "extra": 1})
 
@@ -395,7 +431,7 @@ class TestPolicyDescriptorsAndSerialization:
 
     def test_nine_way_prng_splitting_and_shard_axes_roles(self) -> None:
         base_key = jax.random.key(42)
-        seen: set[tuple[int, int]] = set()
+        seen: set[tuple[int, ...]] = set()
         for gemm in ("fprop", "grad_lhs", "grad_rhs"):
             for role in ("lhs_sr", "rhs_sr", "rht"):
                 sub = _policy._derive_role_key(base_key, gemm, role, None)
@@ -444,14 +480,18 @@ class TestPolicyDescriptorsAndSerialization:
 
 class TestClassifierCapabilitiesAndExplainPolicy:
     def test_classify_gemm_operands_exhaustive(self) -> None:
-        e4_t = QSpecQuantizer(presets.fp8_tensorwise.fprop.lhs.spec)  # type: ignore[union-attr]
-        e5_t = QSpecQuantizer(presets.fp8_tensorwise.grad_lhs.lhs.spec)  # type: ignore[union-attr]
+        def gemm(spec: _policy.PassSpec) -> GemmSpec:
+            assert isinstance(spec, GemmSpec)
+            return spec
+
+        e4_t = gemm(presets.fp8_tensorwise.fprop).lhs
+        e5_t = gemm(presets.fp8_tensorwise.grad_lhs).lhs
         e4_floor = QSpecQuantizer(replace(e4_t.spec, rounding="floor"))
-        mx8_e4 = presets.mxfp8.fprop.lhs
-        mx8_e5 = presets.mxfp8.grad_lhs.lhs
-        nv4_1d = presets.nvfp4.fprop.lhs
-        nv4_2d = presets.nvfp4.fprop.rhs
-        mx4 = presets.mxfp4.fprop.lhs
+        mx8_e4 = gemm(presets.mxfp8.fprop).lhs
+        mx8_e5 = gemm(presets.mxfp8_hybrid.grad_lhs).lhs
+        nv4_1d = gemm(presets.nvfp4.fprop).lhs
+        nv4_2d = gemm(presets.nvfp4.fprop).rhs
+        mx4 = gemm(presets.mxfp4.fprop).lhs
         int4_q = QSpecQuantizer(
             QSpec(
                 Encoding(
@@ -506,6 +546,19 @@ class TestClassifierCapabilitiesAndExplainPolicy:
         assert (
             c_nv4.lowering == "scaled_matmul" and c_nv4.scaled_matmul_format == "nvfp4"
         )
+        eden = MsEdenQuantizer()
+        assert eden.encoding == core_presets.nvfp4.encoding
+        smaller = replace(eden, block_size=8)
+        assert smaller == MsEdenQuantizer(block_size=8) != eden
+        assert smaller.encoding.scales[0].granularity == Block(-1, 8)
+        assert (
+            _policy.classify_gemm_operands(eden, eden, "native").scaled_matmul_format
+            == "nvfp4"
+        )
+        assert (
+            _policy.classify_gemm_operands(smaller, smaller, "native").lowering
+            == "unsupported"
+        )
         c_mx4 = _policy.classify_gemm_operands(mx4, mx4, "native")
         assert (
             c_mx4.lowering == "scaled_matmul" and c_mx4.scaled_matmul_format == "mxfp4"
@@ -524,7 +577,8 @@ class TestClassifierCapabilitiesAndExplainPolicy:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _capabilities._clear_capabilities_cache()
-        caps = capabilities()
+        with jax.default_device(jax.devices("cpu")[0]):
+            caps = capabilities()
         assert caps.platform == "cpu"
         assert caps.compute_capability is None
         assert caps.native_fp8 is False
@@ -649,6 +703,7 @@ class TestClassifierCapabilitiesAndExplainPolicy:
         exp_bad_free = explain_policy(presets.nvfp4, (16, 32), (20, 32))
         assert not exp_bad_free.compatible
         assert exp_bad_free.fprop.free_axis_aligned is False
+        assert exp_bad_free.fprop.to_dict()["misaligned_axes"] == ["rhs_free"]
 
         # Frozen QArray inputs: transposition-invariant vs 1D-block with qarray_bwd
         qw_2d = quantize(jnp.ones((32, 32), dtype=jnp.bfloat16), core_presets.nvfp4_2d)
@@ -719,9 +774,12 @@ class TestClassifierCapabilitiesAndExplainPolicy:
         assert not explain_policy(
             _make_w4a16_policy(), (16, 32), (32, 32), backend="native"
         ).compatible
-        assert not explain_policy(
+        strict = explain_policy(
             replace(presets.fp8_rowwise, pad_contracting=False), (16, 20), (32, 20)
-        ).compatible
+        )
+        assert not strict.compatible and strict.fprop.misaligned_axes == (
+            "contracting",
+        )
         sym_k = jax.export.symbolic_shape("K")[0]
         assert not explain_policy(
             presets.fp8_rowwise, (16, sym_k), (32, sym_k)
@@ -735,6 +793,7 @@ class TestClassifierCapabilitiesAndExplainPolicy:
         assert (
             not exp_bad_lhs_free.compatible
             and not exp_bad_lhs_free.fprop.free_axis_aligned
+            and exp_bad_lhs_free.fprop.misaligned_axes == ("lhs_free",)
         )
 
         with pytest.raises(TypeError, match="Policy"):
@@ -881,6 +940,63 @@ class TestQuantizersRhtAndBackends:
         )
         assert any(e.primitive.name == "optimization_barrier" for e in j_sym.jaxpr.eqns)
 
+    def test_short_fp8_products_accumulate_finite_codes_in_all_three_passes(
+        self,
+    ) -> None:
+        def loss(x, w):
+            y = linear(x, w, policy=presets.fp8_tensorwise, backend="native")
+            return y.sum()
+
+        x, w = jnp.ones((2, 2)), jnp.ones((3, 2))
+        value, (dx, dw) = jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))(x, w)
+        np.testing.assert_allclose(value, 12, rtol=2e-6)
+        np.testing.assert_allclose(dx, 3, rtol=2e-6)
+        np.testing.assert_allclose(dw, 2, rtol=2e-6)
+
+    @pytest.mark.parametrize("policy", ["fp8_tensorwise", "fp8_rowwise", "nvfp4"])
+    def test_compute_scales_preserve_small_gradients(self, policy: str) -> None:
+        spec = getattr(presets, policy).grad_lhs
+        key = jax.random.key(42)
+        x = jnp.arange(-128, 128, dtype=jnp.float32).reshape(1, 16, 16) / 128
+        x = x.at[:, 0].set(0)
+
+        @jax.jit
+        def rounded(a):
+            return tuple(
+                operand.quantize_operand(
+                    a, key=key, ctx=_backends._EMULATED_CTX
+                ).dequantize(jnp.float32)
+                for operand in (spec.lhs, spec.rhs)
+            )
+
+        for normal, small in zip(rounded(x), rounded(x * 2.0**-80), strict=True):
+            assert jnp.any(normal) and jnp.all(jnp.isfinite(small))
+            np.testing.assert_array_equal(normal, small * 2.0**80)
+
+    @pytest.mark.parametrize("policy", ["fp8_tensorwise", "fp8_rowwise", "nvfp4"])
+    def test_product_rescaling_keeps_finite_results_at_extreme_ranges(
+        self, policy: str
+    ) -> None:
+        def product(x, weight):
+            return linear(
+                x,
+                weight,
+                policy=getattr(presets, policy),
+                backend="native",
+                preferred_element_type=jnp.float32,
+            )
+
+        direct = jax.jit(product)
+        mapped = jax.jit(jax.vmap(product, (0, None)))
+        for x_exp, w_exp in ((120, -40), (-40, 120), (-50, -65)):
+            x = jnp.full((32, 64), 2.0**x_exp, jnp.float32)
+            w = jnp.full((48, 64), 2.0**w_exp, jnp.float32)
+            expected = 64 * 2.0 ** (x_exp + w_exp)
+            np.testing.assert_allclose(direct(x, w), expected, rtol=2e-6)
+            batched = mapped(jnp.stack([x, -x / 2]), w)
+            np.testing.assert_allclose(batched[0], expected, rtol=2e-6)
+            np.testing.assert_allclose(batched[1], -expected / 2, rtol=2e-6)
+
     @pytest.mark.parametrize("block2d", [False, True])
     def test_four_over_six_reference_parity_and_scale_invariance(
         self, block2d: bool
@@ -915,6 +1031,124 @@ class TestQuantizersRhtAndBackends:
             )
             assert_bitwise_equal(qa_scaled.values, qa_base.values)
             assert bool(jnp.all(jnp.isfinite(qa_scaled.scale.astype(jnp.float32))))
+
+    def test_four_over_six_rounds_midpoints_on_the_decoded_grid(self) -> None:
+        # The second tile uses scale 192. Its grid step is peak / 8, exactly
+        # representable even though the global scale peak / 1536 is inexact.
+        peak = 133 / 32
+        x = np.full((1, 16, 80), peak / 8, dtype=np.float32)
+        x[0, 0, :4] = [peak, 0, 0, 0]
+        x[0, 0, 16:19] = [6 * peak / 8, peak / 32, -peak / 32]
+
+        # Place the last three tile peaks one ULP below, on, and one ULP
+        # below E4M3 midpoints. Fill each tile with an exact code on its
+        # intended grid so a changed scale also changes the winning codes.
+        g = np.float32(peak / (6 * 256))
+        boundaries = g * np.array([6 * 152, 6 * 232, 4 * 368], dtype=np.float32)
+        boundaries[[0, 2]] = np.nextafter(boundaries[[0, 2]], 0)
+        x[:, :, 32:] = np.repeat(g * np.array([72, 112, 176], dtype=np.float32), 16)
+        x[0, 0, 32::16] = boundaries
+        op = FourOverSixQuantizer(core_presets.nvfp4_2d.encoding)
+        ref_q, ref_s, _ = _ref_four_over_six_np(x, block2d=True)
+        np.testing.assert_array_equal(ref_q[0, 0, 17:19].astype(np.float32), 0)
+        np.testing.assert_array_equal(
+            ref_s[0, 0, 2:].astype(np.float32), [144, 224, 352]
+        )
+        for ctx in (_backends._NATIVE_CTX, _backends._EMULATED_CTX):
+
+            def encode(a, context=ctx):
+                return op.quantize_operand(a, key=None, ctx=context)
+
+            for fn in (encode, jax.jit(encode)):
+                q = fn(jnp.asarray(x))
+                assert_bitwise_equal(q.values, ref_q)
+                assert_bitwise_equal(q.scale, ref_s)
+
+    def test_four_over_six_prefers_six_on_equal_error_and_rounds_grid_ties_even(
+        self,
+    ) -> None:
+        # A peak of 81/16 makes the global scale exactly 27/8192.
+        # [2.25, 1.3125] has equal squared error with scales 176 and
+        # 112, even though the decoded values differ in both positions.
+        g = 27.0 / 8192
+        x = np.zeros((1, 3, 16), dtype=np.float32)
+        x[0, 0, 0] = 81.0 / 16
+        x[0, 1, :2] = [2.25, 1.3125]
+        step = 144 * g
+        x[0, 2] = 6 * step
+        x[0, 2, :2] = [step / 4, -step / 4]
+
+        ref_q, ref_s, ref_g = _ref_four_over_six_np(x)
+        np.testing.assert_array_equal(ref_s[0, 1:, 0].astype(np.float32), [112, 144])
+        np.testing.assert_array_equal(ref_q[0, 2, :2].astype(np.float32), 0)
+        cases = [
+            (x * factor, ref_q, ref_s, ref_g * factor)
+            for factor in (2.0**-90, 1.0, 2.0**90)
+        ]
+
+        # The exact decoded midpoint is just below its FP32 image. Rounding
+        # the sum of the reconstructions first would incorrectly select six.
+        near = np.zeros_like(x)
+        near[0, 0, 0] = 1.0
+        near[0, 1, 0] = np.float32(1 / 1536) * (7 / 256)
+        near_q, near_s, near_g = _ref_four_over_six_np(near)
+        assert float(near_s[0, 1, 0]) == 2**-7
+        cases.append((near, near_q, near_s, near_g))
+
+        # Below the tensor floor even the smallest positive E4M3 scale
+        # must leave a normal FP32 quantization step.
+        small = x * np.float32(2.0**-114)
+        cases.append((small, *_ref_four_over_six_np(small)))
+
+        op = FourOverSixQuantizer(core_presets.nvfp4.encoding)
+        for ctx in (_backends._NATIVE_CTX, _backends._EMULATED_CTX):
+
+            @jax.jit
+            def encode(a, context=ctx):
+                return op.quantize_operand(a, key=None, ctx=context)
+
+            for value, codes, scale, outer in cases:
+                q = encode(jnp.asarray(value))
+                assert_bitwise_equal(q.values, codes)
+                assert_bitwise_equal(q.scale, scale)
+                assert_bitwise_equal(q.global_scale, outer)
+
+    def test_ms_eden_corrects_each_rotation_group_in_expectation(self) -> None:
+        # Quartet II, Algorithm 1. Unequal block magnitudes distinguish the
+        # dot product in rotated coordinates from one on normalized codes.
+        rng = np.random.default_rng(814)
+        blocks = rng.normal(size=(2, 8, 16)).astype(np.float32)
+        blocks *= np.exp2(np.arange(8, dtype=np.float32))[None, :, None]
+        x = blocks.reshape(1, 1, 256)
+        outer = np.max(np.abs(x)) / np.float32(6 * 256)
+        scales = (
+            (np.max(np.abs(blocks), axis=-1) / (6 * outer))
+            .astype(ml_dtypes.float8_e4m3fn)
+            .astype(np.float32)
+        )
+        step = scales[..., None] * outer
+        codes = np.clip(blocks / step, -6, 6).astype(ml_dtypes.float4_e2m1fn)
+        decoded = codes.astype(np.float32) * step
+        values = blocks.astype(np.float64)
+        correction = np.sum(values**2, axis=(1, 2)) / np.sum(
+            values * decoded, axis=(1, 2)
+        )
+        expected = scales * correction[:, None]
+
+        def encode(key):
+            return MsEdenQuantizer().quantize_operand(
+                jnp.asarray(x), key=key, ctx=_backends._EMULATED_CTX
+            )
+
+        q = encode(jax.random.key(42))
+        assert_bitwise_equal(q.values, codes.reshape(x.shape))
+        np.testing.assert_allclose(q.global_scale, outer, rtol=1e-6)
+        keys = jax.random.split(jax.random.key(15), 4096)
+        samples = jax.jit(jax.vmap(lambda k: encode(k).scale.astype(jnp.float32)))(keys)
+        # Six standard errors at the coarsest E4M3 spacing (1/8).
+        np.testing.assert_allclose(
+            np.asarray(samples).mean(axis=0).reshape(2, 8), expected, rtol=0.006
+        )
 
     def test_ms_eden_scale_invariance_tails_and_lower_mse_than_nvfp4_sr(self) -> None:
         eden = MsEdenQuantizer(block_size=16, rht_group_size=128)
@@ -985,8 +1219,8 @@ class TestQuantizersRhtAndBackends:
         b = jnp.asarray(rng.normal(size=(1, 6, block_size * 2)), dtype=jnp.bfloat16)
         signs = _backends._draw_rht_signs(jax.random.key(block_size), block_size)
 
-        ref_dot = jnp.einsum(
-            "bmk,bnk->bmn", a.astype(jnp.float32), b.astype(jnp.float32)
+        ref_dot = np.einsum(
+            "bmk,bnk->bmn", np.asarray(a, np.float64), np.asarray(b, np.float64)
         )
         for is_native in (False, True):
             a_r = _backends._apply_rht_operand(
@@ -995,7 +1229,9 @@ class TestQuantizersRhtAndBackends:
             b_r = _backends._apply_rht_operand(
                 b, signs, block_size, is_native=is_native
             )
-            rot_dot = jnp.einsum("bmk,bnk->bmn", a_r, b_r)
+            rot_dot = np.einsum(
+                "bmk,bnk->bmn", np.asarray(a_r, np.float64), np.asarray(b_r, np.float64)
+            )
             np.testing.assert_allclose(
                 np.asarray(rot_dot), np.asarray(ref_dot), rtol=1e-3, atol=1e-3
             )
@@ -1037,7 +1273,9 @@ class TestQuantizersRhtAndBackends:
         assert_bitwise_equal(qa_r_nat.values, qa_r_emu.values)
         assert_bitwise_equal(qa_r_nat.scale, qa_r_emu.scale)
 
-        # GEMM outputs match within FP32 accumulation tolerance (and within 1 BF16 ULP / norm tol in BF16)
+        # Compare FP32 reductions on CPU. CUDA tensor cores have a different
+        # accumulator and are qualified against the decoded product separately.
+        x, w = jax.device_put((x, w), jax.devices("cpu")[0])
         y_nat_f32 = jax.jit(
             lambda a, b: linear(
                 a, b, policy=pol, backend="native", preferred_element_type=jnp.float32
@@ -1161,6 +1399,16 @@ class TestEntryPointsPresetsAndRecipes:
         # Valid 0-length returns exact zeros of output shape
         y0 = linear(x0, w, policy=presets.fp8_rowwise)
         assert y0.shape == (0, 16) and y0.dtype == jnp.bfloat16
+
+        # With K=0 the result is nonempty and the bias still contributes.
+        def empty(bias):
+            return linear(x[:, :0], w[:, :0], bias, policy=presets.fp8_rowwise)
+
+        b = jnp.arange(16, dtype=jnp.float32)
+        y, pullback = jax.vjp(jax.jit(empty), b)
+        assert y.dtype == jnp.bfloat16
+        np.testing.assert_array_equal(y, jnp.broadcast_to(b, (4, 16)))
+        np.testing.assert_array_equal(pullback(jnp.ones_like(y))[0], 4)
 
         # All-HIGH_PRECISION allows precision=...
         y_hp = dot_general(
@@ -1334,7 +1582,10 @@ class TestAutodiffVmapCoalescingAndQArrayIsolation:
         assert_bitwise_equal(y_batch4[0], y_single0)
         assert_bitwise_equal(y_batch4[2], y_single2)
 
-        # Native vs emulated parity under grad(vmap(f)) with vmap_axes="coalesce"
+        # Keep the nonlinear loss on the CPU reference backend. A different
+        # forward reduction can change dY before the quantized backward pass.
+        x_b, w, key = jax.device_put((x_b, w, key), jax.devices("cpu")[0])
+
         def _loss(xb: jax.Array, wp: jax.Array, backend: Any) -> jax.Array:
             y = jax.vmap(lambda xi: _f(xi, wp, backend))(xb)
             return jnp.mean(y.astype(jnp.float32) ** 2)
@@ -1370,11 +1621,13 @@ class TestAutodiffVmapCoalescingAndQArrayIsolation:
             y = linear(xi, wp, policy=presets.fp8_rowwise, backend="emulated")
             return jnp.sum(y.astype(jnp.float32) ** 2)
 
+        # CPU reductions give an exact per-example control for this loss.
+        xc, wc = jax.device_put((x_b, w), jax.devices("cpu")[0])
         gx_vg, gw_vg = jax.jit(
             jax.vmap(jax.grad(_scalar_loss, argnums=(0, 1)), in_axes=(0, None))
-        )(x_b, w)
+        )(xc, wc)
         assert gw_vg.shape == (3, 48, 64)
-        gx_0, gw_0 = jax.jit(jax.grad(_scalar_loss, argnums=(0, 1)))(x_b[0], w)
+        gx_0, gw_0 = jax.jit(jax.grad(_scalar_loss, argnums=(0, 1)))(xc[0], wc)
         assert_bitwise_equal(gw_vg[0], gw_0)
         assert_bitwise_equal(gx_vg[0], gx_0)
 
@@ -1499,6 +1752,82 @@ class TestAutodiffVmapCoalescingAndQArrayIsolation:
                     )(x_spmd)
                     assert y_spmd.shape == (4, 32, 48)
 
+    @pytest.mark.parametrize("tiled_axis", [-1, -2])
+    def test_batch_tiles_preserve_rows_and_forward_casts_under_vmap(
+        self, tiled_axis: int
+    ) -> None:
+        # A tile spans two batch members and either eight columns or four
+        # rows. The last column/row tile is short in each case.
+        tile = Block2D((-3, tiled_axis), (2, 8 if tiled_axis == -1 else 4))
+        q = QSpec(Encoding(formats.get("fp8_e4m3fn"), (ScaleLevel(tile),)), absmax)
+        tensorwise = presets.fp8_tensorwise.fprop
+        assert isinstance(tensorwise, GemmSpec)
+        policy = Policy(
+            fprop=GemmSpec(q, HIGH_PRECISION),
+            grad_lhs=HIGH_PRECISION,
+            grad_rhs=GemmSpec(tensorwise.lhs, HIGH_PRECISION),
+            backward_from_forward=True,
+        )
+        dims = (((2,), (2,)), ((0,), (0,)))
+        report = explain_policy(
+            policy, (3, 8, 16), (3, 3, 16), dims, backend="emulated"
+        )
+        assert report.fprop.misaligned_axes == ("batch",)
+
+        # The first member sets a scale of one. In E4M3, 1.07 rounds up
+        # to 1.125. The second vmapped lane has a scale of one eighth.
+        lane = jnp.broadcast_to(jnp.array([448.0, 1.07])[:, None, None], (2, 7, 13))
+        x = jnp.stack([lane, lane / 8])
+        w = jnp.ones((2, 3, 13))
+
+        @jax.jit
+        def products(x, w):
+            def project(w):
+                return jax.vmap(
+                    lambda a: dot_general(a, w, dims, policy=policy, backend="emulated")
+                )(x)
+
+            y, vjp = jax.vjp(project, w)
+            return y, vjp(jnp.ones_like(y))[0]
+
+        y, dw = products(x, w)
+        values = np.array([448.0, 1.125])[:, None, None]
+        expected = 13 * np.stack([values, values / 8])
+        np.testing.assert_array_equal(y, np.broadcast_to(expected, y.shape))
+        np.testing.assert_array_equal(dw, np.broadcast_to(7 * 1.125 * values, w.shape))
+
+    @pytest.mark.parametrize("k", [16, 19])
+    def test_quartet_transposes_decoded_forward_casts_per_lane(self, k: int) -> None:
+        # The aligned case saves compact X. A ragged K replays its cast with
+        # padding. W is always replayed, avoiding a second weight buffer.
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(2, 64, k)).astype(np.float32)
+        x[0] *= 2.0**-14
+        w = rng.normal(size=(128, k)).astype(np.float32)
+        dy = jnp.asarray(rng.normal(size=(2, 64, 128)), jnp.float32)
+        key = jax.random.key(42)
+
+        def backward(a, b, policy):
+            def project(x, w):
+                return jax.vmap(
+                    lambda lane: linear(
+                        lane, w, policy=policy, key=key, backend="emulated"
+                    )
+                )(x)
+
+            _, vjp = jax.vjp(project, a, b)
+            return vjp(dy)
+
+        policy = presets.nvfp4_quartet_ii
+        legacy = replace(policy, backward_from_forward=False)
+        x_fwd = np.stack([_ref_decoded_four_over_six(lane) for lane in x])
+        w_fwd = _ref_decoded_four_over_six(w)
+        compute_grad = jax.jit(backward, static_argnums=2)
+        actual = compute_grad(x, w, policy)
+        expected = compute_grad(x_fwd, w_fwd, legacy)
+        for a, b in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(a, b, rtol=2e-5, atol=1e-6)
+
     def test_static_cache_lhs_xq_symbolic_zeros_and_ad_boundaries(self) -> None:
         x = jnp.ones((32, 64), dtype=jnp.bfloat16)
         w = jnp.ones((48, 64), dtype=jnp.bfloat16)
@@ -1607,6 +1936,106 @@ class TestAutodiffVmapCoalescingAndQArrayIsolation:
                         jax.grad(lambda z, f2=f: jnp.sum(f2(z, w)))(a)
                     )
                 )(x)
+
+    @pytest.mark.parametrize("backend", ["emulated", "native"])
+    def test_frozen_operand_preserves_its_grid_in_both_directions(
+        self, backend: _policy.BackendName
+    ) -> None:
+        # An identity peer and cotangent expose every stored code directly.
+        # INT8 includes values off the FP8 grid. Native execution instead
+        # exercises a full-precision forward pass followed by an FP8 adjoint.
+        policy = presets.fp8_tensorwise
+        if backend == "native":
+            policy = policy.with_high_precision(fprop=True)
+            fmt = formats.get("fp8_e4m3fn")
+        else:
+            fmt = formats.get("int8")
+        encoding = Encoding(fmt, (ScaleLevel(Tensor()),))
+        codes = (
+            jnp.arange(-128, 128, dtype=jnp.float32)
+            .reshape(16, 16)
+            .astype(fmt.native_dtype)
+        )
+        q = QArray.from_parts(codes, jnp.full((1, 1), 0.125), encoding)
+        decoded = codes.astype(jnp.float32) * 0.125
+        # Unit dynamic scale for the E4M3 forward and E5M2 incoming gradient.
+        eye = jnp.eye(16, dtype=jnp.float32)
+        peer = eye * 448
+        cotangent = eye * 57344
+
+        def apply(x, w):
+            return linear(x, w, policy=policy, backend=backend)
+
+        for fn, expected in (
+            (lambda x: apply(x, q), decoded.T),
+            (lambda w: apply(q, w), decoded),
+        ):
+            y, backward = jax.vjp(jax.jit(fn), peer)
+            np.testing.assert_array_equal(y, expected * 448)
+            np.testing.assert_array_equal(backward(cotangent)[0], decoded * 57344)
+
+        batch = jnp.stack([peer, -peer])
+        y, backward = jax.vjp(jax.jit(jax.vmap(lambda x: apply(x, q))), batch)
+        np.testing.assert_array_equal(y, jnp.stack([decoded.T, -decoded.T]) * 448)
+        grad = backward(jnp.stack([cotangent, -cotangent]))[0]
+        np.testing.assert_array_equal(grad, jnp.stack([decoded, -decoded]) * 57344)
+
+    def test_scalar_frozen_operand_preserves_outer_product_and_gradient(self) -> None:
+        encoding = Encoding(formats.get("int4"), (ScaleLevel(Tensor()),))
+        q = QArray.from_parts(jnp.int4(3), jnp.float32(0.5), encoding)
+        x = jnp.array([1.0, -2.0])
+
+        def product(a):
+            return dot_general(q, a, (((), ()), ((), ())), policy=_ALL_HP_POLICY)
+
+        y, pullback = jax.vjp(jax.jit(product), x)
+        np.testing.assert_array_equal(y, 1.5 * x)
+        np.testing.assert_array_equal(pullback(jnp.ones_like(y))[0], 1.5)
+
+    @pytest.mark.parametrize("backend", ["native", "emulated"])
+    def test_frozen_activation_scales_keep_their_own_cotangent(
+        self, backend: _policy.BackendName
+    ) -> None:
+        # Each example contributes exactly I. Combining dY across lanes
+        # before E5M2 casting would erase the first example completely.
+        eye = jnp.eye(16)
+        enc = Encoding(formats.get("fp8_e4m3fn"), (ScaleLevel(Tensor()),))
+        activations = jax.vmap(
+            lambda scale: QArray.from_parts(
+                eye.astype(jnp.float8_e4m3fn), scale.reshape((1, 1)), enc
+            )
+        )(jnp.array([2.0**40, 1.0]))
+        dy = jnp.stack([eye * 2.0**-40, eye])
+
+        def loss(w, xs):
+            y = jax.vmap(
+                lambda x: linear(x, w, policy=presets.fp8_tensorwise, backend=backend)
+            )(xs)
+            return jnp.sum(y * dy)
+
+        dw = jax.jit(jax.grad(loss))(eye, activations)
+        np.testing.assert_allclose(dw, 2 * eye, rtol=2e-6)
+
+    @pytest.mark.parametrize("backend", ["native", "emulated"])
+    def test_frozen_quartet_pullback_resolves_high_precision_before_rotation(
+        self, backend: _policy.BackendName
+    ) -> None:
+        w = QArray.from_parts(
+            (2 * jnp.eye(16)).astype(jnp.float4_e2m1fn),
+            jnp.ones((16, 1), jnp.float8_e4m3fn),
+            core_presets.nvfp4.encoding,
+            global_scale=jnp.array([[0.25]]),
+        )
+        policy = replace(presets.nvfp4_quartet_ii, qarray_bwd="dequantize_hp")
+        x = jnp.ones((3, 16))
+        dy = jnp.arange(x.size, dtype=x.dtype).reshape(x.shape)
+        info = explain_policy(policy, x, w, backend=backend)
+        assert info.grad_lhs.lowering == "high_precision"
+        # This pullback no longer runs an RHT or needs a key.
+        _, pullback = jax.vjp(
+            jax.jit(lambda a: linear(a, w, policy=policy, backend=backend)), x
+        )
+        np.testing.assert_array_equal(pullback(dy)[0], dy / 2)
 
     def test_frozen_qarray_inference_qlora_and_bwd_guards(self) -> None:
         rng = np.random.default_rng(88)
@@ -1719,13 +2148,19 @@ class TestAutodiffVmapCoalescingAndQArrayIsolation:
             qarray_bwd="dequantize_hp",
         )
 
-        # Stacked lax.scan over odd-shaped int4 & asymmetric uint4 QArrays (whole-byte residual widening).
+        # Only CPU can slice a pre-stacked 84.5-byte int4 array. The CUDA
+        # suite scans aligned slices and also builds odd residuals in the body.
+        cpu = jax.devices("cpu")[0]
         for sp_sub in (sp_i4, sp_u4):
-            w_stack = jnp.asarray(rng.normal(size=(3, 13, 13)), dtype=jnp.bfloat16)
+            w_stack = jnp.asarray(
+                rng.normal(size=(3, 13, 13)), dtype=jnp.bfloat16, device=cpu
+            )
             q_stack = jax.jit(jax.vmap(lambda wi, sp_s=sp_sub: quantize(wi, sp_s)))(
                 w_stack
             )
-            x_odd = jnp.asarray(rng.normal(size=(5, 13)), dtype=jnp.bfloat16)
+            x_odd = jnp.asarray(
+                rng.normal(size=(5, 13)), dtype=jnp.bfloat16, device=cpu
+            )
 
             def _scan_loss(x0: jax.Array, qs: QArray = q_stack) -> jax.Array:
                 def _step(carry: jax.Array, q_layer: QArray) -> tuple[jax.Array, None]:
@@ -1737,7 +2172,7 @@ class TestAutodiffVmapCoalescingAndQArrayIsolation:
                 return jnp.sum(xf.astype(jnp.float32) ** 2)
 
             gx_odd = jax.jit(jax.grad(_scan_loss))(x_odd)
-            assert gx_odd.shape == x_odd.shape and jnp.all(jnp.isfinite(gx_odd))
+            assert_int4_scan_gradient(gx_odd, x_odd, w_stack, signed=sp_sub is sp_i4)
 
         # NF4 (emulated) and asymmetric uint4 (native HIGH_PRECISION) dequantize before padding.
         qw_nf4 = jax.jit(lambda a: quantize(a, core_presets.nf4))(w)
@@ -1927,7 +2362,8 @@ class TestTracingStatisticalOraclesAndMultiDeviceCPU:
                 lambda xb, b: jax.vmap(
                     lambda xi: linear(xi, b, policy=presets.nvfp4, backend="native")
                 )(xb)
-            )
+            ),
+            platforms=("cpu",),
         )(
             jax.ShapeDtypeStruct((sym_b, 16, 64), jnp.bfloat16),
             jax.ShapeDtypeStruct((48, 64), jnp.bfloat16),
@@ -2094,8 +2530,9 @@ class TestTracingStatisticalOraclesAndMultiDeviceCPU:
                 ),
                 jnp.float32,
             )[0]
-            gx_ref = np.asarray(dy_in @ w_t_q.T)
-            gw_ref = np.asarray(dy_in.T @ x_t_q.T)
+            dy_ref = np.asarray(dy_in, np.float64)
+            gx_ref = dy_ref @ np.asarray(w_t_q.T)
+            gw_ref = dy_ref.T @ np.asarray(x_t_q.T)
             for name, samples, ref in (
                 ("grad_lhs", gxs, gx_ref),
                 ("grad_rhs", gws, gw_ref),
@@ -2136,11 +2573,14 @@ class TestTracingStatisticalOraclesAndMultiDeviceCPU:
             dy_sym,
         )
 
-        # 3. Joint (k_rht, k_sr) Quartet II (MS-EDEN + RHT(128)) unbiasedness at |dY|=1.0 and 1e-5
+        # Quartet II §4 conditions the two MS-EDEN products on the saved
+        # forward casts. The deterministic Four-Over-Six bias remains.
+        x_fwd = _ref_decoded_four_over_six(x_m)
+        w_fwd = _ref_decoded_four_over_six(w_m)
         for scale in (1.0, 1e-5):
             dy_s = dy_m * jnp.float32(scale)
-            gx_fp32 = np.asarray(dy_s @ w_m)
-            gw_fp32 = np.asarray(dy_s.T @ x_m)
+            gx_fp32 = np.asarray(dy_s) @ w_fwd
+            gw_fp32 = np.asarray(dy_s).T @ x_fwd
 
             def _bwd_q2(
                 k: jax.Array, dy_cur: jax.Array = dy_s
@@ -2507,3 +2947,261 @@ class TestTracingStatisticalOraclesAndMultiDeviceCPU:
                 rtol=2e-2,
                 atol=5e-3,
             )
+
+
+def _observed_loss(loss, params, count, factor, reference=None, *batch):
+    from benchmarks.fp8_observation import observation_transform
+
+    def scaled(p, _, state, key, quant_key, scale, frozen, ref, *inputs):
+        value = loss(p, *inputs)
+        return value * scale, (value, state)
+
+    transform = observation_transform(count, delayed=reference is not None, margin=0)
+    if reference is None:
+        reference = jnp.ones((count, 3))
+    return jax.jit(transform(scaled))(
+        params, None, None, None, None, jnp.float32(factor), None, reference, *batch
+    )
+
+
+def test_observed_rematerialized_scan_matches_explicit_pullbacks():
+    from benchmarks.fp8_observation import site
+
+    x = jnp.ones((2, 4), jnp.bfloat16)
+    weights = jnp.stack([f * jnp.eye(4, dtype=x.dtype) for f in (0.25, 2, 0.5, 4)])
+
+    def product(a, b):
+        with site(0, scanned=True):
+            return linear(a, b, policy=presets.fp8_tensorwise, backend="emulated")
+
+    def loss(p):
+        def project(a, b):
+            return jax.jit(jax.checkpoint(product))(a, b), None
+
+        def block(a, b):
+            return jax.lax.scan(project, a, b)
+
+        y, _ = jax.lax.scan(block, x, p.reshape(2, 2, 4, 4))
+        return jnp.sum(y.astype(jnp.float32) ** 2)
+
+    factor = 32
+    ((_, grad), (peaks, seen, failed)) = _observed_loss(loss, weights, 4, factor)
+    # Explicit VJPs keep the incoming dY observable without inspecting a graph.
+    history = []
+    a = x
+    for w in weights:
+        y, pullback = jax.vjp(product, a, w)
+        history.append((a, w, pullback))
+        a = y
+    dy = (2 * factor) * a
+    expected = []
+    for h, w, pullback in reversed(history):
+        expected.append(
+            [np.max(np.abs(np.asarray(t, jnp.float32))) for t in (h, w, dy / factor)]
+        )
+        dy, dw = pullback(dy)
+        np.testing.assert_array_equal(grad[len(history) - len(expected)], dw)
+    np.testing.assert_allclose(peaks, expected[::-1], rtol=1e-5)
+    assert bool(seen.all()) and not bool(failed.any())
+
+
+def test_observed_delayed_fp8_scales_only_incoming_derivative_in_fp32():
+    from benchmarks.fp8_observation import site
+
+    def product(operands):
+        with site(0):
+            y = linear(*operands, policy=presets.fp8_tensorwise, backend="emulated")
+        return jnp.sum(y.astype(jnp.float32)) * 0.25
+
+    x = jnp.ones((1, 1), jnp.float16)
+    w = x / 8
+    # E5M2 scale is 2. At 2**16 loss scaling its effective value exceeds FP16.
+    ref = jnp.array([[56, 56, 2 * 57344]], jnp.float32)
+    for factor in (1, 32768, 65536):
+        ((_, (dx, dw)), (peaks, seen, failed)) = _observed_loss(
+            product, (x, w), 1, factor, ref
+        )
+        np.testing.assert_array_equal(peaks, [[1, 0.125, 0.25]])
+        assert bool(seen.all()) and not bool(failed.any())
+        np.testing.assert_array_equal(dx, [[factor / 32]])
+        np.testing.assert_array_equal(dw, [[factor / 4]])
+
+
+@pytest.mark.parametrize("backend", ["native", "emulated"])
+def test_delayed_fp8_resolves_small_derivatives_and_separate_operand_scales(backend):
+    from benchmarks.fp8_observation import site
+
+    def product(operands):
+        with site(0):
+            y = linear(*operands, policy=presets.fp8_tensorwise, backend=backend)
+        return jnp.sum(y) * 2.0**-80
+
+    x = jnp.full((2, 16), 2.0**-50)
+    w = jnp.full((16, 16), 2.0**-38)
+    ref = jnp.array([[2.0**-50, 2.0**-38, 2.0**-80]], jnp.float32)
+    ((_, (dx, dw)), (peaks, seen, failed)) = _observed_loss(product, (x, w), 1, 16, ref)
+    np.testing.assert_array_equal(peaks, ref)
+    assert bool(seen.all()) and not bool(failed.any())
+    np.testing.assert_allclose(dx, 16 * 16 * 2.0**-118, rtol=2e-6)
+    np.testing.assert_allclose(dw, 2 * 16 * 2.0**-130, rtol=2e-6)
+
+
+def test_delayed_fp8_and_shared_current_emulate_the_same_batch_grid():
+    from benchmarks.fp8_observation import observation_transform, site
+
+    def loss(operands, visible, state, key, quant_key, scale, frozen, ref, dy):
+        x, w = operands
+
+        def project(row):
+            with site(0):
+                return linear(row, w, policy=presets.fp8_tensorwise, backend="emulated")
+
+        y = jax.vmap(project)(x)
+        return scale * jnp.sum(y * dy), y
+
+    # Both X and dY underflow on the second row only when sharing the
+    # grid. A half-unit history and margin 1 yield unit capacity under
+    # Transformer Engine's (limit / amax) / 2**margin rule. Decode both
+    # operands before multiplication to recover exact ones.
+    x = jnp.stack([jnp.ones(4), jnp.full((4,), 2.0**-40)])
+    operands = x, jnp.eye(4)
+    reference = jnp.full((1, 3), 0.5)
+    for delayed in (False, True):
+        measure = jax.jit(observation_transform(1, delayed=delayed, margin=1)(loss))
+        ((_, y), (dx, dw)), (peaks, seen, failed) = measure(
+            operands, None, None, None, None, jnp.float32(1), None, reference, x
+        )
+        np.testing.assert_array_equal(peaks, 1)
+        assert bool(seen.all()) and not bool(failed.any())
+        for result in (y, dx):
+            np.testing.assert_array_equal(result[0], 1)
+            np.testing.assert_array_equal(result[1], 0)
+        np.testing.assert_array_equal(dw, 1)
+
+
+def test_observed_shared_site_tracks_max_across_calls_and_unseen_branches():
+    from benchmarks.fp8_observation import site
+
+    def loss(w, flag):
+        def project(idx, x):
+            with site(idx):
+                return linear(x, w, policy=presets.fp8_tensorwise, backend="emulated")
+
+        x = jnp.ones((2, 4))
+        y = project(0, 2 * x) + project(0, x)
+        z = jax.lax.cond(flag, lambda a: project(1, a), lambda a: a, x)
+        return (y + z).sum()
+
+    w = jnp.eye(4)
+    for flag in (True, False):
+        ((_, dw), (peaks, seen, _)) = _observed_loss(loss, w, 2, 1, None, flag)
+        np.testing.assert_array_equal(peaks[0], [2, 1, 1])
+        np.testing.assert_array_equal(seen[1], flag)
+        np.testing.assert_array_equal(peaks[1], float(flag))
+        np.testing.assert_array_equal(dw, jax.grad(loss)(w, flag))
+
+
+def test_delayed_fp8_replays_device_loop_and_distinguishes_cold_and_live_zero():
+    from benchmarks.fp8_observation import observed_value_and_grad, seed_amax, site
+
+    def loss(w, x):
+        with site(0):
+            return linear(x, w, policy=presets.fp8_tensorwise, backend="emulated").sum()
+
+    w, x = jnp.eye(4), jnp.ones((2, 4))
+    with pytest.raises(ValueError, match="positive initial maximum"):
+        seed_amax(loss, 1, w, x * 0)
+
+    measure = observed_value_and_grad(loss, 1, margin=0)
+    seed = seed_amax(loss, 1, w, x)
+
+    def step(reference, batch):
+        result, (peaks, seen, failed) = measure(w, batch, reference=reference)
+        return jnp.maximum(reference, peaks), (result, peaks, seen, failed)
+
+    levels = jnp.array([0, 0.125, 1, 2, 2, 0])
+    _, ((losses, grads), peaks, seen, failed) = jax.jit(
+        lambda history, xs: jax.lax.scan(step, history, xs)
+    )(seed, levels[:, None, None] * x)
+
+    # The first doubled batch clips against its previous limit. The next
+    # sees the new maximum. The zero batches are present in both products.
+    effective = np.array([0, 0.125, 1, 1, 2, 0])
+    np.testing.assert_allclose(losses, 8 * effective, rtol=2e-6)
+    expected = np.broadcast_to(2 * effective[:, None, None], grads.shape)
+    np.testing.assert_allclose(grads, expected, rtol=2e-6)
+    assert bool(seen.all())
+    np.testing.assert_array_equal(peaks[:, 0, 0], levels)
+    np.testing.assert_array_equal(peaks[:, 0, 1:], 1)
+    np.testing.assert_array_equal(np.argwhere(failed), [[3, 0, 0]])
+
+
+def test_observed_nonfinite_peak_cannot_seed_or_trigger_a_range_retry():
+    from benchmarks.fp8_observation import observed_value_and_grad, seed_amax, site
+
+    def loss(w, x):
+        with site(0):
+            return linear(x, w, policy=presets.fp8_tensorwise, backend="emulated").sum()
+
+    # A vectorized max can discard one interior NaN on CPU.
+    w, x = jnp.eye(128), jnp.ones((128, 128))
+    invalid = x.at[0, 31].set(jnp.nan)
+    with pytest.raises(ValueError, match="positive initial maximum"):
+        seed_amax(loss, 1, w, invalid)
+
+    measure = jax.jit(observed_value_and_grad(loss, 1, margin=0))
+    reference = jnp.ones((1, 3))
+    _, (peaks, seen, failed) = measure(w, invalid, reference=reference)
+    assert bool(seen.all()) and not bool(failed.any())
+    np.testing.assert_array_equal(jnp.isfinite(peaks), [[False, True, True]])
+    _, (peaks, _, _) = measure(w, x, reference=reference)
+    np.testing.assert_array_equal(peaks, reference)
+
+
+def test_observed_site_declarations_cannot_shadow_or_overlap():
+    from benchmarks.fp8_observation import observed_value_and_grad, site
+
+    def product(x, w):
+        with site(0, scanned=True):
+            return linear(x, w, policy=presets.fp8_tensorwise, backend="emulated"), None
+
+    def overlap(w, x):
+        y, _ = jax.lax.scan(product, x, jnp.stack([w, 2 * w]))
+        with site(1):
+            return linear(y, w, policy=presets.fp8_tensorwise, backend="emulated").sum()
+
+    def nested(w, x):
+        with site(1):
+            return product(x, w)[0].sum()
+
+    for loss, error in ((overlap, "overlap"), (nested, "nested")):
+        with pytest.raises(ValueError, match=error):
+            observed_value_and_grad(loss, 2)(jnp.eye(4), jnp.ones((2, 4)))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_observed_independent_batching_reports_missing_products(nested):
+    from benchmarks.fp8_observation import site
+
+    def loss(w):
+        def project(x):
+            with site(0):
+                return linear(
+                    x,
+                    w,
+                    policy=presets.fp8_tensorwise,
+                    backend="emulated",
+                    vmap_axes="independent",
+                )
+
+        x = jnp.ones((2, 4))
+        if nested:
+            # One live product covers the same slot. A hidden independent
+            # call must still fail before it can silently escape observation.
+            with site(0):
+                y = linear(x, w, policy=presets.fp8_tensorwise, backend="emulated")
+            return (y + jax.jit(jax.vmap(project))(7 * x)).sum()
+        return jax.vmap(project)(x).sum()
+
+    with pytest.raises(ValueError, match="lost its primitive|Missing live forward"):
+        _observed_loss(loss, jnp.eye(4), 1, 1)

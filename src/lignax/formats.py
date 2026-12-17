@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
@@ -97,6 +98,20 @@ class Format(Protocol):
     def to_descriptor(self) -> dict[str, Any]: ...
 
 
+def _widen_codes(values: Array) -> Array:
+    """Keep sub-byte conversions correct inside fused CUDA reductions."""
+    if values.dtype == jnp.int4:
+        # A fused signed read can drop the upper nibble of each byte.
+        # Read both lanes as unsigned, then sign-extend in a full byte.
+        lanes = values.astype(jnp.uint4)
+        return (lanes.astype(jnp.int8) ^ 8) - 8
+    if values.dtype in (jnp.int2, jnp.uint2):
+        # Even on JAX 0.12.1, fusing a two-bit read with isfinite + all
+        # can crash the CUDA compiler. Separate the read after widening.
+        return jax.lax.optimization_barrier(values.astype(jnp.int8))
+    return values
+
+
 @dataclass(frozen=True)
 class IntFormat:
     """Fixed-width integer element format (signed/unsigned, full/narrow)."""
@@ -177,10 +192,13 @@ class IntFormat:
         q = q_float32.astype(jnp.float32)
         q = jnp.where(jnp.isnan(q), jnp.float32(0.0), q)
         q = _hard_clip(q, jnp.float32(self.qmin), jnp.float32(self.qmax))
+        # A fused reduction can also corrupt the output of a native 2-bit cast.
+        if self.bits == 2 and jax.__version_info__ < (0, 12, 1):
+            q = jax.lax.optimization_barrier(q.astype(jnp.int8))
         return q.astype(jnp.dtype(self.native_dtype))
 
     def decode(self, codes: Array) -> Array:
-        return codes.astype(jnp.float32)
+        return _widen_codes(codes).astype(jnp.float32)
 
     def to_descriptor(self) -> dict[str, Any]:
         return {
@@ -357,6 +375,21 @@ class FloatFormat:
         return {"kind": "float", "name": self.name}
 
 
+@jax.jit(static_argnames=("levels",))
+def _nearest_small_codebook(x: Array, levels: tuple[float, ...]) -> Array:
+    # A short chain of comparisons fuses into packing. Dynamic lookups can
+    # materialize several full-size float32 and index buffers on GPU.
+    index = jnp.int32(0)
+    for hi, (lower, upper) in enumerate(pairwise(levels), 1):
+        # Comparing distances preserves even-index ties at FP32 boundaries
+        # where rounding a precomputed midpoint can change the winning code.
+        d_lo = x - jnp.float32(lower)
+        d_hi = jnp.float32(upper) - x
+        higher = d_hi < d_lo if hi % 2 else d_hi <= d_lo
+        index = jnp.where(higher, jnp.int32(hi), index)
+    return index
+
+
 @dataclass(frozen=True)
 class CodebookFormat:
     """Lookup-table non-uniform element grid (Layer 4.2 provisional)."""
@@ -427,6 +460,8 @@ class CodebookFormat:
     def _quantize_to_indices(
         self, x: Array, lvls: Array, rounding: str, key: Array | None
     ) -> Array:
+        if rounding == "nearest" and len(self.levels) <= 16:
+            return _nearest_small_codebook(x, self.levels)
         x_clamped = _hard_clip(x, lvls[0], lvls[-1])
         out_sharding = _explicit_iota_sharding(x, x.shape)
 

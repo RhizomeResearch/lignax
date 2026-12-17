@@ -305,6 +305,7 @@ def _combine_pair(left: Any, right: Any) -> Any:
                 compute_dtype=left.compute_dtype,
                 packed=left.packed,
                 pad_last=left.pad_last,
+                unpacked_tail_shape=left.unpacked_tail_shape,
             )
         if isinstance(left, StaticQuantizer) and isinstance(right, StaticQuantizer):
             return StaticQuantizer(

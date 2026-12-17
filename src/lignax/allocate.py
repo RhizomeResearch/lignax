@@ -94,10 +94,20 @@ def _require_positive_finite_float(val: Any, name: str) -> float:
     return f
 
 
-def _f64_at_least_int(val: int) -> float:
-    """Return the smallest IEEE-754 ``float64`` whose exact integer value is ``>= val``."""
-    f = float(val)
-    return math.nextafter(f, math.inf) if round(f) < val else f
+def _cost(value: Any, name: str, *, signed: bool = False) -> float:
+    """Keep integral budgets and costs exact even beyond binary64's integer range."""
+    if type(value) is int and abs(value) >= 1 << 53:
+        if (not signed and value < 0) or abs(value) > float(np.finfo(np.float64).max):
+            raise ValueError(f"{name} must be a finite cost in range")
+        return value
+    checked = _require_finite_float if signed else _require_nonneg_finite_float
+    return checked(value, name)
+
+
+def _cost_total(values: Sequence[float], *, integral: bool) -> float:
+    if integral:
+        return sum(map(round, values))
+    return math.fsum(values)
 
 
 def _validate_metadata_dict(meta: Any, label: str) -> dict[str, Any]:
@@ -143,9 +153,7 @@ class CandidateScore:
         clean_costs: dict[str, float] = {}
         for k, v in self.costs.items():
             _require_nonempty_str(k, "CandidateScore.costs key")
-            clean_costs[k] = _require_nonneg_finite_float(
-                v, f"CandidateScore.costs[{k!r}]"
-            )
+            clean_costs[k] = _cost(v, f"CandidateScore.costs[{k!r}]")
         object.__setattr__(self, "costs", clean_costs)
         object.__setattr__(
             self,
@@ -279,16 +287,7 @@ class SensitivityTable:
     _max_costs: dict[str, float] = field(
         init=False, repr=False, compare=False, hash=False
     )
-    _min_int_costs: dict[str, int] = field(
-        init=False, repr=False, compare=False, hash=False
-    )
-    _max_int_costs: dict[str, int] = field(
-        init=False, repr=False, compare=False, hash=False
-    )
     _integral_cost_keys: frozenset[str] = field(
-        init=False, repr=False, compare=False, hash=False
-    )
-    _safe_int64_cost_keys: frozenset[str] = field(
         init=False, repr=False, compare=False, hash=False
     )
     _group_ids: tuple[str, ...] = field(
@@ -417,49 +416,30 @@ class SensitivityTable:
                 min_lists[k].append(lo_k)
                 max_lists[k].append(hi_k)
 
-        min_int_costs = {
-            k: sum(round(v) for v in min_lists[k]) for k, ok in is_int_key.items() if ok
-        }
-        max_int_costs = {
-            k: sum(round(v) for v in max_lists[k]) for k, ok in is_int_key.items() if ok
-        }
         min_costs = {
-            k: (
-                float(min_int_costs[k])
-                if is_int_key[k]
-                else float(math.fsum(min_lists[k]))
-            )
-            for k in cost_keys
+            k: _cost_total(min_lists[k], integral=is_int_key[k]) for k in cost_keys
         }
         max_costs = {
-            k: (
-                float(max_int_costs[k])
-                if is_int_key[k]
-                else float(math.fsum(max_lists[k]))
-            )
-            for k in cost_keys
+            k: _cost_total(max_lists[k], integral=is_int_key[k]) for k in cost_keys
         }
-        safe_i64_limit = 4_000_000_000_000_000_000
+        # The fast path has a bounded *sum*, so cumulative upgrade costs
+        # also fit. Larger integral costs use Python integers throughout.
+        columns = {}
+        for k, values in flat_cost_lists.items():
+            if not is_int_key[k]:
+                columns[k] = np.asarray(values, dtype=np.float64)
+            elif max_costs[k] <= np.iinfo(np.int64).max:
+                columns[k] = np.asarray(values, dtype=np.int64)
+            else:
+                columns[k] = np.asarray(list(map(round, values)), dtype=object)
 
         object.__setattr__(self, "groups", groups_t)
         object.__setattr__(self, "_min_costs", min_costs)
         object.__setattr__(self, "_max_costs", max_costs)
-        object.__setattr__(self, "_min_int_costs", min_int_costs)
-        object.__setattr__(self, "_max_int_costs", max_int_costs)
         object.__setattr__(
             self,
             "_integral_cost_keys",
             frozenset(k for k, ok in is_int_key.items() if ok),
-        )
-        object.__setattr__(
-            self,
-            "_safe_int64_cost_keys",
-            frozenset(
-                k
-                for k, ok in is_int_key.items()
-                if ok
-                and max(abs(min_int_costs[k]), abs(max_int_costs[k])) <= safe_i64_limit
-            ),
         )
         object.__setattr__(self, "_group_ids", tuple(group_ids))
         object.__setattr__(
@@ -473,14 +453,7 @@ class SensitivityTable:
         object.__setattr__(
             self, "_flat_choice_codes", np.asarray(flat_codes, dtype=np.int32)
         )
-        object.__setattr__(
-            self,
-            "_flat_costs",
-            {
-                k: np.asarray(vals, dtype=np.float64)
-                for k, vals in flat_cost_lists.items()
-            },
-        )
+        object.__setattr__(self, "_flat_costs", columns)
         object.__setattr__(
             self,
             "metadata",
@@ -770,7 +743,9 @@ def score_fisher_diagonal(
             msg = "fisher_diag entries must be non-negative"
             raise ValueError(msg)
     delta = q_f32 - ref_f32
-    return jnp.sum(f_f32 * (delta * delta), dtype=jnp.float32)
+    # Form the weighted residual first. Squaring a tiny or large error
+    # directly can underflow or overflow before the diagonal rescales it.
+    return jnp.sum((f_f32 * delta) * delta, dtype=jnp.float32)
 
 
 def candidate_storage_bits(
@@ -812,12 +787,14 @@ def budget_from_avg_bits(total_params: int, avg_bits: float) -> float:
     if type(total_params) is not int or total_params < 0:
         msg = f"total_params must be a non-negative int, got {total_params!r}"
         raise ValueError(msg)
-    return float(total_params) * _require_positive_finite_float(avg_bits, "avg_bits")
+    bits = _require_positive_finite_float(avg_bits, "avg_bits")
+    return total_params * (round(bits) if bits.is_integer() else bits)
 
 
 def budget_from_bytes(nbytes: float) -> float:
     """Convert a byte budget into bits."""
-    return _require_nonneg_finite_float(nbytes, "nbytes") * 8.0
+    size = _cost(nbytes, "nbytes")
+    return (round(size) if size.is_integer() else size) * 8
 
 
 # ---------------------------------------------------------------------------
@@ -840,11 +817,7 @@ def _validate_cost_map(
     out: dict[str, float] = {}
     for k, v in m.items():
         _require_nonempty_str(k, f"{label} key")
-        out[k] = (
-            _require_finite_float(v, f"{label}[{k!r}]")
-            if allow_neg
-            else _require_nonneg_finite_float(v, f"{label}[{k!r}]")
-        )
+        out[k] = _cost(v, f"{label}[{k!r}]", signed=allow_neg)
     return out
 
 
@@ -1246,6 +1219,16 @@ def _table_cost_bounds(
     return dict(table._min_costs), dict(table._max_costs)
 
 
+def _budget_slack(budget: float, cost: float) -> float:
+    if budget.is_integer() and type(cost) is int:
+        return round(budget) - cost
+    return budget - cost
+
+
+def _binding(slack: float, budget: float) -> bool:
+    return abs(slack) <= 1e-3 * abs(budget)
+
+
 def _summarize_assignment(
     table: SensitivityTable,
     selected: Sequence[CandidateScore],
@@ -1260,48 +1243,27 @@ def _summarize_assignment(
 ]:
     choices: dict[str, str] = {}
     choice_hist: dict[str, int] = {}
-    total_damage = 0.0
-    cost_keys = tuple(table.cost_units.keys())
-    int_keys = table._integral_cost_keys
-    use_int_budget = {
-        k: (k in int_keys and float(b_val).is_integer())
-        for k, b_val in target_budgets.items()
-    }
-
-    int_sums = {k: 0 for k in cost_keys if k in int_keys}
-    flt_sums = {k: 0.0 for k in cost_keys if k not in int_keys}
+    total_damage = math.fsum(c.damage for c in selected)
     for g, cand in zip(table.groups, selected, strict=True):
         cid = cand.choice_id
         choices[g.group_id] = cid
         choice_hist[cid] = choice_hist.get(cid, 0) + len(g.members)
-        total_damage += cand.damage
-        c_costs = cand.costs
-        for k in int_sums:
-            int_sums[k] += round(c_costs[k])
-        for k in flt_sums:
-            flt_sums[k] += c_costs[k]
     achieved = {
-        k: (float(int_sums[k]) if k in int_sums else flt_sums[k]) for k in cost_keys
+        k: _cost_total(
+            [c.costs[k] for c in selected], integral=k in table._integral_cost_keys
+        )
+        for k in table.cost_units
     }
-
-    slack: dict[str, float] = {}
-    binding: list[str] = []
-    for k, b_val in target_budgets.items():
-        if use_int_budget[k]:
-            s_val = float(round(b_val) - int_sums[k])
-        else:
-            s_val = float(b_val) - achieved[k]
-        slack[k] = s_val
-        scale = max(abs(float(b_val)), 1.0)
-        if abs(s_val) <= 1e-3 * scale:
-            binding.append(k)
-
+    slack = {k: _budget_slack(v, achieved[k]) for k, v in target_budgets.items()}
+    binding = tuple(
+        sorted(k for k, v in slack.items() if _binding(v, target_budgets[k]))
+    )
     return (
         choices,
         total_damage,
         achieved,
         slack,
-        tuple(sorted(binding)),
+        binding,
         choice_hist,
     )
 
@@ -1362,29 +1324,89 @@ def _trusted_allocation_result(
 
 @dataclass(frozen=True)
 class _CompiledHullIndex:
-    is_safe_i64: bool
-    rows: np.ndarray
-    p_len: np.ndarray
-    p_cost_flt: np.ndarray
-    p_cost_i64: np.ndarray
-    p_damage: np.ndarray
-    p_choice_code: np.ndarray
-    p_flat_idx: np.ndarray
-    next_dc_flt: np.ndarray
-    next_dc_i64: np.ndarray
-    hull_p: np.ndarray
+    # Pareto points in group and increasing cost order. The flat layout
+    # bounds space by the candidate count, even for very uneven groups.
+    source: np.ndarray
+    group: np.ndarray
+    cost: np.ndarray
+    damage: np.ndarray
+    first: np.ndarray
+    group_ids: tuple[str, ...]
+    # Endpoints of the lower hull's upgrades in decreasing benefit/cost order.
+    upgrades: np.ndarray
+    cumulative: np.ndarray
     pruned_dominated: int
-    min_i64: int
-    base_lp_damage: float
-    edge_g_idx: np.ndarray
-    edge_e_idx: np.ndarray
-    edge_next_p_idx: np.ndarray
-    edge_dc_flt: np.ndarray
-    edge_dc_i64: np.ndarray
-    edge_dd: np.ndarray
-    cum_dc_flt: np.ndarray
-    cum_dc_i64: np.ndarray
-    cum_dd: np.ndarray
+
+
+def _pareto_sources(
+    table: SensitivityTable, costs: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sort by cost, damage and choice ID, keeping strict record lows per group."""
+    groups = np.repeat(np.arange(len(table.groups)), table._cand_lens)
+    damage = table._flat_damage
+    order = np.arange(len(costs))
+    same = groups[1:] == groups[:-1]
+    if np.any(same & (costs[1:] <= costs[:-1])):
+        ids = np.asarray(table._unique_choice_ids, dtype=object)
+        rank = np.argsort(np.argsort(ids))
+        order = np.lexsort((rank[table._flat_choice_codes], damage, costs, groups))
+
+    # Prefix minima with a reset at each group boundary. Most sensitivity
+    # tables are already Pareto ordered and need no scan.
+    d = damage[order]
+    if np.any(same & (d[1:] >= d[:-1])):
+        best = d.copy()
+        span = 1
+        while span < int(table._cand_lens.max()):
+            np.minimum(
+                best[span:],
+                best[:-span],
+                out=best[span:],
+                where=groups[span:] == groups[:-span],
+            )
+            span *= 2
+        keep = np.r_[True, ~same | (d[1:] < best[:-1])]
+        return order[keep], groups[keep]
+    return order, groups
+
+
+def _hull_edges(groups, cost, damage, group_ids):
+    """Prune vertices on or above the chord between their two neighbours."""
+    hull = np.arange(len(groups))
+    while True:
+        left, right = hull[:-1], hull[1:]
+        same = groups[left] == groups[right]
+        delta = cost[right] - cost[left]
+        # Never divide across a boundary between groups.
+        slope = (damage[right] - damage[left]) / np.where(same, delta, 1).astype(
+            np.longdouble
+        )
+        remove = same[:-1] & same[1:] & (slope[:-1] >= slope[1:])
+        if not remove.any():
+            break
+        hull = hull[np.r_[True, ~remove, True]]
+
+    left, right, slope = left[same], right[same], slope[same]
+    # Stable ties preserve the prerequisite upgrades in a group.
+    order = np.argsort(slope, kind="stable")
+    if np.any(slope[order[:-1]] == slope[order[1:]]):
+        ids = np.asarray(group_ids, dtype=object)[groups[right]]
+        order = np.lexsort((ids, slope))
+    return left[order], right[order]
+
+
+def _prefix_costs(cost, first, start, end):
+    """Match the final cost summation at every searchable budget boundary."""
+    if not np.issubdtype(cost.dtype, np.floating):
+        return cost[first].sum() + np.cumsum(cost[end] - cost[start])
+
+    # Binary floats share a power-of-two denominator. Accumulate their
+    # integer numerators so e.g. 10,000 latency increments round just once.
+    ratios = [float(value).as_integer_ratio() for value in cost]
+    unit = max(d for _, d in ratios)
+    ticks = np.asarray([n * (unit // d) for n, d in ratios], dtype=object)
+    totals = ticks[first].sum() + np.cumsum(ticks[end] - ticks[start])
+    return np.fromiter((total / unit for total in totals), dtype=np.float64)
 
 
 def _get_hull_index(table: SensitivityTable, cost_key: str) -> _CompiledHullIndex:
@@ -1392,278 +1414,113 @@ def _get_hull_index(table: SensitivityTable, cost_key: str) -> _CompiledHullInde
     if cached is not None:
         return cached
 
-    is_safe_i64 = cost_key in table._safe_int64_cost_keys
-    g_count = len(table._group_ids)
-    cand_lens = table._cand_lens
-    k_max = int(cand_lens.max())
-    rows = np.arange(g_count, dtype=np.int32)
-    flat_cost_col = table._flat_costs[cost_key]
-    flat_dmg = table._flat_damage
-    flat_codes = table._flat_choice_codes
-    n_cands = int(flat_dmg.size)
-
-    if int(cand_lens.min()) == k_max:
-        costs_2d = flat_cost_col.reshape(g_count, k_max)
-        dmgs_2d = flat_dmg.reshape(g_count, k_max)
-        codes_2d = flat_codes.reshape(g_count, k_max)
-        fidx_2d = np.arange(n_cands, dtype=np.int32).reshape(g_count, k_max)
-        uniform_k = True
-    else:
-        mask_2d = np.arange(k_max, dtype=np.int32)[None, :] < cand_lens[:, None]
-        costs_2d = np.full((g_count, k_max), np.inf, dtype=np.float64)
-        dmgs_2d = np.full((g_count, k_max), np.inf, dtype=np.float64)
-        codes_2d = np.zeros((g_count, k_max), dtype=np.int32)
-        fidx_2d = np.zeros((g_count, k_max), dtype=np.int32)
-        costs_2d[mask_2d] = flat_cost_col
-        dmgs_2d[mask_2d] = flat_dmg
-        codes_2d[mask_2d] = flat_codes
-        fidx_2d[mask_2d] = np.arange(n_cands, dtype=np.int32)
-        uniform_k = False
-
-    if k_max > 1 and (
-        not uniform_k or not bool(np.all(costs_2d[:, :-1] < costs_2d[:, 1:]))
-    ):
-        uid = table._unique_choice_ids
-        uid_order = sorted(range(len(uid)), key=uid.__getitem__)
-        choice_lex_rank = np.empty(len(uid), dtype=np.int32)
-        for r_pos, u_idx in enumerate(uid_order):
-            choice_lex_rank[u_idx] = r_pos
-        order = np.lexsort((choice_lex_rank[codes_2d], dmgs_2d, costs_2d), axis=1)
-        costs_2d = np.take_along_axis(costs_2d, order, axis=1)
-        dmgs_2d = np.take_along_axis(dmgs_2d, order, axis=1)
-        codes_2d = np.take_along_axis(codes_2d, order, axis=1)
-        fidx_2d = np.take_along_axis(fidx_2d, order, axis=1)
-
-    p_cost = np.full((g_count, k_max), np.inf, dtype=np.float64)
-    p_dmg = np.full((g_count, k_max), np.inf, dtype=np.float64)
-    p_code = np.zeros((g_count, k_max), dtype=np.int32)
-    p_fidx = np.zeros((g_count, k_max), dtype=np.int32)
-    p_cost[:, 0] = costs_2d[:, 0]
-    p_dmg[:, 0] = dmgs_2d[:, 0]
-    p_code[:, 0] = codes_2d[:, 0]
-    p_fidx[:, 0] = fidx_2d[:, 0]
-    best_d = dmgs_2d[:, 0].copy()
-    p_len = np.ones(g_count, dtype=np.int32)
-    pruned_dominated = 0
-
-    for k in range(1, k_max):
-        valid_k = k < cand_lens
-        keep = valid_k & (dmgs_2d[:, k] < best_d)
-        pruned_dominated += int(np.count_nonzero(valid_k & ~keep))
-        if np.any(keep):
-            pos = p_len[keep]
-            p_cost[keep, pos] = costs_2d[keep, k]
-            p_dmg[keep, pos] = dmgs_2d[keep, k]
-            p_code[keep, pos] = codes_2d[keep, k]
-            p_fidx[keep, pos] = fidx_2d[keep, k]
-            best_d[keep] = dmgs_2d[keep, k]
-            p_len[keep] = pos + 1
-
-    k_p = int(p_len.max())
-    p_valid = np.arange(k_p, dtype=np.int32)[None, :] < p_len[:, None]
-    p_cost = np.where(p_valid, p_cost[:, :k_p], 0.0)
-    p_dmg = np.where(p_valid, p_dmg[:, :k_p], 0.0)
-    p_code = p_code[:, :k_p]
-    p_fidx = p_fidx[:, :k_p]
-    base_lp_damage = float(p_dmg[:, 0].sum())
-    p_cost_i64 = (
-        np.rint(p_cost).astype(np.int64)
-        if is_safe_i64
-        else np.zeros((g_count, k_p), dtype=np.int64)
-    )
-    min_i64 = int(p_cost_i64[:, 0].sum()) if is_safe_i64 else 0
-
-    next_dc_flt = np.full((g_count, k_p), np.inf, dtype=np.float64)
-    next_dc_i64 = np.full((g_count, k_p), np.iinfo(np.int64).max, dtype=np.int64)
-    if k_p > 1:
-        has_next = (np.arange(k_p - 1, dtype=np.int32)[None, :] + 1) < p_len[:, None]
-        next_dc_flt[:, :-1] = np.where(has_next, p_cost[:, 1:] - p_cost[:, :-1], np.inf)
-        if is_safe_i64:
-            next_dc_i64[:, :-1] = np.where(
-                has_next,
-                p_cost_i64[:, 1:] - p_cost_i64[:, :-1],
-                np.iinfo(np.int64).max,
-            )
-
-    h_c = np.empty((g_count, k_p), dtype=np.float64)
-    h_d = np.empty((g_count, k_p), dtype=np.float64)
-    h_p = np.zeros((g_count, k_p), dtype=np.int32)
-    h_c[:, 0] = p_cost[:, 0]
-    h_d[:, 0] = p_dmg[:, 0]
-    h_len = np.ones(g_count, dtype=np.int32)
-
-    for k in range(1, k_p):
-        active = k < p_len
-        cx = p_cost[:, k]
-        dy = p_dmg[:, k]
-        while True:
-            chk = np.flatnonzero(active & (h_len >= 2))
-            if chk.size == 0:
-                break
-            idx1 = h_len[chk] - 1
-            idx2 = idx1 - 1
-            c_prev, d_prev = h_c[chk, idx1], h_d[chk, idx1]
-            c_prev2, d_prev2 = h_c[chk, idx2], h_d[chk, idx2]
-            pop_sub = (d_prev - dy[chk]) * (c_prev - c_prev2) >= (d_prev2 - d_prev) * (
-                cx[chk] - c_prev
-            )
-            if not np.any(pop_sub):
-                break
-            h_len[chk[pop_sub]] -= 1
-        pos = h_len[active]
-        h_c[active, pos] = cx[active]
-        h_d[active, pos] = dy[active]
-        h_p[active, pos] = k
-        h_len[active] = pos + 1
-
-    k_h = int(h_len.max())
-    hull_p = h_p[:, :k_h]
-    if k_h > 1:
-        e_mask = np.arange(k_h - 1, dtype=np.int32)[None, :] < (h_len[:, None] - 1)
-        g_idx_raw, e_idx_raw = np.nonzero(e_mask)
-        g_idx = g_idx_raw.astype(np.int32)
-        e_idx = e_idx_raw.astype(np.int32)
-        p0_e = hull_p[g_idx, e_idx]
-        p1_e = hull_p[g_idx, e_idx + 1]
-        dc_flt = h_c[g_idx, e_idx + 1] - h_c[g_idx, e_idx]
-        dd_flt = h_d[g_idx, e_idx + 1] - h_d[g_idx, e_idx]
-        slopes = dd_flt / dc_flt
-        order_e = np.argsort(slopes, kind="mergesort")
-        s_sorted = slopes[order_e]
-        if s_sorted.size > 1 and bool(np.any(s_sorted[:-1] == s_sorted[1:])):
-            gids = table._group_ids
-            gid_order = sorted(range(g_count), key=gids.__getitem__)
-            g_lex_rank = np.empty(g_count, dtype=np.int32)
-            for r_pos, gi in enumerate(gid_order):
-                g_lex_rank[gi] = r_pos
-            order_e = np.lexsort((e_idx, g_idx, g_lex_rank[g_idx], slopes))
-        edge_g_idx = g_idx[order_e]
-        edge_e_idx = e_idx[order_e]
-        edge_next_p_idx = p1_e[order_e]
-        edge_dc_flt = dc_flt[order_e]
-        edge_dd = dd_flt[order_e]
-        cum_dc_flt = np.cumsum(edge_dc_flt)
-        cum_dd = np.cumsum(edge_dd)
-        edge_dc_i64 = (
-            p_cost_i64[edge_g_idx, edge_next_p_idx]
-            - p_cost_i64[edge_g_idx, p0_e[order_e]]
-            if is_safe_i64
-            else np.empty((0,), dtype=np.int64)
-        )
-        cum_dc_i64 = (
-            np.cumsum(edge_dc_i64) if is_safe_i64 else np.empty((0,), dtype=np.int64)
-        )
-    else:
-        edge_g_idx = np.empty((0,), dtype=np.int32)
-        edge_e_idx = np.empty((0,), dtype=np.int32)
-        edge_next_p_idx = np.empty((0,), dtype=np.int32)
-        edge_dc_flt = np.empty((0,), dtype=np.float64)
-        edge_dc_i64 = np.empty((0,), dtype=np.int64)
-        edge_dd = np.empty((0,), dtype=np.float64)
-        cum_dc_flt = np.empty((0,), dtype=np.float64)
-        cum_dc_i64 = np.empty((0,), dtype=np.int64)
-        cum_dd = np.empty((0,), dtype=np.float64)
-
+    column = table._flat_costs[cost_key]
+    source, group = _pareto_sources(table, column)
+    first = np.flatnonzero(np.r_[True, group[1:] != group[:-1]])
+    cost = column[source]
+    damage = table._flat_damage[source]
+    start, end = _hull_edges(group, cost, damage, table._group_ids)
+    cumulative = _prefix_costs(cost, first, start, end)
     compiled = _CompiledHullIndex(
-        is_safe_i64=is_safe_i64,
-        rows=rows,
-        p_len=p_len,
-        p_cost_flt=p_cost,
-        p_cost_i64=p_cost_i64,
-        p_damage=p_dmg,
-        p_choice_code=p_code,
-        p_flat_idx=p_fidx,
-        next_dc_flt=next_dc_flt,
-        next_dc_i64=next_dc_i64,
-        hull_p=hull_p,
-        pruned_dominated=pruned_dominated,
-        min_i64=min_i64,
-        base_lp_damage=base_lp_damage,
-        edge_g_idx=edge_g_idx,
-        edge_e_idx=edge_e_idx,
-        edge_next_p_idx=edge_next_p_idx,
-        edge_dc_flt=edge_dc_flt,
-        edge_dc_i64=edge_dc_i64,
-        edge_dd=edge_dd,
-        cum_dc_flt=cum_dc_flt,
-        cum_dc_i64=cum_dc_i64,
-        cum_dd=cum_dd,
+        source=source,
+        group=group,
+        cost=cost,
+        damage=damage,
+        first=first,
+        group_ids=table._group_ids,
+        upgrades=end,
+        cumulative=cumulative,
+        pruned_dominated=len(column) - len(source),
     )
     table._hull_cache[cost_key] = compiled
     return compiled
 
 
 def _fill_pareto_slack(
-    rows: np.ndarray,
-    pareto_idx_arr: np.ndarray,
-    p_cost_arr: np.ndarray,
-    p_dmg: np.ndarray,
-    p_len: np.ndarray,
-    next_dc: np.ndarray,
-    slack: float,
-    gids: tuple[str, ...],
-) -> int | float:
-    k_cols = p_dmg.shape[1]
-    if slack <= 0 or k_cols <= 1:
-        return slack
-    rows_e = np.flatnonzero(next_dc[rows, pareto_idx_arr] <= slack)
-    if rows_e.size == 0:
-        return slack
-
-    is_i64 = p_cost_arr.dtype == np.int64
-    j_row = np.arange(k_cols, dtype=np.int32)
-    j_all = j_row[None, :]
-    e_arange = np.arange(rows_e.size, dtype=np.int32)
-    cur_p = pareto_idx_arr[rows_e]
-    lim_e = p_len[rows_e]
-    c_sub = p_cost_arr[rows_e]
-    d_sub = p_dmg[rows_e]
-    dc_mat = c_sub - c_sub[e_arange, cur_p][:, None]
-    valid_u = (j_all > cur_p[:, None]) & (j_all < lim_e[:, None]) & (dc_mat <= slack)
-    dd_mat = d_sub[e_arange, cur_p][:, None] - d_sub
-    denom = np.where(valid_u, np.maximum(dc_mat.astype(np.float64), 1e-12), 1.0)
-    rates = np.where(valid_u, dd_mat / denom, -np.inf)
-
-    while slack > 0:
-        rates[dc_mat > slack] = -np.inf
-        flat_arg = int(rates.argmax())
-        e_pos, tgt_j = divmod(flat_arg, k_cols)
-        max_r = float(rates[e_pos, tgt_j])
-        if max_r == -np.inf:
+    idx: _CompiledHullIndex, chosen: np.ndarray, slack: float
+) -> float:
+    """Greedily spend remaining budget, including affordable non-hull choices."""
+    cost, damage = idx.cost, idx.damage
+    options = np.flatnonzero(np.arange(len(cost)) > chosen[idx.group])
+    while len(options) and slack > 0:
+        groups = idx.group[options]
+        current = chosen[groups]
+        extra = cost[options] - cost[current]
+        fits = (extra > 0) & (extra <= slack)
+        if not fits.any():
             break
-        tie_mask = rates == max_r
-        if int(np.count_nonzero(tie_mask)) > 1:
-            ties = np.argwhere(tie_mask)
-            best_key_t = (gids[int(rows_e[int(ties[0, 0])])], int(ties[0, 1]))
-            e_pos, tgt_j = int(ties[0, 0]), int(ties[0, 1])
-            for r_t in range(1, ties.shape[0]):
-                ep_c, tj_c = int(ties[r_t, 0]), int(ties[r_t, 1])
-                kt = (gids[int(rows_e[ep_c])], tj_c)
-                if kt < best_key_t:
-                    best_key_t = kt
-                    e_pos, tgt_j = ep_c, tj_c
-
-        win_i = int(rows_e[e_pos])
-        step_cost = dc_mat[e_pos, tgt_j]
-        slack = (
-            int(slack) - int(step_cost)
-            if is_i64
-            else max(0.0, float(slack) - float(step_cost))
-        )
-        pareto_idx_arr[win_i] = tgt_j
-
-        lim_i = int(lim_e[e_pos])
-        if tgt_j + 1 >= lim_i or next_dc[win_i, tgt_j] > slack:
-            rates[e_pos, :] = -np.inf
-        else:
-            dc_row = c_sub[e_pos] - c_sub[e_pos, tgt_j]
-            dc_mat[e_pos] = dc_row
-            v_row = (j_row > tgt_j) & (j_row < lim_i) & (dc_row <= slack)
-            dd_row = d_sub[e_pos, tgt_j] - d_sub[e_pos]
-            den_row = np.where(v_row, np.maximum(dc_row.astype(np.float64), 1e-12), 1.0)
-            rates[e_pos] = np.where(v_row, dd_row / den_row, -np.inf)
-
+        options, current, extra = options[fits], current[fits], extra[fits]
+        rates = (damage[current] - damage[options]) / extra.astype(np.longdouble)
+        best = np.flatnonzero(rates == rates.max())
+        pick = best[0]
+        if len(best) > 1:
+            pick = min(best, key=lambda i: idx.group_ids[idx.group[options[i]]])
+        target = options[pick]
+        chosen[idx.group[target]] = target
+        slack -= extra.item(pick)
     return slack
+
+
+def _round_split(
+    idx: _CompiledHullIndex, chosen: np.ndarray, target: int, slack: float
+) -> None:
+    """Try rounding the fractional group up in exchange for one downgrade."""
+    slack = _fill_pareto_slack(idx, chosen, slack)
+    cost, damage = idx.cost, idx.damage
+    row = idx.group[target]
+    current = chosen[row]
+    if target <= current:
+        return
+    need = cost.item(target) - cost.item(current) - slack
+    if need <= 0:
+        chosen[row] = target
+        return
+    previous = chosen[idx.group]
+    options = np.flatnonzero((idx.group != row) & (cost[previous] - cost >= need))
+    if len(options):
+        loss = damage[options] - damage[previous[options]]
+        best = int(loss.argmin())
+        if loss[best] < damage[current] - damage[target]:
+            chosen[row] = target
+            chosen[idx.group[options[best]]] = options[best]
+
+
+def _sum_column(values: np.ndarray) -> float:
+    if np.issubdtype(values.dtype, np.floating):
+        return math.fsum(values)
+    return int(values.sum())
+
+
+def _sweep_hull(idx: _CompiledHullIndex, budget: float) -> tuple[np.ndarray, float]:
+    taken = int(np.searchsorted(idx.cumulative, budget, side="right"))
+    chosen = idx.first.copy()
+    edges = idx.upgrades[:taken]
+    np.maximum.at(chosen, idx.group[edges], edges)
+    cost = idx.cost
+    if np.issubdtype(cost.dtype, np.floating):
+        slack = math.fsum([budget, *(-cost[chosen])])
+    else:
+        slack = _budget_slack(budget, int(cost[chosen].sum()))
+    if taken == len(idx.upgrades) or slack <= 0:
+        return chosen, math.fsum(idx.damage[chosen])
+
+    # Sum direct vertex damages. Starting at the all-cheap solution and
+    # subtracting upgrades loses tiny remaining errors on mixed scales.
+    target = int(idx.upgrades[taken])
+    row = idx.group[target]
+    delta = cost.item(target) - cost.item(chosen[row])
+    losses = idx.damage[chosen]
+    losses[row] = (delta - slack) / delta * losses[row] + slack / delta * idx.damage[
+        target
+    ]
+    lower = math.fsum(losses)
+    rounded = chosen.copy()
+    _round_split(idx, rounded, target, slack)
+    # An exchange at the last representable bit of a fractional budget
+    # can round upward. The preceding whole-edge prefix is always feasible.
+    if np.issubdtype(cost.dtype, np.floating) and math.fsum(cost[rounded]) > budget:
+        return chosen, lower
+    return rounded, lower
 
 
 def allocate_lp_hull(
@@ -1672,7 +1529,7 @@ def allocate_lp_hull(
     budget: float,
     cost_key: str = "storage_bits",
 ) -> AllocationResult:
-    """Zero-SciPy Sinha-Zoltners LP-hull single-budget allocator with exact LP lower bound."""
+    """Sinha-Zoltners single-budget LP relaxation and feasible discrete rounding."""
     t0 = time.perf_counter()
     if not isinstance(table, SensitivityTable):
         msg = f"table must be a SensitivityTable, got {type(table).__name__}"
@@ -1680,184 +1537,60 @@ def allocate_lp_hull(
     if type(cost_key) is not str or cost_key not in table.cost_units:
         msg = f"Unknown cost_key {cost_key!r}; available: {sorted(table.cost_units)}"
         raise ValueError(msg)
-    b_val = _require_finite_float(budget, "budget")
-
+    budget = _cost(budget, "budget", signed=True)
+    if cost_key in table._integral_cost_keys and budget.is_integer():
+        budget = round(budget)
     min_costs, max_costs = _table_cost_bounds(table)
     idx = _get_hull_index(table, cost_key)
-    is_int_col = cost_key in table._integral_cost_keys
-    if is_int_col:
-        limit_int = round(b_val) if float(b_val).is_integer() else math.floor(b_val)
-        below_min = limit_int < table._min_int_costs[cost_key]
-    else:
-        below_min = b_val < min_costs[cost_key]
-
-    if below_min:
+    if budget < min_costs[cost_key]:
         return _infeasible_result(
             "budget_below_minimum",
             t0=t0,
             min_costs=min_costs,
             max_costs=max_costs,
-            target_budgets={cost_key: b_val},
+            target_budgets={cost_key: budget},
             pruned_dominated=idx.pruned_dominated,
         )
 
-    use_i64 = (
-        is_int_col
-        and float(b_val).is_integer()
-        and idx.is_safe_i64
-        and abs(b_val) <= 4e18
-    )
-    b_target = round(b_val) if use_i64 else b_val
-    min_target = idx.min_i64 if use_i64 else min_costs[cost_key]
-
-    rows = idx.rows
-    n_groups = int(rows.size)
-    n_edges = int(idx.edge_g_idx.size)
-    p_cost = idx.p_cost_i64 if use_i64 else idx.p_cost_flt
-    next_dc = idx.next_dc_i64 if use_i64 else idx.next_dc_flt
-    edge_dc = idx.edge_dc_i64 if use_i64 else idx.edge_dc_flt
-    cum_dc = idx.cum_dc_i64 if use_i64 else idx.cum_dc_flt
-    p_dmg = idx.p_damage
-    gids = table._group_ids
-
-    lp_damage = idx.base_lp_damage
-    split_group: int | None = None
-    split_edge = 0
-    k_taken = 0
-    rem = b_target - min_target
-
-    if rem > 0 and n_edges > 0:
-        k_taken = int(np.searchsorted(cum_dc, rem, side="right"))
-        used = cum_dc[k_taken - 1].item() if k_taken > 0 else 0
-        if k_taken > 0:
-            lp_damage += float(idx.cum_dd[k_taken - 1])
-        leftover = rem - used
-        if leftover > 0 and k_taken < n_edges:
-            split_group = int(idx.edge_g_idx[k_taken])
-            split_edge = int(idx.edge_e_idx[k_taken])
-            lp_damage += (float(leftover) / float(edge_dc[k_taken])) * float(
-                idx.edge_dd[k_taken]
-            )
-
-    pareto_idx_arr = np.zeros(n_groups, dtype=np.int32)
-    if k_taken > 0:
-        np.maximum.at(
-            pareto_idx_arr,
-            idx.edge_g_idx[:k_taken],
-            idx.edge_next_p_idx[:k_taken],
-        )
-
-    if split_group is not None:
-        cur_cost = p_cost[rows, pareto_idx_arr].sum().item()
-        slack_avail = _fill_pareto_slack(
-            rows,
-            pareto_idx_arr,
-            p_cost,
-            p_dmg,
-            idx.p_len,
-            next_dc,
-            b_target - cur_cost,
-            gids,
-        )
-
-        # Check rounding split_group UP to next hull vertex paired with 1 cheapest downgrade.
-        up_p = int(idx.hull_p[split_group, split_edge + 1])
-        cur_split_p = int(pareto_idx_arr[split_group])
-        k_prev = p_dmg.shape[1] - 1
-        if up_p > cur_split_p and k_prev > 0 and int(pareto_idx_arr.max()) > 0:
-            d_gain_up = float(
-                p_dmg[split_group, cur_split_p] - p_dmg[split_group, up_p]
-            )
-            slack_used = int(slack_avail) if use_i64 else float(slack_avail)
-            need = (
-                p_cost[split_group, up_p].item()
-                - p_cost[split_group, cur_split_p].item()
-                - slack_used
-            )
-            if need > 0:
-                valid_dn = (
-                    np.arange(k_prev, dtype=np.int32)[None, :] < pareto_idx_arr[:, None]
-                )
-                valid_dn[split_group, :] = False
-                saved_ok = (
-                    p_cost[rows, pareto_idx_arr][:, None] - p_cost[:, :-1]
-                ) >= need
-                feas_dn = valid_dn & saved_ok
-                if np.any(feas_dn):
-                    d_loss_mat = np.where(
-                        feas_dn,
-                        p_dmg[:, :-1] - p_dmg[rows, pareto_idx_arr][:, None],
-                        np.inf,
-                    )
-                    best_i, best_j = divmod(int(np.argmin(d_loss_mat)), k_prev)
-                    best_loss = float(d_loss_mat[best_i, best_j])
-                    cur_total_d = float(p_dmg[rows, pareto_idx_arr].sum())
-                    if (
-                        best_loss < d_gain_up
-                        and (cur_total_d - d_gain_up + best_loss) < cur_total_d
-                    ):
-                        pareto_idx_arr[split_group] = up_p
-                        pareto_idx_arr[best_i] = best_j
-
-    upper_bound = float(p_dmg[rows, pareto_idx_arr].sum())
-    chosen_codes = idx.p_choice_code[rows, pareto_idx_arr]
-    uid_arr = np.asarray(table._unique_choice_ids, dtype=object)
-    choices = dict(zip(gids, uid_arr[chosen_codes].tolist(), strict=True))
-    cnts = np.bincount(
+    chosen, lp_damage = _sweep_hull(idx, budget)
+    upper_bound = math.fsum(idx.damage[chosen])
+    selected = idx.source[chosen]
+    chosen_codes = table._flat_choice_codes[selected]
+    names = np.asarray(table._unique_choice_ids, dtype=object)[chosen_codes]
+    choices = dict(zip(table._group_ids, names.tolist(), strict=True))
+    counts = np.bincount(
         chosen_codes,
         weights=table._member_counts,
         minlength=len(table._unique_choice_ids),
     )
     choice_hist = {
         cid: int(c)
-        for cid, c in zip(table._unique_choice_ids, cnts.tolist(), strict=True)
+        for cid, c in zip(table._unique_choice_ids, counts.tolist(), strict=True)
         if c > 0
     }
-
-    chosen_fidx = idx.p_flat_idx[rows, pareto_idx_arr]
-    achieved = {}
-    for k_col in table.cost_units:
-        col_sel = table._flat_costs[k_col][chosen_fidx]
-        if k_col in table._safe_int64_cost_keys:
-            achieved[k_col] = float(int(np.rint(col_sel).astype(np.int64).sum()))
-        elif k_col in table._integral_cost_keys:
-            achieved[k_col] = float(sum(round(v) for v in col_sel.tolist()))
-        else:
-            achieved[k_col] = float(col_sel.sum())
-
-    s_val = (
-        float(b_target - int(p_cost[rows, pareto_idx_arr].sum()))
-        if use_i64
-        else (float(b_val) - achieved[cost_key])
-    )
-    slack = {cost_key: s_val}
-    scale = max(abs(float(b_val)), 1.0)
-    binding = (cost_key,) if abs(s_val) <= 1e-3 * scale else ()
-
-    lower_bound = (
-        upper_bound
-        if split_group is None
-        else max(0.0, min(float(lp_damage), upper_bound))
-    )
+    achieved = {
+        k: _sum_column(column[selected]) for k, column in table._flat_costs.items()
+    }
+    slack = _budget_slack(budget, achieved[cost_key])
+    assert slack >= 0
+    lower_bound = max(0.0, min(lp_damage, upper_bound))
     gap = _optimality_gap(lower_bound, upper_bound)
     status: AllocationStatus = "optimal" if gap == 0.0 else "feasible"
-    stop_reason = "lp_vertex_exact" if gap == 0.0 else "lp_hull_rounded"
-
     return _trusted_allocation_result(
         choices=choices,
         report=AllocationReport(
             status=status,
-            stop_reason=stop_reason,
+            stop_reason="lp_vertex_exact" if gap == 0.0 else "lp_hull_rounded",
             elapsed_seconds=time.perf_counter() - t0,
             lower_bound=lower_bound,
             upper_bound=upper_bound,
             optimality_gap=gap,
             min_achievable_costs=min_costs,
             max_achievable_costs=max_costs,
-            target_budgets={cost_key: b_val},
+            target_budgets={cost_key: budget},
             achieved_budgets=achieved,
-            exact_budget_slack=slack,
-            binding_budgets=binding,
+            exact_budget_slack={cost_key: slack},
+            binding_budgets=(cost_key,) if _binding(slack, budget) else (),
             pruned_dominated_count=idx.pruned_dominated,
             choice_histogram=choice_hist,
         ),
@@ -1903,25 +1636,14 @@ def _exact_budget_overshoots(
     selected: Sequence[CandidateScore],
     budgets: Mapping[str, float],
 ) -> dict[str, float]:
-    overshoots: dict[str, float] = {}
-    int_keys = table._integral_cost_keys
-    for k, b_val in budgets.items():
-        bf = float(b_val)
-        if k in int_keys:
-            ach_int = sum(round(c.costs[k]) for c in selected)
-            if bf.is_integer():
-                diff_int = ach_int - round(bf)
-                if diff_int > 0:
-                    overshoots[k] = float(diff_int)
-            else:
-                limit_int = math.floor(bf)
-                if ach_int > limit_int:
-                    overshoots[k] = float(ach_int - limit_int) - (bf - float(limit_int))
-        else:
-            ach_flt = sum(c.costs[k] for c in selected)
-            diff_flt = ach_flt - bf
-            if diff_flt > 0.0:
-                overshoots[k] = diff_flt
+    overshoots = {}
+    for k, budget in budgets.items():
+        total = _cost_total(
+            [c.costs[k] for c in selected], integral=k in table._integral_cost_keys
+        )
+        slack = _budget_slack(budget, total)
+        if slack < 0:
+            overshoots[k] = -slack
     return overshoots
 
 
@@ -1945,7 +1667,9 @@ def _greedy_downgrade_repair(
             k: sum(round(c.costs[k]) for c in cur_sel) for k in budgets if k in int_keys
         }
         cur_totals_flt = {
-            k: sum(c.costs[k] for c in cur_sel) for k in budgets if k not in int_keys
+            k: math.fsum(c.costs[k] for c in cur_sel)
+            for k in budgets
+            if k not in int_keys
         }
 
         best_move: tuple[float, str, str, int, int] | None = None
@@ -1957,15 +1681,14 @@ def _greedy_downgrade_repair(
                 saved_total = 0.0
                 worsens_any = False
                 for k, b_val in budgets.items():
-                    bf = float(b_val)
                     if k in int_keys:
                         delta_int = round(c_alt.costs[k]) - round(c_cur.costs[k])
                         delta_k = float(delta_int)
-                        limit_int = round(bf) if bf.is_integer() else math.floor(bf)
+                        limit_int = math.floor(b_val)
                         new_tot_ok = (cur_totals_int[k] + delta_int) <= limit_int
                     else:
                         delta_k = c_alt.costs[k] - c_cur.costs[k]
-                        new_tot_ok = (cur_totals_flt[k] + delta_k) <= bf
+                        new_tot_ok = (cur_totals_flt[k] + delta_k) <= b_val
 
                     if k in overs:
                         if delta_k > 0.0:
@@ -1995,6 +1718,27 @@ def _greedy_downgrade_repair(
         cur_idx[best_move[3]] = best_move[4]
 
 
+def _milp_objective(
+    residual: np.ndarray, limit: float
+) -> tuple[np.ndarray, np.ndarray, float, bool]:
+    """Scale live choices and relax differences below the solver's resolution."""
+    allowed = residual <= limit
+    costs, index = np.unique(np.where(allowed, residual, 0.0), return_inverse=True)
+    scale = float(costs[-1]) or 1.0
+    differences = np.diff(costs)
+    refine = bool(np.any(differences <= scale * 1e-8))
+    if refine:
+        # Move small differences above the 1e-9 tolerances when possible.
+        # A binary scale keeps the largest coefficient below 2**20
+        # and avoids rounding a tied cost up when restoring the bound.
+        scale = math.ldexp(1.0, math.frexp(scale)[1] - 20)
+        # HiGHS may treat near-ties as equal yet include the higher cost in
+        # its dual bound. Round each unresolved run down to its first value.
+        costs[np.flatnonzero(differences <= scale * 1e-8) + 1] = 0.0
+        np.maximum.accumulate(costs, out=costs)
+    return (costs / scale)[index], allowed, scale, refine
+
+
 def allocate_milp(
     table: SensitivityTable,
     *,
@@ -2002,11 +1746,16 @@ def allocate_milp(
     time_limit: float = 60.0,
     mip_rel_gap: float = 1e-4,
 ) -> AllocationResult:
-    """Normalized multi-budget exact MILP allocator via lazy ``scipy.optimize.milp`` (``lignax[milp]``)."""
+    """Solve the multi-budget allocation with SciPy's MILP solver (``lignax[milp]``).
+
+    Check ``result.report.status`` and the gap in original loss units. The
+    solver can stop within ``mip_rel_gap`` without certifying optimality.
+    A timed-out solve without a feasible incumbent raises ``TimeoutError``.
+    """
     t0 = time.perf_counter()
     try:
         from scipy.optimize import Bounds, LinearConstraint, milp
-        from scipy.sparse import csc_matrix
+        from scipy.sparse import csc_matrix, vstack
     except ImportError as exc:
         msg = (
             "allocate_milp requires SciPy. Install the optional extra via "
@@ -2026,154 +1775,31 @@ def allocate_milp(
         if type(k) is not str or k not in table.cost_units:
             msg = f"Unknown budget key {k!r}; available: {sorted(table.cost_units)}"
             raise ValueError(msg)
-        clean_budgets[k] = _require_finite_float(v, f"budgets[{k!r}]")
+        clean_budgets[k] = _cost(v, f"budgets[{k!r}]", signed=True)
     _require_positive_finite_float(time_limit, "time_limit")
     _require_nonneg_finite_float(mip_rel_gap, "mip_rel_gap")
 
     min_costs, max_costs = _table_cost_bounds(table)
     budget_keys = tuple(sorted(clean_budgets.keys()))
 
-    for k in budget_keys:
-        b_val = clean_budgets[k]
-        if k in table._integral_cost_keys:
-            limit_int = round(b_val) if float(b_val).is_integer() else math.floor(b_val)
-            below = limit_int < table._min_int_costs[k]
-        else:
-            below = b_val < min_costs[k]
-        if below:
-            pruned_tmp = sum(
-                _prune_multi_cost_dominated(g.candidates, budget_keys)[1]
-                for g in table.groups
-            )
-            return _infeasible_result(
-                "budget_below_minimum",
-                t0=t0,
-                min_costs=min_costs,
-                max_costs=max_costs,
-                target_budgets=clean_budgets,
-                pruned_dominated=pruned_tmp,
-            )
-
     group_cands: list[list[CandidateScore]] = []
-    group_slices: list[slice] = []
     pruned_dominated = 0
-    offset = 0
     for g in table.groups:
         surviving, pr = _prune_multi_cost_dominated(g.candidates, budget_keys)
+        # An unaffordable choice can otherwise set the objective or cost
+        # scale. Reserve every other group's unavoidable integer cost exactly.
+        for key in budget_keys:
+            cap = clean_budgets[key]
+            if key in table._integral_cost_keys:
+                floor = min(c.costs[key] for c in g.candidates)
+                cap = math.floor(cap) - min_costs[key] + round(floor)
+            surviving = [c for c in surviving if c.costs[key] <= cap]
         group_cands.append(surviving)
-        group_slices.append(slice(offset, offset + len(surviving)))
-        offset += len(surviving)
         pruned_dominated += pr
 
-    n_vars = offset
-    n_groups = len(table.groups)
-    n_budgets = len(budget_keys)
-
-    c_raw = np.array(
-        [cand.damage for cands in group_cands for cand in cands], dtype=np.float64
-    )
-    c_max = float(np.max(np.abs(c_raw)))
-    c_scale = c_max if c_max > 0.0 else 1.0
-    c_norm = c_raw / c_scale
-
-    # Sparse constraint matrix: rows 0..n_groups-1 are sum_j x_{g,j} == 1; rows n_groups.. are normalized budgets.
-    rows_idx: list[int] = []
-    cols_idx: list[int] = []
-    vals_data: list[float] = []
-
-    for g_idx, sl in enumerate(group_slices):
-        for col in range(sl.start, sl.stop):
-            rows_idx.append(g_idx)
-            cols_idx.append(col)
-            vals_data.append(1.0)
-
-    row_scales: dict[str, float] = {}
-    for b_idx, k in enumerate(budget_keys):
-        row_vec = np.array(
-            [cand.costs[k] for cands in group_cands for cand in cands],
-            dtype=np.float64,
-        )
-        row_max = float(np.max(np.abs(row_vec)))
-        scale_k = max(abs(clean_budgets[k]), row_max)
-        if scale_k == 0.0:
-            scale_k = 1.0
-        row_scales[k] = scale_k
-        norm_vec = row_vec / scale_k
-        r_num = n_groups + b_idx
-        nz_cols = np.nonzero(norm_vec)[0]
-        for col in nz_cols:
-            rows_idx.append(r_num)
-            cols_idx.append(int(col))
-            vals_data.append(float(norm_vec[col]))
-
-    a_mat = csc_matrix(
-        (vals_data, (rows_idx, cols_idx)),
-        shape=(n_groups + n_budgets, n_vars),
-        dtype=np.float64,
-    )
-    integrality = np.ones((n_vars,), dtype=np.uint8)
-    bounds = Bounds(
-        np.zeros((n_vars,), dtype=np.float64), np.ones((n_vars,), dtype=np.float64)
-    )
-
-    def _run_highs(rhs_budgets: Mapping[str, float], limit_sec: float) -> Any:
-        lb = np.concatenate(
-            [
-                np.ones((n_groups,), dtype=np.float64),
-                np.full((n_budgets,), -np.inf, dtype=np.float64),
-            ]
-        )
-        ub = np.concatenate(
-            [
-                np.ones((n_groups,), dtype=np.float64),
-                np.array(
-                    [rhs_budgets[k] / row_scales[k] for k in budget_keys],
-                    dtype=np.float64,
-                ),
-            ]
-        )
-        constraint = LinearConstraint(a_mat, lb, ub)
-        opts_tight: dict[str, Any] = {
-            "disp": False,
-            "time_limit": max(0.05, float(limit_sec)),
-            "mip_rel_gap": float(mip_rel_gap),
-            "mip_abs_gap": 0.0,
-            "primal_feasibility_tolerance": 1e-9,
-            "mip_feasibility_tolerance": 1e-9,
-        }
-        try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message="Unrecognized options detected:",
-                    category=RuntimeWarning,
-                )
-                return milp(
-                    c=c_norm,
-                    integrality=integrality,
-                    bounds=bounds,
-                    constraints=constraint,
-                    options=opts_tight,
-                )
-        except Exception:  # noqa: BLE001
-            opts_basic: dict[str, Any] = {
-                "disp": False,
-                "time_limit": max(0.05, float(limit_sec)),
-                "mip_rel_gap": float(mip_rel_gap),
-            }
-            return milp(
-                c=c_norm,
-                integrality=integrality,
-                bounds=bounds,
-                constraints=constraint,
-                options=opts_basic,
-            )
-
-    res1 = _run_highs(clean_budgets, float(time_limit))
-    if res1.x is None or len(res1.x) != n_vars:
-        stop_r = "time_limit_no_solution" if res1.status == 1 else "milp_infeasible"
+    def infeasible(reason: str) -> AllocationResult:
         return _infeasible_result(
-            stop_r,
+            reason,
             t0=t0,
             min_costs=min_costs,
             max_costs=max_costs,
@@ -2181,88 +1807,182 @@ def allocate_milp(
             pruned_dominated=pruned_dominated,
         )
 
-    dual_raw = getattr(res1, "mip_dual_bound", None)
-    lp_dual_bound: float | None = (
-        max(0.0, float(dual_raw) * c_scale)
-        if (dual_raw is not None and math.isfinite(float(dual_raw)))
-        else 0.0
+    if any(clean_budgets[k] < min_costs[k] for k in budget_keys):
+        return infeasible("budget_below_minimum")
+    if not all(group_cands):
+        return infeasible("milp_infeasible")
+
+    sizes = [len(candidates) for candidates in group_cands]
+    n_vars = sum(sizes)
+    n_groups = len(table.groups)
+    n_budgets = len(budget_keys)
+
+    # Each group contributes exactly one alternative. Remove its common
+    # damage and cost before scaling. This keeps small upgrades visible even
+    # when the unavoidable part of a budget exceeds binary64 precision.
+    starts = np.cumsum([0, *sizes[:-1]])
+    row_ids = np.repeat(np.arange(n_groups), sizes)
+    damage = np.array([c.damage for group in group_cands for c in group])
+    minima = np.minimum.reduceat(damage, starts)
+    base_damage = math.fsum(minima)
+    residual = damage - minima[row_ids]
+    objective, allowed, scale, refine = _milp_objective(residual, math.inf)
+
+    group_matrix = csc_matrix(
+        (np.ones(n_vars), (row_ids, np.arange(n_vars))), shape=(n_groups, n_vars)
     )
+    cost_rows, limits, row_scales = [], [], []
+    for key in budget_keys:
+        integral = key in table._integral_cost_keys
+        increments = []
+        floors = []
+        for group in group_cands:
+            costs = [c.costs[key] for c in group]
+            if integral:
+                costs = list(map(round, costs))
+            floor = min(costs)
+            floors.append(floor)
+            increments.extend(cost - floor for cost in costs)
+        row = np.asarray(increments, dtype=np.float64)
+        remaining = _budget_slack(
+            clean_budgets[key], _cost_total(floors, integral=integral)
+        )
+        if remaining < 0:
+            return infeasible("milp_infeasible")
+        row_scale = max(float(row.max()), float(remaining)) or 1.0
+        cost_rows.append(row / row_scale)
+        row_scales.append(row_scale)
+        limits.append(remaining / row_scale)
+    matrix = vstack((group_matrix, csc_matrix(np.stack(cost_rows))), format="csc")
+    lower = np.concatenate((np.ones(n_groups), np.full(n_budgets, -np.inf)))
+    integrality = np.ones(n_vars, dtype=np.uint8)
 
-    sel_indices = [int(np.argmax(res1.x[sl])) for sl in group_slices]
-    selected = [group_cands[i][sel_indices[i]] for i in range(n_groups)]
-    overs = _exact_budget_overshoots(table, selected, clean_budgets)
-    active_res = res1
-    repaired = False
-
-    if overs:
-        # Pass-2 tightened re-solve within remaining time_limit.
-        rem_time = max(0.05, float(time_limit) - (time.perf_counter() - t0))
-        tight_budgets = dict(clean_budgets)
-        for k, delta_k in overs.items():
-            margin_k = max(abs(clean_budgets[k]) * 1e-9, 1.0)
-            floor_k = (
-                _f64_at_least_int(table._min_int_costs[k])
-                if k in table._integral_cost_keys
-                else min_costs[k]
+    def solve(rhs: list[float], seconds: float):
+        upper = np.concatenate((np.ones(n_groups), rhs))
+        options = {
+            "time_limit": seconds,
+            "mip_rel_gap": float(mip_rel_gap),
+            "mip_abs_gap": 0.0,
+            "primal_feasibility_tolerance": 1e-9,
+            "dual_feasibility_tolerance": 1e-9,
+            "mip_feasibility_tolerance": 1e-9,
+        }
+        with warnings.catch_warnings():
+            # SciPy forwards the HiGHS-specific tolerances verbatim.
+            warnings.filterwarnings(
+                "ignore",
+                message="Unrecognized options detected:",
+                category=RuntimeWarning,
             )
-            tight_budgets[k] = max(floor_k, clean_budgets[k] - max(delta_k, margin_k))
-        res2 = _run_highs(tight_budgets, rem_time)
-        if res2.x is not None and len(res2.x) == n_vars:
-            idx2 = [int(np.argmax(res2.x[sl])) for sl in group_slices]
-            sel2 = [group_cands[i][idx2[i]] for i in range(n_groups)]
-            overs2 = _exact_budget_overshoots(table, sel2, clean_budgets)
-            if not overs2:
-                sel_indices = idx2
-                selected = sel2
-                active_res = res2
-                overs = {}
-            else:
-                rel1 = sum(
-                    v / max(abs(clean_budgets[k]), 1.0) for k, v in overs.items()
-                )
-                rel2 = sum(
-                    v / max(abs(clean_budgets[k]), 1.0) for k, v in overs2.items()
-                )
-                if rel2 <= rel1:
-                    sel_indices = idx2
-                    selected = sel2
-                    overs = overs2
+            result = milp(
+                c=objective,
+                integrality=integrality,
+                bounds=Bounds(0.0, allowed),
+                constraints=LinearConstraint(matrix, lower, upper),
+                options=options,
+            )
+        if result.status == 2 or (result.status == 1 and result.x is None):
+            return result, None
+        if result.status not in (0, 1) or result.x is None:
+            raise RuntimeError(
+                f"HiGHS failed to solve the allocation: {result.message}"
+            )
+        bits = np.rint(result.x)
+        if (
+            bits.shape != (n_vars,)
+            or not np.allclose(bits, result.x, atol=1e-7, rtol=0)
+            or not np.all((bits == 0) | ((bits == 1) & allowed))
+            or not np.all(np.add.reduceat(bits, starts) == 1)
+        ):
+            raise RuntimeError("HiGHS returned an invalid assignment")
+        return result, (np.flatnonzero(bits) - starts).tolist()
 
-    if overs:
+    def assignment(indices):
+        return [group[i] for group, i in zip(group_cands, indices, strict=True)]
+
+    def bound(result, scale):
+        dual = result.mip_dual_bound
+        if dual is None or not math.isfinite(dual):
+            return base_damage
+        return base_damage + max(0.0, float(dual) * scale)
+
+    start_solve = time.perf_counter()
+    result, indices = solve(limits, float(time_limit))
+    if indices is None:
+        if result.status == 1:
+            raise TimeoutError(
+                "HiGHS reached time_limit before finding a feasible allocation"
+            )
+        return infeasible("milp_infeasible")
+
+    # A tightened retry's dual bound does not apply to the original budgets.
+    lower_bound = bound(result, scale)
+    timed_out = result.status == 1
+    selected = assignment(indices)
+    overs = _exact_budget_overshoots(table, selected, clean_budgets)
+    remaining_time = float(time_limit) - (time.perf_counter() - start_solve)
+    if overs and remaining_time > 0:
+        tightened = limits.copy()
+        for i, key in enumerate(budget_keys):
+            if key in overs:
+                # A one-unit margin may exceed the *entire* allowed latency.
+                margin = 1.0 if key in table._integral_cost_keys else 0.0
+                decrement = max(2e-9, max(overs[key], margin) / row_scales[i])
+                tightened[i] = max(0.0, limits[i] - decrement)
+        retry, alternative = solve(tightened, remaining_time)
+        timed_out |= retry.status == 1
+        if alternative is not None:
+            candidates = assignment(alternative)
+            if not _exact_budget_overshoots(table, candidates, clean_budgets):
+                selected, overs = candidates, {}
+
+    repaired = bool(overs)
+    if repaired:
         repaired_idx = _greedy_downgrade_repair(
-            table, group_cands, sel_indices, clean_budgets
+            table, group_cands, indices, clean_budgets
         )
         if repaired_idx is None:
-            return _infeasible_result(
-                "tolerance_overshoot_unrepairable",
-                t0=t0,
-                min_costs=min_costs,
-                max_costs=max_costs,
-                target_budgets=clean_budgets,
-                pruned_dominated=pruned_dominated,
-            )
-        sel_indices = repaired_idx
-        selected = [group_cands[i][sel_indices[i]] for i in range(n_groups)]
-        repaired = True
+            return infeasible("tolerance_overshoot_unrepairable")
+        selected = assignment(repaired_idx)
+
+    # No better assignment can contain a single residual larger than the
+    # incumbent's total. Removing those choices restores resolution even
+    # when the initial normalization underflowed. Keep the feasible incumbent
+    # if refinement runs out of time or violates an unscaled budget.
+    while refine and not timed_out:
+        limit = math.fsum(c.damage - m for c, m in zip(selected, minima, strict=True))
+        if limit == 0 or not np.any(allowed & (residual > limit)):
+            break
+        remaining_time = float(time_limit) - (time.perf_counter() - start_solve)
+        if remaining_time <= 0:
+            timed_out = True
+            break
+        objective, allowed, scale, refine = _milp_objective(residual, limit)
+        refined, alternative = solve(limits, remaining_time)
+        timed_out = refined.status == 1
+        if alternative is None:
+            break
+        lower_bound = max(lower_bound, bound(refined, scale))
+        candidates = assignment(alternative)
+        if _exact_budget_overshoots(table, candidates, clean_budgets):
+            break
+        if math.fsum(residual[starts + alternative]) < limit:
+            selected, repaired = candidates, False
 
     choices, upper_bound, achieved, slack, binding, choice_hist = _summarize_assignment(
         table, selected, clean_budgets
     )
-    assert lp_dual_bound is not None
-    lower_bound = min(lp_dual_bound, upper_bound)
+    lower_bound = min(lower_bound, upper_bound)
     gap = _optimality_gap(lower_bound, upper_bound)
 
-    if active_res.status == 1:
+    if timed_out:
         status: AllocationStatus = "feasible_time_limit"
         stop_reason = "highs_time_limit"
-    elif not repaired and (
-        active_res.status == 0 and gap <= max(float(mip_rel_gap), 1e-9)
-    ):
-        status = "optimal"
-        stop_reason = "highs_optimal"
     else:
+        # mip_rel_gap controls when HiGHS may stop. A positive gap still
+        # leaves the returned assignment uncertified in original units.
         status = "optimal" if gap == 0.0 else "feasible"
-        stop_reason = "greedy_overshoot_repaired" if repaired else "highs_feasible"
+        stop_reason = "greedy_overshoot_repaired" if repaired else f"highs_{status}"
 
     return AllocationResult(
         choices=choices,
@@ -2272,7 +1992,8 @@ def allocate_milp(
             elapsed_seconds=time.perf_counter() - t0,
             lower_bound=lower_bound,
             upper_bound=upper_bound,
-            optimality_gap=gap,
+            # A finite incumbent over a zero bound can overflow the ratio.
+            optimality_gap=gap if math.isfinite(gap) else None,
             min_achievable_costs=min_costs,
             max_achievable_costs=max_costs,
             target_budgets=clean_budgets,
@@ -2332,7 +2053,7 @@ def bisect_budget(
             if k == cost_key:
                 msg = f"secondary_budgets cannot contain the primary bisected cost_key {cost_key!r}"
                 raise ValueError(msg)
-            sec_budgets[k] = _require_finite_float(v, f"secondary_budgets[{k!r}]")
+            sec_budgets[k] = _cost(v, f"secondary_budgets[{k!r}]", signed=True)
     else:
         sec_budgets = {}
 
@@ -2349,26 +2070,15 @@ def bisect_budget(
         raise ValueError(msg)
 
     min_costs, max_costs = _table_cost_bounds(table)
-    is_int_col = cost_key in table._integral_cost_keys
-    default_lo = (
-        _f64_at_least_int(table._min_int_costs[cost_key])
-        if is_int_col
-        else min_costs[cost_key]
-    )
-    default_hi = (
-        _f64_at_least_int(table._max_int_costs[cost_key])
-        if is_int_col
-        else max_costs[cost_key]
-    )
     lo = (
-        default_lo
+        min_costs[cost_key]
         if min_budget is None
-        else _require_finite_float(min_budget, "min_budget")
+        else _cost(min_budget, "min_budget", signed=True)
     )
     hi = (
-        default_hi
+        max_costs[cost_key]
         if max_budget is None
-        else _require_finite_float(max_budget, "max_budget")
+        else _cost(max_budget, "max_budget", signed=True)
     )
     if lo > hi:
         msg = f"min_budget ({lo}) must be <= max_budget ({hi})"
@@ -2394,7 +2104,7 @@ def bisect_budget(
         if res.report.status == "infeasible":
             history.append(
                 {
-                    "budget": float(b),
+                    "budget": b,
                     "passed": False,
                     "cached": False,
                     "status": "infeasible",
@@ -2408,7 +2118,7 @@ def bisect_budget(
             passed = eval_cache[sig]
             history.append(
                 {
-                    "budget": float(b),
+                    "budget": b,
                     "passed": passed,
                     "cached": True,
                     "achieved_cost": ach_cost,
@@ -2421,7 +2131,7 @@ def bisect_budget(
         eval_cache[sig] = passed
         history.append(
             {
-                "budget": float(b),
+                "budget": b,
                 "passed": passed,
                 "cached": False,
                 "achieved_cost": ach_cost,
@@ -2462,8 +2172,20 @@ def bisect_budget(
                 ),
             )
 
-    while (hi - lo) / max(abs(hi), 1.0) > float(rel_tol) and eval_count < max_evals:
-        mid = 0.5 * (lo + hi)
+    while hi - lo > abs(hi) * rel_tol and eval_count < max_evals:
+        if (
+            cost_key in table._integral_cost_keys
+            and lo.is_integer()
+            and hi.is_integer()
+        ):
+            mid = (round(lo) + round(hi)) // 2
+        else:
+            mid = lo * 0.5 + hi * 0.5
+        # A cached assignment doesn't consume an evaluation. Stop when no
+        # candidate budget lies strictly between the endpoints.
+        if not lo < mid < hi:
+            stop_reason = "budget_resolution_reached"
+            break
         res_mid = _solve_at(mid)
         if _evaluate(mid, res_mid):
             best_res = res_mid
@@ -2471,8 +2193,10 @@ def bisect_budget(
         else:
             lo = mid
 
-    tol_hit = (hi - lo) / max(abs(hi), 1.0) <= float(rel_tol)
-    stop_reason = "rel_tol_reached" if tol_hit else "max_evals_reached"
+    else:
+        stop_reason = (
+            "rel_tol_reached" if hi - lo <= abs(hi) * rel_tol else "max_evals_reached"
+        )
     return AllocationResult(
         choices=best_res.choices,
         report=replace(

@@ -48,6 +48,7 @@ from lignax import (
     quantize,
     quantized_codes,
     quantizer_health,
+    quantizer_health_host,
     resolve,
     storage_bits,
     strip,
@@ -76,6 +77,7 @@ class TestWholeNodeIntegrityAndLifecyclePrecision:
             ("with_compute_dtype", lambda: with_compute_dtype(params, "float32")),
             ("clip_latent", lambda: clip_latent(params)),
             ("quantizer_health", lambda: quantizer_health(params)),
+            ("quantizer_health_host", lambda: quantizer_health_host(params)),
             ("quantization_snr", lambda: quantization_snr(model, params)),
             ("tree_nbytes", lambda: tree_nbytes(params)),
             ("extract_manifest", lambda: extract_manifest(params)),
@@ -163,6 +165,43 @@ class TestWholeNodeIntegrityAndLifecyclePrecision:
 
 
 class TestClipLatent:
+    @pytest.mark.parametrize(
+        ("name", "dtype", "scale", "zp"),
+        [
+            ("int4_narrow", jnp.bfloat16, 0.13, None),
+            ("int4_narrow", jnp.float32, 0.013, None),
+            ("uint4", jnp.float16, 0.13, 7),
+            ("nf4", jnp.bfloat16, 0.91, None),
+            ("fp8_e4m3fn", jnp.float32, 0.015, None),
+        ],
+    )
+    def test_static_projection_restores_input_gradients(self, name, dtype, scale, zp):
+        fmt = formats.get(name)
+        level = ScaleLevel(Channel((-1,)), symmetric=zp is None)
+        weights = jnp.array([[-128, 128], [-128, 128]], dtype=dtype)
+        scales = jnp.array([[0.25], [scale]], dtype=jnp.float32)
+        quantizer = StaticQuantizer.from_parts(
+            scales,
+            QSpec(Encoding(fmt, (level,)), fixed),
+            zero_point=None if zp is None else jnp.full((2, 1), zp, fmt.native_dtype),
+            target_shape=weights.shape,
+        )
+
+        @jax.jit
+        def project(node):
+            latent = clip_latent(node).weight
+            grad = jax.grad(lambda w: node.quantizer(w, out_dtype=jnp.float32).sum())
+            return latent, grad(latent)
+
+        latent, grad = project(FakeQuantized(weights, quantizer))
+        # The first row has exact endpoints. In the second, the cast or
+        # rescaling into grid coordinates would round both endpoints outward.
+        edges = np.array([fmt.qmin, fmt.qmax], np.float32) - (zp or 0)
+        expected = (np.asarray(scales) * edges).astype(dtype)
+        expected[1] = np.nextafter(expected[1], np.zeros_like(expected[1]))
+        np.testing.assert_array_equal(latent, expected)
+        np.testing.assert_array_equal(grad, jnp.ones_like(weights))
+
     def test_clip_latent_dynamic_static_learned_and_granularities(self) -> None:
         key = jax.random.key(3)
         w = jax.random.normal(key, (16, 16), dtype=jnp.float32) * 5.0
@@ -254,9 +293,11 @@ class TestClipLatent:
         clipped_bf16 = clip_latent(fq_bf16, learned_margin_steps=0.5)
         w_clip = clipped_bf16["w"].weight
         assert w_clip.dtype == jnp.bfloat16
-        # Without 2*ULP floor, 127.0 + 0.5 = 127.5 rounds to 128.0 in BF16 (1 ULP = 1.0 at 127 -> 2*ULP = 2.0 -> 129.0!)
-        # Verify strictly outside hi = 127.0 so LSQ dx_hat/ds == +127.0 on the clipped positive outlier!
-        assert float(w_clip[0, 0]) > 127.0
+        # At 127 the two-ULP BF16 margin is 1. Its discrete size has no
+        # derivative, while the continuous upper endpoint still depends on s.
+        assert float(w_clip[0, 0]) == 128.0
+        projected = jax.grad(lambda m: clip_latent(m)["w"].weight[0, 0])(fq_bf16)
+        assert float(projected["w"].quantizer.raw_scale[0, 0]) == 127.0
         ds_outlier = jax.grad(lambda q: q(w_clip[0:1, 0:1])[0, 0])(
             clipped_bf16["w"].quantizer
         ).raw_scale[0, 0]
@@ -402,18 +443,26 @@ class TestTelemetryAndSNR:
         assert float(h_st["scale_at_eps_fraction"]) == 0.0
         assert float(h_st["saturation_fraction"]) == 0.0
 
-        # 4. Nonfinite scale detected
+        # 4. A single NaN can disappear in a vectorized float32 reduction.
         sq_nan = StaticQuantizer(
-            scale=jnp.array([[np.nan]], dtype=jnp.float32),
+            scale=jnp.ones((4096, 1), jnp.float32).at[2048, 0].set(jnp.nan),
             zero_point=None,
             global_scale=None,
-            spec=QSpec(
-                Encoding(formats.get("int8"), (ScaleLevel(Tensor(), "float32", True),)),
-                fixed,
-            ),
+            spec=QSpec(presets.w8_per_channel.encoding, fixed),
         )
-        h_nan = quantizer_health({"bad": sq_nan})
-        assert int(h_nan["nonfinite_scale_count"]) == 1
+        sq_inf = StaticQuantizer(
+            scale=jnp.array([[1.0], [jnp.inf]], jnp.float32),
+            zero_point=None,
+            global_scale=None,
+            spec=sq_nan.spec,
+        )
+        tree = {"bad": sq_nan, "inf": sq_inf}
+        for report in (jax.jit(quantizer_health)(tree), quantizer_health_host(tree)):
+            assert int(report["nonfinite_scale_count"]) == 2
+            for row in (report, report["per_leaf"]["bad"]):
+                assert np.isnan(row["scale_min"]) and np.isnan(row["scale_max"])
+            assert report["per_leaf"]["inf"]["scale_min"] == 1.0
+            assert np.isposinf(report["per_leaf"]["inf"]["scale_max"])
 
         # 5. 0-size LearnedQuantizer scale leaf (shape (0, 1)) does not crash quantizer_health under jit
         w_0 = jnp.zeros((0, 8), dtype=jnp.float32)
@@ -486,6 +535,38 @@ class TestTelemetryAndSNR:
         assert bool(jnp.isnan(h_multi_nan["scale_max"]))
         assert int(h_multi_nan["nonfinite_scale_count"]) == 1
 
+    def test_compiled_flip_counts_read_every_two_bit_code(self) -> None:
+        rng = np.random.default_rng(42)
+        before, after = rng.integers(-2, 2, size=(2, 12, 8), dtype=np.int8)
+        report = jax.jit(grid_flip_fraction)(
+            {"w": jnp.asarray(before, jnp.int2)}, {"w": jnp.asarray(after, jnp.int2)}
+        )
+        assert float(report["global_flip_fraction"]) == pytest.approx(
+            (before != after).mean()
+        )
+
+    def test_sqnr_preserves_tiny_errors_and_opposite_extreme_values(self) -> None:
+        tiny = np.float32(2.0**-120)
+        large = np.float32(2.0**127)
+        for ref, out in (
+            (tiny, np.nextafter(tiny, np.float32(1))),
+            (large, -large),
+            (large, large / 2.0),
+        ):
+            q = QArray.from_parts(
+                jnp.array([np.sign(out)], dtype=jnp.int8),
+                jnp.asarray([abs(out)], dtype=jnp.float32),
+                presets.a8_per_tensor.encoding,
+            )
+            metrics = quantization_snr({"w": jnp.array([ref])}, {"w": q})["w"]
+            relative = abs(float(ref) - float(out)) / abs(float(ref))
+            assert float(metrics["rel_l2_error"]) == pytest.approx(
+                relative, rel=1e-6, abs=0
+            )
+            assert float(metrics["sqnr_db"]) == pytest.approx(
+                -20 * np.log10(relative), rel=1e-6
+            )
+
     def test_quantization_snr_precision_stochastic_and_edge_cases(self) -> None:
         key = jax.random.key(10)
         w = jax.random.normal(key, (8, 16), dtype=jnp.float32)
@@ -547,7 +628,8 @@ class TestTelemetryAndSNR:
             "stoch_static",
             "stoch_learned",
         }
-        # High SQNR for int8 (far above bfloat16 ~48dB? int8 is ~40-45dB; verify deterministic match between w and stoch!)
+        for path, codes in quantized_codes(q_model).items():
+            np.testing.assert_array_equal(codes, convert(q_model[path]).values)
         assert float(snr["w"]["sqnr_db"]) > 35.0
         assert float(snr["w"]["sqnr_db"]) == pytest.approx(
             float(snr["stoch"]["sqnr_db"])
@@ -754,7 +836,7 @@ class TestTelemetryAndSNR:
         with pytest.raises(ValueError, match="packed must be a bool"):
             tree_nbytes(q_i4, packed=1)  # ty: ignore[invalid-argument-type]
 
-    def test_v012_partitioned_hygiene_standalone_convert_and_grid_flips(self) -> None:
+    def test_partitioned_clipping_health_conversion_and_grid_flips(self) -> None:
         key = jax.random.key(42)
         w = jax.random.normal(key, (8, 16), dtype=jnp.float32) * 3.0
         spec_asym = QSpec(
@@ -834,6 +916,8 @@ class TestTelemetryAndSNR:
         # Partitioned quantizer_health matches unpartitioned and supports collective partition_axes
         h_full = quantizer_health(model)
         h_part = quantizer_health(trainable, frozen)
+        host = quantizer_health_host(trainable, frozen)
+        jax.tree.map(np.testing.assert_allclose, host, h_part)
         assert float(h_part["scale_min"]) == pytest.approx(float(h_full["scale_min"]))
         assert float(h_part["scale_max"]) == pytest.approx(float(h_full["scale_max"]))
         assert float(h_part["scale_at_eps_fraction"]) == pytest.approx(
@@ -924,20 +1008,10 @@ class TestTelemetryAndSNR:
         with pytest.raises(ValueError, match="stochastic"):
             convert({"act": stoch_lq})
 
-    def test_v020_escape_glob_qarray_health_and_frozen_stat_nodes(self) -> None:
-        from lignax.calibrate import Histogram, estimate_scales
-        from lignax.hygiene import _reconstruct_f32_deterministic
+    def test_escaped_glob_matches_only_the_literal_path(self) -> None:
         from lignax.paths import escape_glob_path, iter_tree_leaves
-        from lignax.plan import Pattern, explain, verify_plan_compatibility
-        from lignax.ptq import (
-            InputStats,
-            damped_cholesky,
-            factor_hessian,
-            gptq,
-            grid_brackets,
-        )
+        from lignax.plan import Pattern
 
-        # 1. escape_glob_path neutralizes '*', '?', '[' on canonical leaf paths
         weird_tree = {
             "layers": {"block[0].proj*?.w": jnp.ones((2, 2), dtype=jnp.float32)}
         }
@@ -946,7 +1020,9 @@ class TestTelemetryAndSNR:
         assert pat.matches(canon_path, (2, 2), ())
         assert not pat.matches("layers.block0\\.projAB\\.w", (2, 2), ())
 
-        # 2. _reconstruct_f32_deterministic supports plain float Array and enforces _check_integrity
+    def test_reconstruction_promotes_plain_weights_and_rejects_partitions(self) -> None:
+        from lignax.hygiene import _reconstruct_f32_deterministic
+
         plain_bf16 = jnp.array([1.5, -2.0], dtype=jnp.bfloat16)
         rec_plain = _reconstruct_f32_deterministic(plain_bf16)
         assert rec_plain.dtype == jnp.float32
@@ -957,7 +1033,35 @@ class TestTelemetryAndSNR:
         with pytest.raises(PartitionedNodeError):
             _reconstruct_f32_deterministic(q_part_tr)
 
-        # 3. quantizer_health(..., include_qarray=True): 5-key per_leaf schema, unpacked/packed QArray, E8M0, NVFP4, NF4, empty
+    @pytest.mark.parametrize(
+        ("fmt", "row", "endpoints"),
+        [
+            (formats.get("uint2"), [0, 1, 3, 2, 0], 3),
+            (formats.get("int3_narrow"), [-3, -2, 0, 3, -1], 2),
+            (formats.get("fp4_e2m1fn"), [-6, -4, 0, 4, 6], 2),
+            (formats.CodebookFormat("three", (-2.0, 0.0, 1.0)), [0, 1, 2, 1, 1], 2),
+        ],
+    )
+    def test_saturation_counts_only_logical_endpoints_in_each_row(
+        self, fmt: formats.Format, row: list[int], endpoints: int
+    ) -> None:
+        # In unsigned and indexed formats zero padding looks like an endpoint.
+        symmetric = fmt.name != "uint2"
+        encoding = Encoding(fmt, (ScaleLevel(Tensor(), "float32", symmetric),))
+        q = QArray.from_parts(
+            jnp.array([row, row[::-1]], dtype=fmt.native_dtype),
+            jnp.ones((1, 1), dtype=jnp.float32),
+            encoding,
+            zero_point=None if symmetric else jnp.zeros((1, 1), dtype=jnp.uint2),
+        )
+        expected = endpoints / len(row)
+        health = jax.jit(lambda table: quantizer_health(table, include_qarray=True))
+        for table in (q, q.pack()):
+            assert float(health(table)["saturation_fraction"]) == pytest.approx(
+                expected
+            )
+
+    def test_opt_in_health_matches_for_packed_and_unpacked_codes(self) -> None:
         h_default = quantizer_health(
             {"q": quantize(jnp.ones((4, 4), dtype=jnp.float32), presets.w8_per_channel)}
         )
@@ -1020,7 +1124,41 @@ class TestTelemetryAndSNR:
         with pytest.raises(TypeError, match="not a bare str"):
             quantizer_health(q_nf4, partition_axes="data")  # ty: ignore[invalid-argument-type]
 
-        # 4. All 8 _lignax_frozen_stat_node PyTree containers classify as quant.frozen and skip QuantPlan matching
+    def test_host_health_weights_layouts_by_element_and_preserves_paths(self) -> None:
+        enc = Encoding(formats.get("int4"), (ScaleLevel(Tensor(), "float32", True),))
+
+        def row(n: int) -> QArray:
+            codes = jnp.where(jnp.arange(17) < n, 7, 0).astype(jnp.int4)
+            return QArray.from_parts(codes, jnp.ones((1,), jnp.float32), enc).pack()
+
+        tables = {str(n): row(n) for n in range(18)}
+        tables["data"] = QArray.from_parts(
+            jnp.ones(33, jnp.int4), jnp.array([3.0], jnp.float32), enc
+        )
+        report = quantizer_health_host(tables, include_qarray=True)
+        assert all(type(v) in (float, int) for v in jax.tree.leaves(report))
+        assert report["scale_max"] == 3.0
+        assert report["saturation_fraction"] == pytest.approx(
+            sum(range(18)) / (18 * 17 + 33)
+        )
+        for n in range(18):
+            assert report["per_leaf"][rf"\s{n}"][
+                "saturation_fraction"
+            ] == pytest.approx(n / 17)
+
+    def test_frozen_statistics_count_toward_storage_and_stay_out_of_training(
+        self,
+    ) -> None:
+        from lignax.calibrate import Histogram, estimate_scales
+        from lignax.plan import explain, verify_plan_compatibility
+        from lignax.ptq import (
+            InputStats,
+            damped_cholesky,
+            factor_hessian,
+            gptq,
+            grid_brackets,
+        )
+
         w = jax.random.normal(jax.random.key(7), (4, 8), dtype=jnp.float32)
         x_act = jax.random.normal(jax.random.key(8), (6, 8), dtype=jnp.float32)
         hist = Histogram.observe(x_act)
@@ -1129,6 +1267,8 @@ class TestTelemetryAndSNR:
                 {"q": q_local}, include_qarray=True, partition_axes=("tp",)
             )
 
+        host = quantizer_health_host({"q": q_sharded.pack()}, include_qarray=True)
+        jax.tree.map(np.testing.assert_allclose, host, h_ref)
         h_spmd = _shard_health(q_sharded)
         assert float(h_spmd["scale_min"]) == pytest.approx(float(h_ref["scale_min"]))
         assert float(h_spmd["scale_max"]) == pytest.approx(float(h_ref["scale_max"]))

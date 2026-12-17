@@ -132,12 +132,13 @@ def _strict_json_dumps(obj: Any) -> str:
 
 
 def _require_pos_finite_float(val: Any, name: str) -> float:
-    if type(val) is int:
-        val = float(val)
-    if type(val) is not float or not math.isfinite(val) or val <= 0.0:
-        msg = f"{name} must be a positive finite float, got {val!r}"
+    limits = np.finfo(np.float32)
+    if type(val) not in (int, float) or not float(limits.tiny) <= val <= float(
+        limits.max
+    ):
+        msg = f"{name} must be a positive finite float in the normal float32 range, got {val!r}"
         raise ValueError(msg)
-    return val
+    return float(val)
 
 
 def _validate_neg_axes(axes: Any, *, allow_empty: bool, name: str) -> None:
@@ -560,6 +561,7 @@ class EncodingLayout:
     compute_dtype: str
     packed: bool
     pad_last: int
+    unpacked_tail_shape: tuple[int, ...] = ()
 
     @property
     def nbytes(self) -> int:
@@ -595,6 +597,7 @@ class Encoding:
 
     format: Format
     scales: tuple[ScaleLevel, ...]
+    row_ndim: int = 1
 
     def __post_init__(self) -> None:
         validate_aux_data_object(self.format, context="Encoding.format")
@@ -609,10 +612,26 @@ class Encoding:
         if type(self.scales) is not tuple or not (1 <= len(self.scales) <= 2):
             msg = f"Encoding.scales must be a tuple of 1 or 2 ScaleLevels, got {self.scales!r}"
             raise ValueError(msg)
+        if type(self.row_ndim) is not int or self.row_ndim < 1:
+            raise ValueError("Encoding.row_ndim must be a positive int")
+        if self.row_ndim > 1 and self.format.bits > 4:
+            raise ValueError("row_ndim > 1 requires a sub-byte format")
         for lvl in self.scales:
             if not isinstance(lvl, ScaleLevel):
                 msg = f"Encoding.scales elements must be ScaleLevel, got {type(lvl).__name__}"
                 raise ValueError(msg)
+            if self.row_ndim > 1:
+                gran = lvl.granularity
+                if isinstance(gran, (Block, Block2D)):
+                    raise ValueError("row_ndim > 1 is incompatible with blocked scales")
+                axes = gran.reduce_axes
+                if axes is not None and (
+                    len(axes) < self.row_ndim
+                    or not set(range(-self.row_ndim, 0)).issubset(axes)
+                ):
+                    raise ValueError(
+                        "All flattened row axes must be reduced by the scale"
+                    )
             if not lvl.symmetric:
                 if not self.format.supports_zero_point:
                     msg = f"Asymmetric scaling is not supported for format {self.format.name!r}"
@@ -641,6 +660,22 @@ class Encoding:
                 )
                 raise ValueError(msg)
 
+    def _values_layout(
+        self, shape: tuple[int, ...], *, packed: bool
+    ) -> tuple[jax.ShapeDtypeStruct, bool, int, tuple[int, ...]]:
+        """Resolve codes independently of possibly stacked scale buffers."""
+        if self.row_ndim > 1 and len(shape) < self.row_ndim:
+            raise ValueError(f"row_ndim={self.row_ndim} exceeds rank of shape {shape}")
+        if not packed or not shape or self.format.bits > 4:
+            values = jax.ShapeDtypeStruct(shape, jnp.dtype(self.format.native_dtype))
+            return values, False, 0, ()
+        tail = shape[-self.row_ndim :]
+        width = math.prod(tail)
+        pad_last = compute_pad_last(width, self.format.bits)
+        nbytes = (width + pad_last) // lanes_per_byte(self.format.bits)
+        values = jax.ShapeDtypeStruct((*shape[: -self.row_ndim], nbytes), jnp.uint8)
+        return values, True, pad_last, tail if self.row_ndim > 1 else ()
+
     def layout(
         self,
         shape: tuple[int, ...],
@@ -664,19 +699,9 @@ class Encoding:
         else:
             gs_sds = None
 
-        effective_packed = bool(packed and len(shape) > 0 and self.format.bits <= 4)
-        if effective_packed:
-            lanes = lanes_per_byte(self.format.bits)
-            pad_last = compute_pad_last(shape[-1], self.format.bits)
-            packed_last = (shape[-1] + pad_last) // lanes
-            val_shape = (*shape[:-1], packed_last)
-            val_dtype = jnp.dtype("uint8")
-        else:
-            pad_last = 0
-            val_shape = tuple(shape)
-            val_dtype = jnp.dtype(self.format.native_dtype)
-
-        values_sds = jax.ShapeDtypeStruct(val_shape, val_dtype)
+        values_sds, effective_packed, pad_last, tail = self._values_layout(
+            shape, packed=packed
+        )
         scale_sds = jax.ShapeDtypeStruct(
             inner_view.scale_shape, jnp.dtype(inner.scale_dtype)
         )
@@ -695,17 +720,22 @@ class Encoding:
             compute_dtype=compute_dtype_name,
             packed=effective_packed,
             pad_last=pad_last,
+            unpacked_tail_shape=tail,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "format": self.format.to_descriptor(),
             "scales": [lvl.to_dict() for lvl in self.scales],
+            **({"row_ndim": self.row_ndim} if self.row_ndim != 1 else {}),
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Encoding:
-        _require_exact_keys(d, {"format", "scales"}, "Encoding descriptor")
+        keys = {"format", "scales"}
+        if isinstance(d, dict) and "row_ndim" in d:
+            keys.add("row_ndim")
+        _require_exact_keys(d, keys, "Encoding descriptor")
         raw_scales = d["scales"]
         if not isinstance(raw_scales, (list, tuple)):
             msg = "Encoding.scales must be a list"
@@ -713,6 +743,7 @@ class Encoding:
         return cls(
             format=formats.from_descriptor(d["format"]),
             scales=tuple(ScaleLevel.from_dict(s) for s in raw_scales),
+            row_ndim=d.get("row_ndim", 1),
         )
 
 

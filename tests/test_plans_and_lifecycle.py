@@ -728,6 +728,18 @@ class TestLifecycleTemplatesRolesPRNGAndMemory:
         cases = [
             ("t0", (), presets.a8_per_tensor),
             (
+                "conv_rows",
+                (8, 3, 3, 3),
+                QSpec(
+                    Encoding(
+                        formats.get("int4"),
+                        (ScaleLevel(lignax.per_channel_conv2d()),),
+                        row_ndim=3,
+                    ),
+                    absmax,
+                ),
+            ),
+            (
                 "i4_odd",
                 (5, 7),
                 QSpec(

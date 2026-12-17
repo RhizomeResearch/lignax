@@ -14,7 +14,11 @@ from lignax.rounding import (
     _E8M0_DTYPE,
     _canonicalize_zero_f32,
     _check_real_floating,
+    _finite_grid_overflow,
+    _grid_divide,
     _hard_clip,
+    _scale_input,
+    _ste_decoupled,
     _validate_rounding,
     round_to,
 )
@@ -24,9 +28,11 @@ from lignax.spec import (
     BlockedViewSpec,
     Encoding,
     Fixed,
+    Granularity,
     Learned,
     MinMax,
     QSpec,
+    _require_pos_finite_float,
     compute_blocked_view,
     normalize_float_dtype_name,
     scale_to_blocked_view_shape,
@@ -39,6 +45,18 @@ if TYPE_CHECKING:
 _FP8_E4M3_SCALE_MIN = 2.0**-9
 _FP8_E4M3_SCALE_MAX = 448.0
 _FP8_E4M3_FORMAT = formats.get("fp8_e4m3fn")
+
+
+def _peak_scale(peak: Array, limit: float) -> Array:
+    """Round the scale once, including at a representable halfway input."""
+    peak = jnp.where(jnp.isfinite(peak), peak, jnp.float32(jnp.nan))
+    if limit == 1.0:
+        return peak
+    # XLA can multiply by a rounded FP32 reciprocal. For example, 2.84375
+    # divided by 448 then lands one ULP above its exact value. Widen only
+    # the reduced peaks, leaving the full tensor and stored scales in FP32.
+    with jax.enable_x64(True):
+        return (peak.astype(jnp.float64) / limit).astype(jnp.float32)
 
 
 def _check_scale_floating(scale: Array, *, allow_e8m0: bool, name: str) -> None:
@@ -102,17 +120,12 @@ def _quantize_e8m0_scale_with_clamp(
         ceil_bump = (norm_mant > jnp.uint32(qmax_mant)).astype(jnp.int32)
         unclamped_code = eff_biased - jnp.int32(qmax_exp) + ceil_bump
     is_zero = mag == jnp.uint32(0)
-    is_inf = mag == jnp.uint32(0x7F800000)
-    is_nan = mag > jnp.uint32(0x7F800000)
-    clamped = (
-        (~is_zero)
-        & (~is_nan)
-        & (is_inf | (unclamped_code < jnp.int32(0)) | (unclamped_code > jnp.int32(254)))
-    )
-    e8m0_code = jnp.clip(unclamped_code, jnp.int32(0), jnp.int32(254))
-    e8m0_code = jnp.where(is_zero, jnp.int32(0), e8m0_code)
-    e8m0_code = jnp.where(is_inf, jnp.int32(254), e8m0_code)
-    e8m0_code = jnp.where(is_nan, jnp.int32(255), e8m0_code)
+    # OCP MX §6.3 assigns the NaN scale to a whole block with any
+    # infinity or NaN, including when private FP8 values saturate.
+    invalid = biased_exp == 255
+    clamped = (~is_zero) & (~invalid) & ((unclamped_code < 0) | (unclamped_code > 254))
+    e8m0_code = jnp.clip(unclamped_code, 0, 254)
+    e8m0_code = jnp.where(is_zero, 0, jnp.where(invalid, 255, e8m0_code))
     return (
         jax.lax.bitcast_convert_type(e8m0_code.astype(jnp.uint8), jnp.float8_e8m0fnu),
         clamped,
@@ -128,26 +141,9 @@ def _quantize_e8m0_scale(
     """Bitwise E8M0 scale extraction (0x00=2^-127, 0xFE=2^127, 0xFF=NaN).
 
     Evaluated purely on uint32 bits so x86 XLA CPU Denormals-Are-Zero (DAZ) cannot flush
-    float32 subnormals, and +Inf clamps to 0xFE (2^127) rather than treating biased_exp=255 as +128.
+    float32 subnormals. Nonfinite peaks select the NaN scale (0xFF).
     """
     return _quantize_e8m0_scale_with_clamp(amax, qmax, rounding=rounding)[0]
-
-
-@jax.custom_jvp
-def _mul_primal_only(x: Array, factor: Array) -> Array:
-    """Multiply primal by ``factor`` with unit tangent for ``pre_mul * post_mul == 1`` pairs."""
-    return x * factor
-
-
-@_mul_primal_only.defjvp
-def _mul_primal_only_jvp(
-    primals: tuple[Array, Array],
-    tangents: tuple[Array, Array],
-) -> tuple[Array, Array]:
-    x, factor = primals
-    dx, _df = tangents
-    out = x * factor
-    return out, jnp.broadcast_to(dx, out.shape)
 
 
 def _decode_e8m0_scale_parts(scale_e8m0: Array) -> tuple[Array, Array, Array, Array]:
@@ -158,10 +154,15 @@ def _decode_e8m0_scale_parts(scale_e8m0: Array) -> tuple[Array, Array, Array, Ar
     """
     u8 = jax.lax.bitcast_convert_type(scale_e8m0, jnp.uint8)
     is_min = u8 == jnp.uint8(0)
-    s_hi = jnp.where(is_min, jnp.float32(2.0**-63), scale_e8m0.astype(jnp.float32))
+    return is_min, *_e8m0_scale_factors(scale_e8m0.astype(jnp.float32), is_min)
+
+
+def _e8m0_scale_factors(scale_f32: Array, is_min: Array) -> tuple[Array, Array, Array]:
+    """Split the smallest E8M0 scale into two normal FP32 factors."""
+    s_hi = jnp.where(is_min, jnp.float32(2.0**-63), scale_f32)
     pre_mul = jnp.where(is_min, jnp.float32(2.0**64), jnp.float32(1.0))
     post_mul = jnp.where(is_min, jnp.float32(2.0**-64), jnp.float32(1.0))
-    return is_min, s_hi, pre_mul, post_mul
+    return s_hi, pre_mul, post_mul
 
 
 def _quantize_e4m3_scale(raw_scale: Array, *, native_float_rtn: bool = False) -> Array:
@@ -176,18 +177,24 @@ def _quantize_e4m3_scale(raw_scale: Array, *, native_float_rtn: bool = False) ->
     return _FP8_E4M3_FORMAT.encode(snapped)
 
 
+def _abs_for_amax(x: Array) -> Array:
+    """Map all nonfinite observations to the same invalid peak."""
+    # XLA CPU and ONNX Runtime can drop an isolated NaN in a vectorized
+    # max. Infinity survives both block and tensor reductions. Scale
+    # extraction converts any nonfinite peak to a NaN scale.
+    return jnp.where(jnp.isfinite(x), jnp.abs(x), jnp.asarray(jnp.inf, x.dtype))
+
+
 def _reduce_blocked_absmax(x_f32: Array, view: BlockedViewSpec) -> Array:
-    x_view = x_f32.reshape(view.x_view_shape)
-    amax = (
-        jnp.max(jnp.abs(x_view), axis=view.view_reduce_axes, keepdims=True)
-        if view.view_reduce_axes
-        else jnp.abs(x_view)
-    )
+    amax = _abs_for_amax(x_f32.reshape(view.x_view_shape))
+    if view.view_reduce_axes:
+        amax = jnp.max(amax, axis=view.view_reduce_axes, keepdims=True)
     return amax.reshape(view.scale_shape)
 
 
 def _reduce_blocked_minmax(x_f32: Array, view: BlockedViewSpec) -> tuple[Array, Array]:
     x_view = x_f32.reshape(view.x_view_shape)
+    x_view = jnp.where(jnp.isnan(x_view), jnp.float32(jnp.inf), x_view)
     if view.view_reduce_axes:
         r_min = jnp.minimum(
             jnp.min(x_view, axis=view.view_reduce_axes, keepdims=True),
@@ -203,6 +210,51 @@ def _reduce_blocked_minmax(x_f32: Array, view: BlockedViewSpec) -> tuple[Array, 
     return r_min.reshape(view.scale_shape), r_max.reshape(view.scale_shape)
 
 
+def _two_level_grid(
+    block_peak: Array, tensor_peak: Array, qmax: float, eps: float, zero_scale: float
+) -> tuple[Array, Array, Array]:
+    """Return unencoded block scales, the tensor scale and its value before flooring."""
+    raw_global = _peak_scale(tensor_peak, qmax * _FP8_E4M3_SCALE_MAX)
+    s_global = jnp.where(
+        tensor_peak == 0,
+        jnp.float32(zero_scale),
+        jnp.maximum(raw_global, jnp.float32(eps)),
+    )
+    # Round the FP32 denominator before division. Its reciprocal can move
+    # a block peak across an E4M3 midpoint even when the peak is exact.
+    raw_inner = _grid_divide(block_peak, jnp.float32(qmax) * s_global)
+    return raw_inner, s_global, raw_global
+
+
+def _absmax_grid(
+    x_f32: Array, encoding: Encoding, eps: float
+) -> tuple[Array, Array | None]:
+    """Estimate unencoded scales. E8M0 needs the peak before any division."""
+    inner = encoding.scales[0]
+    inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
+    amax_b = _reduce_blocked_absmax(x_f32, inner_view)
+
+    if len(encoding.scales) == 2:
+        # The outer Tensor scale reduces across all block peaks.
+        inner_scale, s_global, _ = _two_level_grid(
+            amax_b, jnp.max(amax_b, keepdims=True), encoding.format.qmax, eps, 1.0
+        )
+        return inner_scale, s_global
+
+    if inner.scale_dtype == "float8_e8m0fnu":
+        return amax_b, None
+
+    raw_scale = _peak_scale(amax_b, encoding.format.qmax)
+    if inner.scale_dtype == "float8_e4m3fn":
+        return raw_scale, None
+    scale = jnp.where(
+        amax_b == jnp.float32(0.0),
+        jnp.float32(1.0),
+        jnp.maximum(raw_scale, jnp.float32(eps)),
+    )
+    return scale, None
+
+
 def _estimate_absmax(
     x_f32: Array,
     encoding: Encoding,
@@ -212,49 +264,15 @@ def _estimate_absmax(
     native_float_rtn: bool = False,
 ) -> tuple[Array, Array | None, Array | None]:
     _validate_e8m0_rounding(e8m0_rounding, encoding)
-    inner = encoding.scales[0]
-    inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
-    amax_b = _reduce_blocked_absmax(x_f32, inner_view)
-
-    if len(encoding.scales) == 2:
-        outer = encoding.scales[1]
-        outer_view = compute_blocked_view(outer.granularity, x_f32.shape)
-        # Inner Block/Block2D partitions x_f32 and outer is Tensor(), so max(amax_b) == max(|x_f32|).
-        amax_g = jnp.max(amax_b, axis=outer_view.view_reduce_axes, keepdims=True)
-        max_fmt = jnp.float32(encoding.format.qmax)
-        max_scale_fmt = jnp.float32(_FP8_E4M3_SCALE_MAX)
-        raw_global = amax_g / (max_fmt * max_scale_fmt)
-        s_global = jnp.where(
-            amax_g == jnp.float32(0.0),
-            jnp.float32(1.0),
-            jnp.maximum(raw_global, jnp.float32(eps)),
+    scale, global_scale = _absmax_grid(x_f32, encoding, eps)
+    scale_dtype = encoding.scales[0].scale_dtype
+    if scale_dtype == "float8_e8m0fnu":
+        scale = _quantize_e8m0_scale(
+            scale, encoding.format.qmax, rounding=e8m0_rounding
         )
-        s_block = _quantize_e4m3_scale(
-            amax_b / (max_fmt * s_global), native_float_rtn=native_float_rtn
-        )
-        return s_block, None, s_global
-
-    if inner.scale_dtype == "float8_e8m0fnu":
-        return (
-            _quantize_e8m0_scale(amax_b, encoding.format.qmax, rounding=e8m0_rounding),
-            None,
-            None,
-        )
-    if inner.scale_dtype == "float8_e4m3fn":
-        raw_s = amax_b / jnp.float32(encoding.format.qmax)
-        return (
-            _quantize_e4m3_scale(raw_s, native_float_rtn=native_float_rtn),
-            None,
-            None,
-        )
-
-    raw_scale = amax_b / jnp.float32(encoding.format.qmax)
-    scale = jnp.where(
-        raw_scale == jnp.float32(0.0),
-        jnp.float32(1.0),
-        jnp.maximum(raw_scale, jnp.float32(eps)),
-    )
-    return scale, None, None
+    elif scale_dtype == "float8_e4m3fn":
+        scale = _quantize_e4m3_scale(scale, native_float_rtn=native_float_rtn)
+    return scale, None, global_scale
 
 
 def estimate_absmax(
@@ -270,30 +288,39 @@ def estimate_absmax(
     )
 
 
+def _affine_params(
+    low: Array, high: Array, fmt: formats.Format, eps: float, zero_scale: float
+) -> tuple[Array, Array, Array]:
+    """Share the zero-inclusive affine grid across dynamic and calibrated ranges."""
+    span = fmt.qmax - fmt.qmin
+    raw = _peak_scale(high, span) - _peak_scale(low, span)
+    scale = jnp.where(
+        low == high, jnp.float32(zero_scale), jnp.maximum(raw, jnp.float32(eps))
+    )
+    zp = jnp.clip(
+        jnp.rint(jnp.float32(fmt.qmin) - _grid_divide(low, scale)),
+        jnp.float32(fmt.qmin),
+        jnp.float32(fmt.qmax),
+    )
+    return scale, zp, raw
+
+
+def _minmax_grid(x_f32: Array, encoding: Encoding, eps: float) -> tuple[Array, Array]:
+    """Estimate affine parameters before encoding the zero point."""
+    view = compute_blocked_view(encoding.scales[0].granularity, x_f32.shape)
+    r_min, r_max = _reduce_blocked_minmax(x_f32, view)
+    scale, zp, _ = _affine_params(r_min, r_max, encoding.format, eps, 1.0)
+    return scale, _canonicalize_zero_f32(zp)
+
+
 def estimate_minmax(
     x_f32: Array,
     encoding: Encoding,
     eps: float,
 ) -> tuple[Array, Array, None]:
     """Compute overflow-safe zero-inclusive asymmetric minmax (scale, zero_point)."""
-    inner = encoding.scales[0]
-    inner_view = compute_blocked_view(inner.granularity, x_f32.shape)
-    r_min, r_max = _reduce_blocked_minmax(x_f32, inner_view)
-
-    qmin = jnp.float32(encoding.format.qmin)
-    qmax = jnp.float32(encoding.format.qmax)
-    span = jnp.float32(encoding.format.qmax - encoding.format.qmin)
-    raw_scale = r_max / span - r_min / span
-    scale = jnp.where(
-        raw_scale == jnp.float32(0.0),
-        jnp.float32(1.0),
-        jnp.maximum(raw_scale, jnp.float32(eps)),
-    )
-    zp_f32 = _canonicalize_zero_f32(
-        jnp.clip(jnp.rint(qmin - r_min / scale), qmin, qmax)
-    )
-    zp = encoding.format.encode(zp_f32)
-    return scale, zp, None
+    scale, zp = _minmax_grid(x_f32, encoding, eps)
+    return scale, encoding.format.encode(zp), None
 
 
 def scales_from_range(
@@ -317,15 +344,7 @@ def scales_from_range(
     if tuple(r_min.shape) != tuple(r_max.shape):
         msg = f"r_min shape {tuple(r_min.shape)} must match r_max shape {tuple(r_max.shape)}"
         raise ValueError(msg)
-    if (
-        isinstance(eps, bool)
-        or not isinstance(eps, (int, float))
-        or not math.isfinite(eps)
-        or eps <= 0.0
-    ):
-        msg = f"eps must be a positive finite float, got {eps!r}"
-        raise ValueError(msg)
-    eps_f = float(eps)
+    eps_f = _require_pos_finite_float(eps, "eps")
 
     if zero_fallback_scale is None:
         sub_raw = 1.0
@@ -333,8 +352,7 @@ def scales_from_range(
         if (
             isinstance(zero_fallback_scale, bool)
             or not isinstance(zero_fallback_scale, (int, float))
-            or not math.isfinite(zero_fallback_scale)
-            or zero_fallback_scale < 0.0
+            or not 0.0 <= zero_fallback_scale <= float(np.finfo(np.float32).max)
         ):
             msg = f"zero_fallback_scale must be a non-negative finite float or None, got {zero_fallback_scale!r}"
             raise ValueError(msg)
@@ -359,10 +377,8 @@ def scales_from_range(
 
     if len(encoding.scales) == 2:
         amax_b = jnp.maximum(jnp.abs(r_min_f32), jnp.abs(r_max_f32))
-        max_fmt = jnp.float32(fmt.qmax)
-        max_scale_fmt = jnp.float32(_FP8_E4M3_SCALE_MAX)
         if global_amax is None:
-            amax_g = jnp.max(amax_b, keepdims=True) if amax_b.ndim > 0 else amax_b
+            amax_g = jnp.max(amax_b, keepdims=True)
         else:
             _check_real_floating(global_amax, name="global_amax")
             if (
@@ -380,19 +396,14 @@ def scales_from_range(
                     (*((1,) * (len(scale_shape) - amax_g.ndim)), *amax_g.shape)
                 )
 
-        raw_global = amax_g / (max_fmt * max_scale_fmt)
-        is_zero_g = amax_g == jnp.float32(0.0)
-        s_global = jnp.where(
-            is_zero_g,
-            jnp.float32(sub_floored),
-            jnp.maximum(raw_global, jnp.float32(eps_f)),
+        raw_inner, s_global, raw_global = _two_level_grid(
+            amax_b, amax_g, fmt.qmax, eps_f, sub_floored
         )
         outer_eps = jnp.where(
-            is_zero_g, jnp.bool_(sub_eps), raw_global < jnp.float32(eps_f)
+            amax_g == 0, jnp.bool_(sub_eps), raw_global < jnp.float32(eps_f)
         )
 
         is_zero_b = amax_b == jnp.float32(0.0)
-        raw_inner = amax_b / (max_fmt * s_global)
         eff_inner = jnp.where(is_zero_b, jnp.float32(sub_floored), raw_inner)
         s_block = _quantize_e4m3_scale(eff_inner)
         eps_clamped = jnp.broadcast_to(outer_eps, scale_shape) | jnp.where(
@@ -427,7 +438,7 @@ def scales_from_range(
             return scale, None, None, eps_clamped, scale_clamped
 
         if inner.scale_dtype == "float8_e4m3fn":
-            raw_s = amax / jnp.float32(fmt.qmax)
+            raw_s = _peak_scale(amax, fmt.qmax)
             eff_raw = jnp.where(is_zero, jnp.float32(sub_floored), raw_s)
             scale = _quantize_e4m3_scale(eff_raw)
             eps_clamped = jnp.where(is_zero, jnp.bool_(sub_eps), jnp.bool_(False))
@@ -436,7 +447,7 @@ def scales_from_range(
             )
             return scale, None, None, eps_clamped, scale_clamped
 
-        raw_s = amax / jnp.float32(fmt.qmax)
+        raw_s = _peak_scale(amax, fmt.qmax)
         scale = jnp.where(
             is_zero, jnp.float32(sub_floored), jnp.maximum(raw_s, jnp.float32(eps_f))
         )
@@ -446,18 +457,11 @@ def scales_from_range(
 
     r_min_z = jnp.minimum(r_min_f32, jnp.float32(0.0))
     r_max_z = jnp.maximum(r_max_f32, jnp.float32(0.0))
-    qmin = jnp.float32(fmt.qmin)
-    qmax = jnp.float32(fmt.qmax)
-    span = jnp.float32(fmt.qmax - fmt.qmin)
-    raw_s = r_max_z / span - r_min_z / span
-    is_zero = raw_s == jnp.float32(0.0)
-    scale = jnp.where(
-        is_zero, jnp.float32(sub_floored), jnp.maximum(raw_s, jnp.float32(eps_f))
-    )
+    scale, zp_normal, raw_s = _affine_params(r_min_z, r_max_z, fmt, eps_f, sub_floored)
+    is_zero = r_min_z == r_max_z
     eps_clamped = jnp.where(is_zero, jnp.bool_(sub_eps), raw_s < jnp.float32(eps_f))
     scale_clamped = jnp.zeros(scale_shape, dtype=jnp.bool_)
 
-    zp_normal = jnp.clip(jnp.rint(qmin - r_min_z / scale), qmin, qmax)
     if centered_zero_point:
         is_signed = isinstance(fmt, formats.IntFormat) and fmt.signed
         centered_val = 0.0 if is_signed else float(round((fmt.qmin + fmt.qmax) / 2.0))
@@ -495,6 +499,12 @@ def _estimate_dynamic(
     return scale, zp, gs
 
 
+def _encode_zero_point(fmt: formats.Format, zero_point: Array) -> Array:
+    if zero_point.dtype == jnp.dtype(fmt.native_dtype):
+        return zero_point
+    return fmt.encode(formats._widen_codes(zero_point).astype(jnp.float32))
+
+
 def _validate_external_scales(
     encoding: Encoding,
     zero_point: Array | None,
@@ -518,9 +528,14 @@ def _validate_external_scales(
 
 
 def _validate_encoding_views(
-    encoding: Encoding, shape: tuple[int, ...]
+    encoding: Encoding,
+    shape: tuple[int, ...],
+    *,
+    granularity: Granularity | None = None,
 ) -> BlockedViewSpec:
-    inner_view = compute_blocked_view(encoding.scales[0].granularity, shape)
+    if granularity is None:
+        granularity = encoding.scales[0].granularity
+    inner_view = compute_blocked_view(granularity, shape)
     if len(encoding.scales) == 2:
         compute_blocked_view(encoding.scales[1].granularity, shape)
     return inner_view
@@ -536,11 +551,12 @@ def _reshape_params_for_view(
     *,
     validate_dtypes: bool = True,
     native_float_rtn: bool = False,
+    granularity: Granularity | None = None,
 ) -> tuple[tuple[int, ...], Array | None, Array | None, Array | None]:
     if validate_dtypes:
         allow_e8m0 = encoding.scales[0].scale_dtype == "float8_e8m0fnu"
         _check_scale_floating(scale, allow_e8m0=allow_e8m0, name="scale")
-    gran = encoding.scales[0].granularity
+    gran = encoding.scales[0].granularity if granularity is None else granularity
     s_view_shape = scale_to_blocked_view_shape(gran, scale.shape)
     if jnp.broadcast_shapes(x_view_shape, s_view_shape) != x_view_shape:
         msg = f"scale shape {scale.shape} is not broadcast-compatible into target shape {x_shape}"
@@ -564,7 +580,9 @@ def _reshape_params_for_view(
         if jnp.broadcast_shapes(x_view_shape, zp_view_shape) != x_view_shape:
             msg = f"zero_point shape {zero_point.shape} is not broadcast-compatible into target shape {x_shape}"
             raise ValueError(msg)
-        zp_view = zero_point.astype(jnp.float32).reshape(zp_view_shape)
+        zp_view = (
+            formats._widen_codes(zero_point).astype(jnp.float32).reshape(zp_view_shape)
+        )
 
     gs_view: Array | None = None
     if global_scale is not None:
@@ -598,18 +616,20 @@ def _fake_quant_view(
 ) -> Array:
     if scale.dtype == _E8M0_DTYPE:
         _is_min, s_hi, pre_mul, post_mul = _decode_e8m0_scale_parts(scale)
-        x_hat_f32 = _mul_primal_only(
-            spec.estimator(
-                _mul_primal_only(x_view, pre_mul.reshape(s_view_shape)),
-                s_hi.reshape(s_view_shape),
-                None,
-                spec.encoding.format,
-                spec.rounding,
-                key,
-                jnp.float32,
-            ),
-            post_mul.reshape(s_view_shape),
+        fmt = spec.encoding.format
+        # The two factors cancel. Pass unit tangents around any estimator
+        # and distinguish finite overflow even in the initial 2^64 multiply.
+        pre = _finite_grid_overflow(x_view, x_view * pre_mul.reshape(s_view_shape), fmt)
+        decoded = spec.estimator(
+            _ste_decoupled(x_view, pre),
+            s_hi.reshape(s_view_shape),
+            None,
+            fmt,
+            spec.rounding,
+            key,
+            jnp.float32,
         )
+        x_hat_f32 = _ste_decoupled(decoded, decoded * post_mul.reshape(s_view_shape))
         return x_hat_f32.astype(jnp.dtype(out_dtype_name))
     assert scale_view is not None
     return spec.estimator(
@@ -673,7 +693,7 @@ def representable_range(
     )
     if zero_point is None:
         return qmin * eff_scale, qmax * eff_scale
-    zp_f32 = zero_point.astype(jnp.float32)
+    zp_f32 = formats._widen_codes(zero_point).astype(jnp.float32)
     return (qmin - zp_f32) * eff_scale, (qmax - zp_f32) * eff_scale
 
 
@@ -787,45 +807,53 @@ def _quantize_raw(
     fmt = encoding.format
     if scale.dtype == _E8M0_DTYPE:
         _is_min, s_hi, pre_mul, _post_mul = _decode_e8m0_scale_parts(scale)
-        v = (x_view * pre_mul.reshape(s_view_shape)) / s_hi.reshape(s_view_shape)
+        v = _scale_input(
+            x_view,
+            s_hi.reshape(s_view_shape),
+            fmt,
+            pre_mul=pre_mul.reshape(s_view_shape),
+        )
     else:
         assert scale_view is not None
         eff_scale = scale_view if gs_view is None else scale_view * gs_view
-        v = x_view / eff_scale
+        v = _scale_input(x_view, eff_scale, fmt)
 
     if isinstance(fmt, formats.CodebookFormat):
         codes = fmt._encode_scaled(v, spec.rounding, key)
         return codes.reshape(x.shape), scale, None, global_scale
 
-    if zp_view is None:
-        if (
-            native_float_rtn
-            and spec.rounding == "nearest"
-            and isinstance(fmt, formats.FloatFormat)
-        ):
-            codes = fmt.encode(v.reshape(x.shape))
-            return codes, scale, None, global_scale
-        q_f32 = fmt.quantize_elements(v, spec.rounding, key)
-        if not fmt.is_floating:
-            q_f32 = _canonicalize_zero_f32(q_f32)
-    else:
+    if type(fmt) is formats.IntFormat:
+        # The integer encoder clamps and sanitizes before the cast. Unlike
+        # floating grids, these codes cannot retain the sign of zero.
+        q_f32 = round_to(v, spec.rounding, key=key)
+        if zp_view is not None:
+            q_f32 = q_f32 + zp_view
+    elif zp_view is not None:
         q_f32 = round_to(v, spec.rounding, key=key) + zp_view
         q_f32 = _canonicalize_zero_f32(
             _hard_clip(q_f32, jnp.float32(fmt.qmin), jnp.float32(fmt.qmax))
         )
+    elif (
+        native_float_rtn
+        and spec.rounding == "nearest"
+        and isinstance(fmt, formats.FloatFormat)
+    ):
+        q_f32 = v
+    else:
+        q_f32 = fmt.quantize_elements(v, spec.rounding, key)
+        if not fmt.is_floating:
+            q_f32 = _canonicalize_zero_f32(q_f32)
 
-    codes = fmt.encode(q_f32.reshape(x.shape))
-    zp_out: Array | None = None
-    if zero_point is not None:
-        native_dt = jnp.dtype(fmt.native_dtype)
-        zp_out = (
-            zero_point
-            if zero_point.dtype == native_dt
-            else fmt.encode(zero_point.astype(jnp.float32))
-        )
+    # Cast before collapsing blocks so the compiler can fuse rounding and
+    # encoding without materializing a full float32 tensor.
+    codes = fmt.encode(q_f32).reshape(x.shape)
+    zp_out = None if zero_point is None else _encode_zero_point(fmt, zero_point)
     return codes, scale, zp_out, global_scale
 
 
+# Fuse scaling, rounding and encoding so eager conversion does not retain
+# multiple full-size FP32 copies of a low-precision table.
+@jax.jit(static_argnames="spec", inline=True)
 def quantize_raw(
     x: Array,
     spec: QSpec,
@@ -863,7 +891,30 @@ def dequantize(
         msg = f"codes.dtype ({codes.dtype}) does not match encoding native_dtype ({expected_code_dt})"
         raise TypeError(msg)
     _validate_external_scales(encoding, zero_point, global_scale)
-    inner_view = _validate_encoding_views(encoding, codes.shape)
+    return _decode(
+        codes,
+        scale,
+        zero_point,
+        global_scale,
+        encoding,
+        out_dtype_name,
+        encoding.scales[0].granularity,
+    )
+
+
+def _decode(
+    codes: Array,
+    scale: Array,
+    zero_point: Array | None,
+    global_scale: Array | None,
+    encoding: Encoding,
+    out_dtype_name: str,
+    granularity: Granularity,
+) -> Array:
+    """Apply the original encoding arithmetic with the current view's grouping."""
+    inner_view = _validate_encoding_views(
+        encoding, codes.shape, granularity=granularity
+    )
 
     q_f32 = encoding.format.decode(codes)
     q_view = q_f32.reshape(inner_view.x_view_shape)
@@ -874,6 +925,7 @@ def dequantize(
         scale,
         zero_point,
         global_scale,
+        granularity=granularity,
     )
     return _dequantize_view(
         q_view,

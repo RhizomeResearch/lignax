@@ -18,19 +18,23 @@ acyclic order, importing only strictly lower sub-tiers within `compute/` and Tie
    `dimension_numbers` normalization, `QArray` canonicalization, and `classify_gemm_operands`.
 1. `_capabilities.py` (Sub-tier 1) — host-only `Capabilities`, `GemmExplanation`, `PolicyExplanation` (with `__str__`
    and `.to_dict()`), lazy per-lowering HLO probing (`capabilities`, `_probe_fn`, `_clear_capabilities_cache`),
-   target-device resolution (`_resolve_target_device`), and pure-Python zero-probe `explain_policy`.
+   target-device resolution (`_resolve_target_device`), alignment and frozen peer resolution shared with execution, and
+   pure-Python zero-probe `explain_policy`. Map `GemmExplanation.misaligned_axes` to original dimensions using the
+   product's canonical order. Preserve `contracting`, `batch`, `lhs_free` and `rhs_free` in both Python and JSON so
+   callers never need to parse the diagnostic message.
 1. `_backends.py` (Sub-tier 2) — `_NativeQuantizeContext`, `_EmulatedQuantizeContext`, cached Sylvester Hadamard
    transforms with sign folding, contracting-axis alignment & padding, and deterministic backend executors
    (`_exec_high_precision`, `_exec_xla_fp8`, `_exec_scaled_matmul`, `_exec_emulated`, `_execute_canonical_gemm`).
 1. `_prim.py` (Sub-tier 3) — quarantined JAX primitives (`compute_fprop_p`, `compute_dgrad_adjoint_p`,
-   `compute_wgrad_adjoint_p`), MLIR lowerings, whole-byte sub-byte residual widening (`_BYTE_DTYPES`),
-   `fancy_primitive_batchers` (`vmap_axes="coalesce" | "independent"`), and `ad.primitive_transposes`.
+   `compute_wgrad_adjoint_p`), MLIR lowerings, whole-byte sub-byte residual widening (`_whole_byte_dtype`,
+   `_to_whole_bytes`), `fancy_primitive_batchers` (`vmap_axes="coalesce" | "independent"`), and
+   `ad.primitive_transposes`.
 1. `_ops.py` (Sub-tier 4) — unified module-level `@jax.custom_jvp` (`_execute_dot_jvp`,
-   `.defjvp(..., symbolic_zeros=True)`), static `cache_lhs_xq` policy, `QArray`/`key` `stop_gradient` isolation,
+   `.defjvp(..., symbolic_zeros=True)`), static activation residual selection, `QArray`/`key` `stop_gradient` isolation,
    `AxisType.Explicit` `auto_axes` wrapper, and public entry points `dot_general`, `linear`, and strict 2-operand
    `einsum`.
-1. `presets.py` (Sub-tier 5) — 4 `Normative` presets (`fp8_tensorwise`, `fp8_rowwise`, `mxfp8`, `nvfp4`) and 3
-   `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`).
+1. `presets.py` (Sub-tier 5) — 5 `Normative` presets (`fp8_tensorwise`, `fp8_rowwise`, `mxfp8`, `mxfp8_hybrid`, `nvfp4`)
+   and 3 `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`).
 1. `__init__.py` (Sub-tier 6) — public package re-exports (`__all__`).
 
 ## Policy, Quantizer, & `QuantizeContext` Invariants
@@ -38,22 +42,33 @@ acyclic order, importing only strictly lower sub-tiers within `compute/` and Tie
 - **Strict aux-data and fail-closed JSON:** Every descriptor (`Policy`, `GemmSpec`, `RHTConfig`, `ShardAxes`, and
   built-in/custom `OperandQuantizer`s) must pass `spec.validate_aux_data_object` (plain primitives and frozen
   dataclasses only—no `Enum`s, dicts, or closures). `Policy.from_dict()` / `from_json()` reconstruct only the static
-  built-in allowlist (`high_precision`, `gemm`, `qspec`, `four_over_six`, `ms_eden`, `RHTConfig`) with
-  `schema_version == 1`, exact key sets, and `spec._strict_json_*` rejecting `NaN`/`Infinity`. Custom `OperandQuantizer`
-  implementations fail closed with `TypeError` on `to_dict()` / `.fingerprint()`.
+  built-in allowlist (`high_precision`, `gemm`, `qspec`, `four_over_six`, `ms_eden`, `RHTConfig`) with an exact key set
+  per version. Version 1 preserves independent casts and the original JSON fingerprint. Version 2 requires the boolean
+  `backward_from_forward`. `spec._strict_json_*` rejects `NaN` and `Infinity`. A `Policy` containing a custom
+  `OperandQuantizer` raises `TypeError` on serialization and fingerprinting.
 - **`QuantizeContext` decode-only cast-elision guard:** On `backend="native"`, `ctx.quantize` emits clamped native
   `FloatFormat.encode` on symmetric RTN `FloatFormat`s (leaving hot GEMM operands unbarriered), while `ctx.decode`
   unconditionally emits `jax.lax.optimization_barrier(codes).astype(jnp.float32)` for every `FloatFormat` so XLA's
   `simplify-fp-conversions` pass never elides `quantize -> decode` round-trips (`nvfp4` `s_block` widening,
   `FourOverSixQuantizer` RTN probes, `MsEdenQuantizer` step 2→3). `QSpecQuantizer` delegates directly to
   `numerics._quantize_raw(..., native_float_rtn=ctx.is_native)` with zero duplicated view/scale logic.
-- **Scale-invariant adaptive quantizers (`FourOverSixQuantizer`, `MsEdenQuantizer`):** Both share
-  `_nvfp4_global_scale_and_view` (`float32.tiny` floor) and `_quantize_positive_e4m3_scale` (`[2^-9, 448.0]` clamp).
-  Zero-block normalization uses double-where guards (`safe_ab`, `safe_chunk_ab`, `safe_uv`) so `0.0` blocks never divide
-  by zero. `FourOverSixQuantizer` always probes candidate scales `6` vs. `4` with deterministic RTN (never correlating
-  SR noise with `argmin`), returning the winning RTN pass directly when `rounding="nearest"`. `MsEdenQuantizer` requires
-  matched `rht=RHTConfig(rht_group_size)` on `GemmSpec` and stochastically rounds decode-only E4M3 micro-scales without
-  re-encoding FP4 codes or clamping the subnormal `(0, 2^-9)` lower tail.
+- **Scale selection.** The nonzero FP32 scale floor is `float32.tiny` for `fp8_tensorwise` and `fp8_rowwise`. For
+  `nvfp4`, preserve `_NVFP4_SCALE_FLOOR` on the outer scale so the smallest E4M3 block scale still gives a normal FP32
+  step. Use E4M3 for all three `mxfp8` products. `mxfp8_hybrid` uses E5M2 on incoming gradients. Both use a ceiling
+  scale per 32 values. Refer to the
+  [format comparison](../../../docs/designs/03-low-precision-compute.md#mxfp8-gradient-formats) before changing either
+  preset. Preserve nonfinite peaks with `numerics._abs_for_amax`. A nonfinite element invalidates the block's dynamic
+  UE8M0 scale (`0xff`). Validate inputs for finiteness at the training or inference boundary.
+- **Adaptive NVFP4 quantizers.** `_nvfp4_global_scale_and_view` uses a nonzero global floor of `float32.tiny / 2**-9` so
+  a minimum E4M3 micro-scale still gives a normal FP32 step. An all-zero tensor uses global scale one. Normalize block
+  peaks with `rounding._grid_divide` and divide the result by six with `numerics._peak_scale` to keep E4M3 ties stable.
+  Compute FP4 codes with `_grid_divide` on the combined step. Four Over Six compares the difference of squared errors in
+  one reduction. It shifts the global scale by a power of two and splits its significand to preserve near ties without
+  widening full operands. It favours six on an error tie and draws fresh stochastic rounding only on request. MS-EDEN
+  uses matching `RHTConfig(rht_group_size)`, the ratio of squared norm to decoded inner product over the entire rotation
+  group, and an epsilon guard scaled by its squared peak. Only the corrected E4M3 scales use stochastic rounding,
+  retaining the subnormal tail below `2**-9`. Memoize its immutable encoding by validated block size. The key space is
+  bounded by the divisors of supported RHT group sizes.
 - **Canonical `QArray` contract:** `OperandQuantizer.quantize_operand(x_canon, *, key, ctx)` returns an unpacked
   `QArray` matching `spec.compute_blocked_view` keepdims shapes (`(1, 1, 1)` for `Tensor()`, `(B_flat, Free, 1)` for
   `Channel((-1,))`, `(B_flat, Free, K // b)` for `Block(-1, b)`, `(B_flat, Free // b, K // b)` for `Block2D`), unifying
@@ -63,14 +78,16 @@ acyclic order, importing only strictly lower sub-tiers within `compute/` and Tie
 
 - **Fail-closed two-backend split:** `backend="native"` never falls back to `backend="emulated"`.
   `classify_gemm_operands` maps each GEMM statically to `"high_precision"`, `"xla_fp8"`, `"scaled_matmul"`,
-  `"emulated"`, or `"unsupported"` (raising `ComputeCompatibilityError(backend, gemm, reason)`).
+  `"emulated"`, or `"unsupported"`. For an unsupported pair, `explain_policy` reports the classifier's reason and
+  execution raises `ComputeCompatibilityError(backend, gemm, reason)`.
 - **Zero-probe tracing & lazy HLO probing:** `import lignax.compute`, `explain_policy`, and default
   `require_hardware=False` traces (`jax.eval_shape`, `jax.export`) execute zero hardware probes. When
   `require_hardware=True` (rejected on `backend="emulated"` with `ValueError`), each active non-`HIGH_PRECISION` pass
   resolves the target device (operand sharding/devices → `jax.config.jax_default_device` → `jax.devices()[0]`) and runs
   only its required memoized probe inside `jax.ensure_compile_time_eval()`, matching `"__cublas$lt$matmul$f8"` (with
   `xla_gpu_enable_triton_gemm=False` so H100/B200 autotuning cannot hide native FP8 behind Triton) or
-  `"__cudnn$blockScaledDot"` on `(1, 128, 128)` tiles.
+  `"__cudnn$blockScaledDot"` on `(1, 128, 128)` tiles. Hardware support is a device capability. Verify every performance
+  claim on the actual compiled shapes.
 - **Bit-exact RHT sign folding:** `_apply_rht_operand` folds the tile-scoped `±1` signs into the small `(d, d)`
   Sylvester Hadamard matrix (`h_signed = H_d * signs[:, None]`) before `lax.dot_general(x_blk, h_signed, ...)`, which is
   bit-identical to `(x_blk * signs) @ H_d` while avoiding a full `(B, Free, K)` signed intermediate buffer (preventing
@@ -79,16 +96,21 @@ acyclic order, importing only strictly lower sub-tiers within `compute/` and Tie
   `jax.lax.optimization_barrier` to both operands' FP8 codes iff
   `type(M_flat) is not int or M_flat == 1 or type(N_flat) is not int or N_flat == 1`, keeping concrete `M > 1, N > 1`
   GEMMs unbarriered and fast while preventing pre-`0.12.1` XLA from dropping FP8 rounding on 1-row/symbolic products.
-- **Contracting-only padding:** Only canonical axis `-1` is zero-padded (`lcm(lhs_mult, rhs_mult, rht_d, hw_align)` when
-  `pad_contracting=True`; non-divisible `K` fails closed when `pad_contracting=False`). Free axes are never padded by
-  `_backends.py` (except per-example `Block2D` `T`-padding inside coalesced `vmap`); non-divisible `Block2D` free axes
-  fail closed with `ComputeCompatibilityError`.
+  Small native FP8 dots use `Precision.HIGHEST` and FP32 accumulation. For `K=16` and either symbolic free dimensions or
+  `K * (M + N) < 100`, append 16 zeros to avoid a short XLA path that multiplies FP8 codes in FP16.
+- **Canonical padding.** `_compute_contracting_pad` uses the least common multiple of both operand requirements,
+  rotation width and backend alignment. If `pad_contracting=False`, incompatible K fails. Free-axis blocks require
+  aligned extents in ordinary calls. A coalesced floating LHS can pad each lane's rows before folding lanes into one
+  product. `_axis_block_size` respects which axes an emulated custom 1D or 2D tile actually spans, including the
+  canonical batch axis.
 
 ## Unified `@jax.custom_jvp`, `_prim.py` `vmap` Coalescing, & Frozen `QArray`s
 
 - **Single `@jax.custom_jvp` + three quarantined primitives:** `_ops._execute_dot_jvp` uses
   `.defjvp(_jvp, symbolic_zeros=True)` and binds `compute_fprop_p`, `compute_dgrad_adjoint_p`, and
-  `compute_wgrad_adjoint_p`.
+  `compute_wgrad_adjoint_p`. Both adjoint primitives use `_adjoint_primitive` with one static flag identifying the
+  floating tangent. The operand leaves after that tangent describe its peer. Preserve this order in shape inference,
+  batching and transpose rules.
   - `compute_fprop_p` registers no JVP rule, so `grad(grad(...))` raises `NotImplementedError` uniformly across all
     backends.
   - `compute_dgrad_adjoint_p` and `compute_wgrad_adjoint_p` raise `TypeError` in both `def_impl` and MLIR lowering, so
@@ -100,27 +122,42 @@ acyclic order, importing only strictly lower sub-tiers within `compute/` and Tie
   - Coalesces when `vmap_axes == "coalesce"`, `lhs` is mapped, `rhs` is unmapped, and `key` is unmapped (mapped `key`
     under `"coalesce"` raises `ValueError`; both operands mapped dispatches independently).
   - `fprop` and `dgrad` compute lane-independent per-example `(B, 1, 1)` outer scales (`Tensor()` or NVFP4
-    `global_scale`), pad per-example `Block2D` `T` to a multiple of `16`, flatten into one `(1, B * T_pad, K)` hardware
+    `global_scale`), pad each blocked lane to its own free-axis tile size, flatten into one `(1, B * T_pad, K)` hardware
     GEMM, and apply `(B, 1, 1)` outer scales in the `(B, T, N)` FP32 epilogue.
   - Under `grad(vmap(f))`, `compute_wgrad_adjoint_p`'s transpose runs one coalesced `(N, B * T) @ (B * T, K)` GEMM
     directly into `(N, K)` with zero `(B, N, K)` FP32 temporary buffer. Under `vmap(grad(f))`, transpose binds
     `compute_fprop_p(grad_rhs)` first so both operands are mapped and produce exact per-example `(B, N, K)` gradients.
-  - Static `cache_lhs_xq` is disabled in `_ops._compute_cache_lhs_xq` whenever `vmap_axes == "coalesce"` on outer-scaled
-    formats (`Tensor()` or 2-level NVFP4) so `compute_fprop_p` stays single-output under `jax.checkpoint` and coalesced
-    `wgrad` quantizes `(B * T, K)` once; it stays enabled on `vmap_axes="independent"` (e.g., `fp8_tensorwise`).
+  - A mapped **frozen activation** with an outer scale and quantized incoming gradient is an exception. Use independent
+    weight-gradient products in that case, preserving each cotangent scale. This can materialize a per-lane
+    weight-gradient buffer.
+  - `_ops` considers caching the activation for dW only with two floating inputs and no contracting padding.
+    `_compute_cache_lhs_xq` requires a symmetric `FloatFormat` grid and aligned free-axis blocks. Direct reuse requires
+    the same deterministic, transpose-invariant quantizer without a forward or dW rotation. Coalesced outer scales
+    prevent such reuse. `backward_from_forward=True` instead decodes the saved activation before applying the backward
+    grid, so it can retain one set of scales per lane. When replaying a cast, restore the original padding, decode to
+    FP32 and slice off padding before transpose. Replay X before collapsing lanes and W from its existing floating
+    reference. This path requires deterministic forward casts with no forward RHT. Whole `HIGH_PRECISION` passes use the
+    original floats.
 - **Frozen `QArray` rules & zero `export_ops` leakage:**
   - `QArray` and `key` leaves are wrapped in `jax.lax.stop_gradient` outside `_execute_dot_jvp` and passed positionally;
     unperturbed operands skip their adjoint primitive (`SymbolicZero`), preventing `float8_e8m0fnu`/`int4`/`key`
     cotangent crashes and skipping `wgrad` completely in QLoRA.
-  - Trainable float weights keep 0-extra-byte `W` references in backward residuals (FSDP-safe). Sub-byte residual leaves
-    (`int2`, `uint2`, `int4`, `uint4`, `float4_e2m1fn`) are widened to whole bytes (`_BYTE_DTYPES`) before binding into
-    adjoint primitives and narrowed inside transpose so CUDA `lax.scan` can stack odd-sized residuals.
+  - Trainable float weights keep references to the original `W` in backward residuals. For a native backward RHS blocked
+    along the free axis, preserve the pre-transpose barrier in `_transpose_bwd_peer`. Otherwise XLA can keep full-size
+    quantization intermediates alive across layers. Check both cases in `test_multilayer_nvfp4_sr_temp_hbm_bounded`.
+  - Sub-byte residual leaves (`int2`, `uint2`, `int4`, `uint4`, `float4_e2m1fn`) are widened to whole bytes
+    (`_whole_byte_dtype`, `_to_whole_bytes`) before binding into adjoint primitives and narrowed inside transpose so
+    CUDA `lax.scan` can stack odd-sized residuals. Use the same signed-lane read as the dequantizer when widening saved
+    operands. A direct INT4 to INT8 cast can still drop every other value in a fused reduction.
   - Internal `QArray` dequantization always calls `numerics.dequantize` directly (never `QArray.dequantize()`), keeping
     zero `export_ops.lowering_context` leakage.
-  - When a `QArray` is asymmetric (`zero_point is not None`), non-`FloatFormat`, or consumed on a `HIGH_PRECISION`
-    pass/slot (even under `backend="native"`), it routes through the raw original-shape `numerics.dequantize` path so
-    `zero_point` is preserved. Non-transposition-invariant `QArray`s (`Block(-1, b)`, `Channel`) skip the
-    `qarray_bwd="error"` rejection when the relevant backward pass or its peer slot is `HIGH_PRECISION`.
+  - Use the raw original-shape path for emulation, missing canonical encodings, asymmetric grids and non-floating codes.
+    `raw_qarray_perm=None` denotes a canonical operand. An empty tuple is a valid permutation for a frozen scalar.
+  - Resolve `_frozen_backward_pass` before constructing emulation slots. The `qarray_bwd="dequantize_hp"` fallback for a
+    non-transposable peer replaces the whole product, including any RHT. An explicit high-precision peer slot already
+    permits decoding. An active low-precision product with an online RHT rejects a frozen peer on either backend.
+  - For zero contracting width, preserve `linear` bias broadcasting and its gradient, and apply any `einsum` output
+    permutation. No matrix product is needed.
 
 ## Distributed Sharding, PRNG Splitting, & XLA/CUDA Pitfalls
 
