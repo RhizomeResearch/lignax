@@ -593,9 +593,11 @@ Public behavioral contracts:
   - Under manual **`shard_map`**, canonical 4-role `ShardAxes(batch, lhs_free, rhs_free, contract)` (with
     `data_parallel`, `column_parallel`, and `row_parallel` constructors for `compute.linear`) folds SR subkeys over
     every mesh axis sharding that operand in that GEMM while folding `rht` **only** over `shard_axes.batch`—keeping RHT
-    signs bit-identical across contracting shards with zero collectives. `lignax.compute` injects zero hidden `lax.pmax`
-    collectives inside `shard_map`: outer scales are applied in the local FP32 epilogue so an external `jax.lax.psum`
-    remains algebraically valid and unbiased.
+    signs bit-identical across contracting shards with zero collectives. The quarantined compute primitives propagate
+    JAX varying-manual-axis (`manual_axis_type` / `pcast(..., to="varying")`) metadata through their abstract evaluation
+    and backward transpose rules so `shard_map(..., check_vma=True)` composes cleanly with `jax.value_and_grad`.
+    `lignax.compute` injects zero hidden `lax.pmax` collectives inside `shard_map`: outer scales are applied in the
+    local FP32 epilogue so an external `jax.lax.psum` remains algebraically valid and unbiased.
 
 ## Alternatives Considered
 
@@ -745,9 +747,9 @@ ______________________________________________________________________
 ## Open Questions
 
 None — all architectural, contract, and hardware questions have been resolved. In particular, `AxisType.Explicit`
-(`auto_axes`) on Blackwell `B200` (`sm_100`) CUDA `jax.nn.scaled_matmul` was verified passing on `jax==0.12.1` across
-`mxfp8`, `nvfp4`, and `mxfp4` (forward and `value_and_grad`), while CPU-host `scaled_matmul` under `auto_axes` remains
-an upstream XLA CPU Shardy custom-call limitation.
+(`auto_axes`) on Blackwell `B200` (`sm_100`) CUDA `jax.nn.scaled_matmul` was verified passing on both `jax==0.11.2` and
+`0.12.1` across `mxfp8` and `nvfp4` (plus `mxfp4` on `0.12.1`, forward and `value_and_grad`), while CPU-host
+`scaled_matmul` under `auto_axes` remains an upstream XLA CPU Shardy custom-call limitation.
 
 ______________________________________________________________________
 
@@ -816,11 +818,13 @@ ______________________________________________________________________
 
 ## Future Improvements
 
-- **Delayed-scaling FP8 hooks and `amax`-history update rule (benchmark-gated):** If sibling repository `meristax`
-  Design `06`'s standalone Ada/Hopper ViT benchmark comparing current vs. delayed FP8 scaling through `auxinax`'s
-  `make_leaf_state_aggregator` achieves `>= 5%` end-to-end step-time speedup at equal validation accuracy, mutate this
-  spec in place to add `ExternalScales`, an opt-in differentiable backward `amax(dY)` cotangent carrier, and a pure
-  `amax`-window update rule.
+- **Delayed-scaling FP8 hooks and `amax`-history update rule (promoted from benchmark gate):** Sibling repository
+  `meristax` Design `06`'s standalone GPU benchmark (`--gate fp8_amax` and `--gate fp8_delayed`, 3-GEMM coalesced
+  delayed scaling with forward+backward `amax` harvesting) passed on Blackwell `B200` (`-19.24%` vs. current FP8 and
+  `1.070x` vs. BF16 on `vit_l14` `224px`; `-12.87%` / `1.069x` at `518px`) and high-resolution Hopper `H100` (`-11.29%`
+  / `1.045x` on `vit_l14` `518px`, `B = 32`). Mutate this spec in a follow-up to add `ExternalScales`, an opt-in
+  differentiable backward `amax(dY)` cotangent carrier (`emit_amax_p` / `harvest_amax`), and a pure `amax`-window update
+  rule.
 - **Custom Pallas/FFI blockwise FP8 kernels:** If Hopper/Blackwell `1x128 × 128x128` FP32-scaled DeepSeek-V3 FP8
   training becomes a priority, add an optional hardware lowering path for `Block(-1, 128)` /
   `Block2D((-2, -1), (128, 128))` FP32 scales behind `backend="native"` without altering `Policy`.

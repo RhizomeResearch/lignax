@@ -900,6 +900,7 @@ def _dot_general_core(
     key_s = None if key is None else jax.lax.stop_gradient(key)
 
     def _run_body(l_arg: Any, r_arg: Any, k_arg: Any, b_arg: Any) -> Array:
+        l_arg, r_arg, k_arg = _align_operand_vma(l_arg, r_arg, k_arg)
         y = _execute_dot_jvp(cfg, l_arg, r_arg, k_arg)
         if b_arg is not None:
             y = y + b_arg.astype(y.dtype)
@@ -912,6 +913,39 @@ def _dot_general_core(
             lhs_s, rhs_s, key_s, bias_arr
         )
     return _run_body(lhs_s, rhs_s, key_s, bias_arr)
+
+
+def _align_operand_vma(l_arg: Any, r_arg: Any, k_arg: Any) -> tuple[Any, Any, Any]:
+    """Promote operand leaves to the union of varying manual axes for ``shard_map(..., check_vma=True)``."""
+
+    def _varying_axes(leaf: Any) -> frozenset[Any]:
+        if not isinstance(leaf, (jax.Array, jax.core.Tracer)):
+            return frozenset()
+        mat = getattr(jax.typeof(leaf), "manual_axis_type", None)
+        return (
+            frozenset(getattr(mat, "varying", ())) if mat is not None else frozenset()
+        )
+
+    union_vma: set[Any] = set()
+    for arg in (l_arg, r_arg, k_arg):
+        if arg is None:
+            continue
+        for leaf in jax.tree_util.tree_leaves(arg):
+            union_vma.update(_varying_axes(leaf))
+    if not union_vma:
+        return l_arg, r_arg, k_arg
+
+    def _promote(leaf: Any) -> Any:
+        if not isinstance(leaf, (jax.Array, jax.core.Tracer)):
+            return leaf
+        missing = tuple(sorted(union_vma - _varying_axes(leaf)))
+        return jax.lax.pcast(leaf, missing, to="varying") if missing else leaf
+
+    return (
+        jax.tree_util.tree_map(_promote, l_arg),
+        jax.tree_util.tree_map(_promote, r_arg),
+        k_arg,
+    )
 
 
 # ---------------------------------------------------------------------------

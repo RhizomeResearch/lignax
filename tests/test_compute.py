@@ -2425,3 +2425,85 @@ class TestTracingStatisticalOraclesAndMultiDeviceCPU:
             for di in range(2):
                 for ti in range(2):
                     assert_bitwise_equal(signs_all[di, ti], ref_signs)
+
+            # Column+row-parallel shard_map(..., check_vma=True) value_and_grad matches 1-device
+            # on shard-exact mxfp8 (local K=32, local M=32 divisible by block_size=32).
+            w1_h = (
+                jax.random.normal(jax.random.PRNGKey(211), (64, 64), dtype=jnp.bfloat16)
+                / 8.0
+            )
+            w2_h = (
+                jax.random.normal(jax.random.PRNGKey(212), (64, 64), dtype=jnp.bfloat16)
+                / 8.0
+            )
+            x3_h = jax.random.normal(
+                jax.random.PRNGKey(213), (4, 16, 64), dtype=jnp.bfloat16
+            )
+
+            def _ref_loss(w1_l, w2_l):
+                h = jax.vmap(
+                    lambda xi: linear(
+                        xi, w1_l, policy=presets.mxfp8, backend="emulated"
+                    )
+                )(x3_h)
+                y = jax.vmap(
+                    lambda hi: linear(
+                        hi, w2_l, policy=presets.mxfp8, backend="emulated"
+                    )
+                )(jax.nn.gelu(h))
+                return jnp.mean(y.astype(jnp.float32) ** 2)
+
+            ref_v, (ref_g1, ref_g2) = jax.jit(jax.value_and_grad(_ref_loss, (0, 1)))(
+                w1_h, w2_h
+            )
+            w1_s = jax.device_put(w1_h, NamedSharding(mesh_auto, P("tp", None)))
+            w2_s = jax.device_put(w2_h, NamedSharding(mesh_auto, P(None, "tp")))
+            x3_s = jax.device_put(x3_h, NamedSharding(mesh_auto, P("dp", None, None)))
+
+            def _sm_body(w1_l, w2_l, x_l):
+                def _local_loss(a, b):
+                    h = jax.vmap(
+                        lambda xi: linear(
+                            xi,
+                            a,
+                            policy=presets.mxfp8,
+                            backend="emulated",
+                            shard_axes=sa_col,
+                        )
+                    )(x_l)
+                    y = jax.vmap(
+                        lambda hi: linear(
+                            hi,
+                            b,
+                            policy=presets.mxfp8,
+                            backend="emulated",
+                            shard_axes=sa_row,
+                        )
+                    )(jax.nn.gelu(h))
+                    y = jax.lax.psum(y, "tp")
+                    return jax.lax.pmean(jnp.mean(y.astype(jnp.float32) ** 2), "dp")
+
+                return jax.value_and_grad(_local_loss, (0, 1))(w1_l, w2_l)
+
+            sm_v, (sm_g1, sm_g2) = jax.jit(
+                jax.shard_map(
+                    _sm_body,
+                    mesh=mesh_auto,
+                    in_specs=(P("tp", None), P(None, "tp"), P("dp", None, None)),
+                    out_specs=(P(), (P("tp", None), P(None, "tp"))),
+                    check_vma=True,
+                )
+            )(w1_s, w2_s, x3_s)
+            np.testing.assert_allclose(float(sm_v), float(ref_v), rtol=5e-3, atol=5e-3)
+            np.testing.assert_allclose(
+                np.asarray(sm_g1, dtype=np.float32),
+                np.asarray(ref_g1, dtype=np.float32),
+                rtol=2e-2,
+                atol=5e-3,
+            )
+            np.testing.assert_allclose(
+                np.asarray(sm_g2, dtype=np.float32),
+                np.asarray(ref_g2, dtype=np.float32),
+                rtol=2e-2,
+                atol=5e-3,
+            )

@@ -778,6 +778,43 @@ def _fprop_impl(
     return (out, *xq_leaves)
 
 
+def _union_manual_axis_type(
+    avals: tuple[jax.core.ShapedArray, ...],
+) -> tuple[Any, Any]:
+    """Propagate varying manual axes (VMA) and mesh sharding across ``jax.shard_map(..., check_vma=True)``."""
+    base_mat = None
+    base_sharding = None
+    varying: set[Any] = set()
+    for aval in avals:
+        mat = getattr(aval, "manual_axis_type", None)
+        if mat is not None:
+            v = getattr(mat, "varying", ())
+            if v:
+                if base_mat is None:
+                    base_mat = mat
+                    base_sharding = getattr(aval, "sharding", None)
+                varying.update(v)
+    if base_mat is None or not varying:
+        return None, None
+    return base_mat.update(varying=frozenset(varying)), base_sharding
+
+
+def _shaped_array(
+    shape: tuple[Any, ...],
+    dtype: Any,
+    avals: tuple[jax.core.ShapedArray, ...],
+) -> jax.core.ShapedArray:
+    mat, base_sharding = _union_manual_axis_type(avals)
+    if mat is None:
+        return jax.core.ShapedArray(shape, dtype)
+    if base_sharding is not None:
+        out_sharding = base_sharding.update(spec=(None,) * len(shape))
+        return jax.core.ShapedArray(
+            shape, dtype, sharding=out_sharding, manual_axis_type=mat
+        )
+    return jax.core.ShapedArray(shape, dtype, manual_axis_type=mat)
+
+
 def _fprop_abstract_eval(
     *avals: jax.core.ShapedArray,
     lhs_spec: _OperandLeafSpec,
@@ -806,15 +843,18 @@ def _fprop_abstract_eval(
         require_hardware,
         vmap_axes,
     )
-    lhs_avals, rhs_avals, _ = _split_fprop_args(avals, lhs_spec, rhs_spec, has_key)
+    lhs_avals, rhs_avals, key_avals = _split_fprop_args(
+        avals, lhs_spec, rhs_spec, has_key
+    )
     n_c = len(coalesced_batch_dims)
     b_flat, m_flat, k_flat = _canonical_shape_of_operand(
         lhs_avals[0], lhs_spec, batch_ndim=n_c
     )
     _, n_flat, _ = _canonical_shape_of_operand(rhs_avals[0], rhs_spec, batch_ndim=0)
-    out_aval = jax.core.ShapedArray(
+    out_aval = _shaped_array(
         (*coalesced_batch_dims, b_flat, m_flat, n_flat),
         jnp.dtype(preferred_element_type),
+        avals,
     )
     if not return_lhs_xq:
         return (out_aval,)
@@ -827,10 +867,15 @@ def _fprop_abstract_eval(
         if xq_spec.widened_subbyte
         else layout.values.dtype
     )
+    lhs_src_avals = (*lhs_avals, *key_avals)
     xq_avals = [
-        jax.core.ShapedArray((*coalesced_batch_dims, *layout.values.shape), val_dt),
-        jax.core.ShapedArray(
-            (*coalesced_batch_dims, *layout.scale.shape), layout.scale.dtype
+        _shaped_array(
+            (*coalesced_batch_dims, *layout.values.shape), val_dt, lhs_src_avals
+        ),
+        _shaped_array(
+            (*coalesced_batch_dims, *layout.scale.shape),
+            layout.scale.dtype,
+            lhs_src_avals,
         ),
     ]
     if xq_spec.has_zp and layout.zero_point is not None:
@@ -844,15 +889,18 @@ def _fprop_abstract_eval(
             else layout.zero_point.dtype
         )
         xq_avals.append(
-            jax.core.ShapedArray(
-                (*coalesced_batch_dims, *layout.zero_point.shape), zp_dt
+            _shaped_array(
+                (*coalesced_batch_dims, *layout.zero_point.shape),
+                zp_dt,
+                lhs_src_avals,
             )
         )
     if xq_spec.has_gs and layout.global_scale is not None:
         xq_avals.append(
-            jax.core.ShapedArray(
+            _shaped_array(
                 (*coalesced_batch_dims, *layout.global_scale.shape),
                 layout.global_scale.dtype,
+                lhs_src_avals,
             )
         )
     return (out_aval, *xq_avals)
@@ -990,9 +1038,10 @@ def _dgrad_adjoint_abstract_eval(
         rhs_avals[0], rhs_spec, batch_ndim=indep_rhs_ndim
     )
     indep_sizes = tuple(ax.size for ax in independent_batch_specs)
-    return jax.core.ShapedArray(
+    return _shaped_array(
         (*indep_sizes, *coalesced_batch_dims, b_flat, m_flat, n_flat),
         jnp.dtype(preferred_element_type),
+        avals,
     )
 
 
@@ -1277,9 +1326,10 @@ def _wgrad_adjoint_abstract_eval(
         lhs_avals[0], lhs_spec, batch_ndim=indep_lhs_ndim + n_c
     )
     indep_sizes = tuple(ax.size for ax in independent_batch_specs)
-    return jax.core.ShapedArray(
+    return _shaped_array(
         (*indep_sizes, *coalesced_batch_dims, b_flat, m_flat, n_flat),
         jnp.dtype(preferred_element_type),
+        avals,
     )
 
 

@@ -134,6 +134,10 @@ acyclic order, importing only strictly lower sub-tiers within `compute/` and Tie
   `ShardingTypeError` when contracting axes are sharded without explicit `out_sharding=`) and wraps `_execute_dot_jvp`,
   `linear` `bias`, `einsum` post-transpose, and 0-length short-circuit outputs in
   `jax.sharding.auto_axes(..., out_sharding=resolved_out_sharding)`.
+- **Manual `shard_map(..., check_vma=True)` VMA propagation:** `_prim.py`'s abstract evaluations propagate the union of
+  operand `manual_axis_type` (`vma`) via `_union_manual_axis_type` / `_shaped_array` (mirroring `jax.lax.dot_general`),
+  and `_ops.py`'s `_align_operand_vma` aligns operand VMAs with public `jax.lax.pcast(..., to="varying")` before binding
+  into `_execute_dot_jvp`, so `jax.shard_map(..., check_vma=True)` + `jax.value_and_grad` passes without VMA mismatches.
 - **JAX/XLA pitfalls to preserve:**
   - `compute_fprop_p` **must** be registered in `jax._src.dispatch.prim_requires_devices_during_lowering` because
     `jax.nn.scaled_matmul` uses `@custom_partitioning` requiring `ShardingContext.device_assignment` during MLIR
