@@ -2,7 +2,7 @@
 
 Import the unqualified core symbols below from `lignax`. `lignax.__version__` reports the installed package version. The
 calibration, PTQ, allocation and compute sections use their named submodules. Provisional interfaces may change. See
-[plans and QAT](plans-and-qat.md) for a complete training and conversion example.
+[plans and QAT](../../concepts/plans-and-qat.md) for a complete training and conversion example.
 
 ## Formats (`lignax` & `lignax.formats`)
 
@@ -67,7 +67,7 @@ calibration, PTQ, allocation and compute sections use their named submodules. Pr
 ## Presets (`lignax.presets`)
 
 These are `QSpec` objects for storage or fake quantization. For matrix product policies and their own scale and rounding
-defaults, see [`lignax.compute.presets`](low-precision-compute.md).
+defaults, see [`lignax.compute.presets`](../../how-to/low-precision-compute.md).
 
 - `presets.w4_per_channel` — `int4_narrow`, `Channel((-1,))`, `float32` symmetric, `learned()`.
 - `presets.w8_per_channel` — `int8_narrow`, `Channel((-1,))`, `float32` symmetric, `absmax`.
@@ -92,8 +92,8 @@ defaults, see [`lignax.compute.presets`](low-precision-compute.md).
   `(x_f32, scale, zp_f32, format, rounding, key, out_dtype, *, global_scale=None) -> Array`. `ste_clipped` passes the
   input derivative on and within the endpoints and zeros it outside. `ste_identity` passes a unit input derivative and
   blocks the scale derivative. See
-  [rounding and gradients](designs/01-core-spine.md#13-grid-arithmetic-rounding-and-gradients) for grid ties, overflow
-  handling and scale and zero-point derivatives.
+  [rounding and gradients](../../designs/01-core-spine.md#13-grid-arithmetic-rounding-and-gradients) for grid ties,
+  overflow handling and scale and zero-point derivatives.
 - `inward_clip(x, lower, upper=None) -> Array` clips a real floating parameter with static scalar bounds. At and beyond
   the bounds the reverse pass accepts only gradients that move the parameter inward under gradient descent. This rule
   depends on the incoming cotangent and supports reverse mode only.
@@ -113,11 +113,11 @@ defaults, see [`lignax.compute.presets`](low-precision-compute.md).
   returns `(scale, zero_point, global_scale, eps_clamped, scale_clamped)`. Zero ranges use a fallback of one by default.
   `global_amax` applies only to two-level encodings. For E8M0 the dynamic estimator maps a zero block to `0x00` and any
   NaN or infinity in a block to `0xFF`. See
-  [MX and two-level scaling](designs/01-core-spine.md#42-additive-extensions-on-encodingscales-and-format).
+  [MX and two-level scaling](../../designs/01-core-spine.md#42-additive-extensions-on-encodingscales-and-format).
 
 ## Storage, Packing, and Quantizer PyTree Nodes
 
-See [storage and export](storage-and-export.md) for executable checkpoint and lookup examples.
+See [storage and export](../../how-to/storage-and-export.md) for executable checkpoint and lookup examples.
 
 - `QArray` holds `values`, `scale` and optional `zero_point` and `global_scale`. The other fields are static.
   - `QArray.from_parts(values, scale, encoding, *, zero_point=None, global_scale=None, compute_dtype="float32", packed=False, pad_last=0, unpacked_tail_shape=())`
@@ -158,7 +158,7 @@ See [storage and export](storage-and-export.md) for executable checkpoint and lo
     points are `None`.
   - `__call__(x, *, key=None, out_dtype=None, n_group=None)` infers the LSQ group size from concrete input and parameter
     shapes. Pass a positive integer `n_group` for symbolic LSQ calls. See
-    [the learned grid equations](designs/01-core-spine.md#23-non-nullable-quantizer-variants-and-fakequantized).
+    [the learned grid equations](../../designs/01-core-spine.md#23-non-nullable-quantizer-variants-and-fakequantized).
 - `FakeQuantized(weight, quantizer, compute_dtype=...)` pairs a latent weight with any of the three variants. The
   compute dtype defaults to the weight dtype.
 - `validate_node_integrity(node, *, path="")` raises `PartitionedNodeError` for missing required children in the five
@@ -246,7 +246,7 @@ See [storage and export](storage-and-export.md) for executable checkpoint and lo
   matching floating-reference and quantized paths. Power reductions use widened or scaled arithmetic for extreme FP32
   inputs. Identical nonzero signals give `+inf` dB. Two zero signals give 0 dB. Zero reference with nonzero error gives
   `-inf` dB. See
-  [the metric definitions](designs/01-core-spine.md#33-semantic-roles-masks-clip_latent-and-jit-safe-telemetry).
+  [the metric definitions](../../designs/01-core-spine.md#33-semantic-roles-masks-clip_latent-and-jit-safe-telemetry).
 - `tree_nbytes(tree, *, packed=False) -> int` — Total physical byte size across `QArray` (sizing `values` for the
   requested `packed` state or as stored for `None`, counting actual scales including `vmap`/`lax.scan`-stacked layers),
   `FakeQuantized`, quantizer nodes, plain arrays, abstract `ShapeDtypeStruct` templates, and typed JAX PRNG keys.
@@ -258,7 +258,7 @@ See [storage and export](storage-and-export.md) for executable checkpoint and lo
 - `export_ops.quantize_dequantize_linear(x, scale, zero_point, *, qmin, qmax, code_dtype, axis, block_size, out_dtype=None, estimator=ste_clipped) -> Array`
   — Flat unpacked `QuantizeLinear` + `DequantizeLinear` lowering boundary.
 - `export_ops.lowering_context(mode="default")` — Select `"default"`, `"plain_onnx"` or `"qdq"` for a fresh trace. See
-  [Choose how to trace the model](storage-and-export.md#choose-how-to-trace-the-model).
+  [Choose how to trace the model](../../how-to/storage-and-export.md#choose-how-to-trace-the-model).
 - `export_ops.onnx_lowering_params(encoding, ndim, *, rounding="nearest", is_activation=False, scale_ndim=None)` —
   Returns `(eligible, axis, block_size, squeeze_axes)` for a weight or activation encoding. Actual operand shapes are
   checked separately at the call site.
@@ -272,7 +272,7 @@ format, and `Tensor()` or `Channel` retaining one parameter axis. Only weights m
 without extra reductions. Lift nonempty frozen codes into the trace, unpack before conversion and freeze learned
 activations. Dynamic activations require another mode. `"plain_onnx"` traces arithmetic, including dynamic and
 noncanonical static grids. See
-[the lowering contract](designs/01-core-spine.md#layer-4-provisional-export-seam-and-additive-extensions).
+[the lowering contract](../../designs/01-core-spine.md#layer-4-provisional-export-seam-and-additive-extensions).
 
 ## Range Calibration (`lignax.calibrate`)
 
@@ -418,8 +418,9 @@ Loaded lazily via PEP 562 (`lignax.compute` or `from lignax import compute`), bi
     `presets.nvfp4`.
   - *Provisional:* `presets.mxfp4`, `presets.nvfp4_four_over_six`, `presets.nvfp4_quartet_ii`.
   - `mxfp8` uses E4M3 throughout. `mxfp8_hybrid` uses E5M2 for incoming gradients. Both use a ceiling scale over blocks
-    of 32. `nvfp4_quartet_ii` uses `backward_from_forward=True`. See the [compute guide](./low-precision-compute.md) for
-    training examples, policy serialization and hardware support.
+    of 32. `nvfp4_quartet_ii` uses `backward_from_forward=True`. See the
+    [compute guide](../../how-to/low-precision-compute.md) for training examples, policy serialization and hardware
+    support.
 
 ## Exceptions
 

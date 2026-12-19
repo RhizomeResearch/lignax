@@ -2,6 +2,10 @@
 
 An index of Lignax's design specs. Each spec is the authoritative description of the behavior it covers.
 
+Follow the [approval rules](../../AGENTS.md#specs-and-contracts) for edits. Check the
+[engineering guide](../../src/lignax/EGM.md) for implementation boundaries and the
+[public change checklist](../../AGENTS.md#public-changes) for affected guides, examples and the packaged skill.
+
 | Document                                                   | Date       | Author        | Components                                                                             | Description                                                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------------------------------------------- | ---------- | ------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [01-core-spine.md](01-core-spine.md)                       | 2026-12-14 | clementpoiret | [`src/lignax/`](../../src/lignax/)                                                     | Pure-JAX quantization formats, `Encoding`/`QSpec` and presets. Rounding, gradients, MX and two-level scales. `QArray` packing, validation, sharding and row lookup. Learned, dynamic and fixed grids, plans, manifests, checkpoint templates, roles, projection, device and host health reports, SQNR and storage accounting. The ONNX export boundary and codebooks remain provisional. |

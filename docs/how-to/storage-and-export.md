@@ -43,7 +43,8 @@ w_f32 = q.dequantize("float32")
 ```
 
 `dequantize()` applies `jax.lax.stop_gradient` to every stored leaf. During fine-tuning, also exclude frozen weights
-from optimizer state and weight decay with a [trainable mask](plans-and-qat.md#semantic-roles-and-optimizer-masks).
+from optimizer state and weight decay with a
+[trainable mask](../concepts/plans-and-qat.md#semantic-roles-and-optimizer-masks).
 
 ## Sub-Byte Checkpoint Packing
 
@@ -285,8 +286,8 @@ PyPI wheels for jax2onnx 0.19.0 and 0.20.0 lack these plugins. Dynamic and learn
 Calibrate static activations and call `lignax.convert` on prepared weights and learned ranges first.
 
 **Fixed W4 layout.** A converter with
-[layout support](designs/01-core-spine.md#41-provisional-jax2onnx-lowering-seam-lignaxexport_ops) can orient single-use
-INT4 or UINT4 linear weights for CPU fusion at opset 21 or later. Pass
+[layout support](../designs/01-core-spine.md#41-provisional-jax2onnx-lowering-seam-lignaxexport_ops) can orient
+single-use INT4 or UINT4 linear weights for CPU fusion at opset 21 or later. Pass
 `StateInput(weights.values, "kernel", overridable=False, allow_layout_change=True)`. Give the same permission to any
 declared scales or zero points that must change layout or move into a loop. Keep the default if another reader depends
 on the current layout. Verify the resulting kernel in the runtime profile.

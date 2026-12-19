@@ -57,3 +57,5 @@ venv/
 .coverage.*
 coverage.xml
 htmlcov/
+
+.rhizome/issues/

@@ -1,7 +1,7 @@
 # Calibration, Post-Training Quantization, and Mixed-Precision Allocation
 
 Lignax loads the calibration, post-training quantization (PTQ) and allocation modules and their dependencies on demand.
-The examples below use the base [installation](getting-started.md#installation). Run the numerical examples in order.
+The examples below use the base [installation](../getting-started.md#installation). Run the numerical examples in order.
 They use synthetic inputs, so you can skip the optional dataset helpers.
 
 The single-budget solver (`allocate_lp_hull`) uses Python and NumPy. For multiple budgets, `allocate_milp` uses SciPy's
@@ -33,18 +33,13 @@ import jax.numpy as jnp
 
 
 def stream_c4_token_batches(
-    tokenizer,
+    ds, tokenizer,
     *,
-    dataset_name: str = "allenai/c4",
-    dataset_config: str = "en",
     num_samples: int = 128,
     seq_len: int = 2048,
     batch_size: int = 8,
 ) -> Iterator[tuple[jnp.ndarray, jnp.ndarray]]:
     """Yield (input_ids, valid_mask) batches from C4 or WikiText-2 without downloading full shards."""
-    from datasets import load_dataset  # external loader (not a lignax dependency)
-
-    ds = load_dataset(dataset_name, dataset_config, split="train", streaming=True)
     ids_buf, mask_buf = [], []
     collected = 0
 
@@ -78,15 +73,22 @@ def stream_c4_token_batches(
             jnp.asarray(ids_buf, dtype=jnp.int32),
             jnp.asarray(mask_buf, dtype=jnp.bool_),
         )
+
+def tiny_tokenizer(text, **options):
+    return {"input_ids": [len(text), 0], "attention_mask": [1, 0]}
+
+
+ids, valid = next(stream_c4_token_batches([{"text": "test"}], tiny_tokenizer, seq_len=2))
+assert ids.tolist() == [[4, 0]] and valid.tolist() == [[True, False]]
 ```
 
-To switch from C4 to WikiText-2, pass `dataset_name="Salesforce/wikitext", dataset_config="wikitext-2-raw-v1"`.
+Pass a streaming iterable of C4 or WikiText-2 rows as `ds`. Keep the same tokenizer and padding policy for both.
 
 ### Vision / ViT Calibration (`ILSVRC/imagenet-1k` or Grain Iterators)
 
 Use the preprocessing and image layout expected by your model. The helper below assumes access to the ImageNet-1K
-training split through `datasets`. You can also stream batches from a local Grain or Parquet iterator. Keep evaluation
-samples separate.
+training split through `datasets`. Convert source images to RGB in your preprocessing function. You can also stream
+batches from a local Grain or Parquet iterator. Keep evaluation samples separate.
 
 ```python
 from collections.abc import Iterator
@@ -95,19 +97,16 @@ import numpy as np
 
 
 def stream_imagenet_batches(
-    preprocess_fn,
+    ds, preprocess_fn,
     *,
     num_samples: int = 512,
     batch_size: int = 32,
 ) -> Iterator[jnp.ndarray]:
     """Stream normalized (B, C, H, W) bfloat16 ImageNet-1K calibration batches."""
-    from datasets import load_dataset
-
-    ds = load_dataset("ILSVRC/imagenet-1k", split="train", streaming=True)
     batch = []
     seen = 0
     for row in ds:
-        img = row["image"].convert("RGB")
+        img = row["image"]
         batch.append(preprocess_fn(img))  # returns float32 (C, H, W) numpy array
         seen += 1
         if len(batch) == batch_size:
@@ -117,6 +116,10 @@ def stream_imagenet_batches(
             break
     if batch:
         yield jnp.asarray(np.stack(batch, axis=0), dtype=jnp.bfloat16)
+
+images = [{"image": np.ones((4, 4, 3), dtype=np.float32)}]
+x = next(stream_imagenet_batches(images, lambda img: img.transpose(2, 0, 1)))
+assert x.shape == (1, 3, 4, 4)
 ```
 
 ## Single-Pass Outlier-Safe Range Calibration (`lignax.calibrate`)
@@ -163,7 +166,7 @@ learned_q = cal.to_learned_quantizer(lignax.presets.a8_learned_per_tensor)
 ```
 
 `a8_learned_per_tensor` learns one scale with no gradient multiplier. To opt in to LSQ gradient scaling, see
-[learnable scales and asymmetric zero points](plans-and-qat.md#learnable-scales-and-asymmetric-zero-points).
+[learnable scales and asymmetric zero points](../concepts/plans-and-qat.md#learnable-scales-and-asymmetric-zero-points).
 
 For multi-host calibration, gather device histograms to CPU and call `calibrate.Histogram.merge_host(host_histograms)`
 (pure NumPy `uint64`, zero JAX device dispatch). For weight presets with `range=Learned()` (such as

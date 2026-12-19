@@ -14,9 +14,9 @@ owns layer topology, activation sites, model checkpoints and target-specific exp
 mixed-precision training steps and optimizer-state storage. The
 [consumer contracts](#consumer-integration-contracts-boundaries-only) identify the integration points.
 
-Start with [the QAT walkthrough](../plans-and-qat.md) or [storage and export](../storage-and-export.md).
-[Design 02](02-calibration-and-ptq.md) covers offline range estimation, PTQ and allocation.
-[Design 03](03-low-precision-compute.md) covers matrix products and gradients.
+Start with [the QAT walkthrough](../tutorials/train-an-int4-projection.md) or
+[storage and export](../how-to/storage-and-export.md). [Design 02](02-calibration-and-ptq.md) covers offline range
+estimation, PTQ and allocation. [Design 03](03-low-precision-compute.md) covers matrix products and gradients.
 
 The four layers separate format and storage decisions from runtime policy and export tracing. The
 [engineering guide](../../src/lignax/EGM.md) gives the runtime import order.
@@ -210,7 +210,7 @@ different model and optimizer abstractions impose specific constraints.
 - **When** exporting through Meristax, choose `profile="plain_onnx"` for arithmetic inference. For Q/DQ, calibrate
   activations to static ranges, verify the encoding and opset in §4.1, and use a converter with both Lignax plugins. For
   direct `jax2onnx` integration, wrap the whole conversion in the matching
-  [lowering context](../storage-and-export.md#choose-how-to-trace-the-model).
+  [lowering context](../how-to/storage-and-export.md#choose-how-to-trace-the-model).
 - **Then** run structural checks and execute representative batches on the intended provider.
   - Plain inference should preserve activation grids and match the JAX forward pass. Check multiple ranges for dynamic
     activations. Weight storage is the exporter's decision. A plain file can be larger than the checkpoint.
@@ -227,8 +227,8 @@ different model and optimizer abstractions impose specific constraints.
 Higher layers may import lower layers. The export module sits between layers 1 and 2, so the numerical reference and
 offline solvers never have to trace an export context. The
 [engineering guide](../../src/lignax/EGM.md#runtime-import-dag-and-stability-tiers) lists the full import order. The
-[package initializer](../../src/lignax/__init__.py) exposes the [public API](../api-reference.md) and keeps `calibrate`,
-`ptq`, `allocate` and `compute` lazy.
+[package initializer](../../src/lignax/__init__.py) exposes the [public API](../reference/api/index.md) and keeps
+`calibrate`, `ptq`, `allocate` and `compute` lazy.
 
 ```text
 Meristax · Auxinax · standalone JAX · external converters
@@ -793,7 +793,8 @@ precise Lignax convention.
 An in-range integer zero point makes the affine fake and frozen grids agree. Test exact and neighboring ties, recovery
 from both bounds, all-zero channels, calibration warm starts, JIT/scan behavior and the
 [standalone conversion rules](#32-lifecycle-operations-state-matrix-prng-folding-and-encodinglayout-templates). Check
-the [executable QAT example](../plans-and-qat.md#learnable-scales-and-asymmetric-zero-points) before changing defaults.
+the [executable QAT example](../concepts/plans-and-qat.md#learnable-scales-and-asymmetric-zero-points) before changing
+defaults.
 
 ______________________________________________________________________
 
@@ -935,7 +936,9 @@ state transitions, and semantic role strings freeze with Design 01.
 #### 3.2 Lifecycle Operations, State Matrix, PRNG Folding, and `encoding.layout` Templates
 
 **State transitions.** Existing quantized weights can be skipped or left unmatched under `default=None`. Any attempt to
-quantize them a second time raises `ValueError`. The [QAT guide](../plans-and-qat.md) uses these operations in order.
+quantize them a second time raises `ValueError`. The
+[QAT guide](../concepts/plans-and-qat.md#lifecycle-transforms-and-zero-allocation-templates) uses these operations in
+order.
 
 | Operation                                                        | Selected float weight               | `FakeQuantized`                  | `QArray`                  | Standalone quantizers                                                                                |
 | ---------------------------------------------------------------- | ----------------------------------- | -------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -1331,7 +1334,7 @@ ______________________________________________________________________
   [ONNX IR version](https://github.com/onnx/onnx/blob/v1.22.0/onnx/onnx.proto#L101-L114). The candidate emits IR 10,
   while FP4, E8M0 and INT2/UINT2 first appear in IR 11, 12 and 13 respectively. Verify the graph with `expect_graph` and
   test execution and provider placement with `meristax.onnx.verify_onnx`. The
-  [export guide](../storage-and-export.md#choose-how-to-trace-the-model) explains how to lift frozen weights.
+  [export guide](../how-to/storage-and-export.md#choose-how-to-trace-the-model) explains how to lift frozen weights.
 
 ## Alternatives Considered
 

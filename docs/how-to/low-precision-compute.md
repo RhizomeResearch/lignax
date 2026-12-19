@@ -83,7 +83,7 @@ falls back to `"emulated"`—incompatible recipes raise `ComputeCompatibilityErr
 - Start with `fp8_rowwise` for native FP8. For Blackwell block scaling, `mxfp8` uses E4M3 in all three products. Try
   `mxfp8_hybrid` if large derivatives repeatedly round their small neighbours to zero inside a 32-value block. Its E5M2
   incoming gradients gain range and lose one mantissa bit. See the
-  [matched gradient comparison](./designs/03-low-precision-compute.md#mxfp8-gradient-formats).
+  [matched gradient comparison](../designs/03-low-precision-compute.md#mxfp8-gradient-formats).
 - The MX compute presets use `AbsMax(e8m0_rounding="ceil")` to avoid clipping a finite block maximum when the required
   scale fits. The storage presets `lignax.presets.{mxfp8, mxfp4}` retain `"floor"`.
   [OCP MX 1.1, section 6.3](https://www.opencompute.org/wp-content/uploads/2026/10/OCP_MicroXcaling_Spec_v1.1.0.pdf)
@@ -235,7 +235,7 @@ print(jnp.linalg.norm(dx - dx_independent), jnp.linalg.norm(dw - dw_independent)
 `backward_from_forward=True` requires deterministic forward casts without a forward rotation and emits a version 2
 descriptor. The backward pass can save compact activation codes or replay the cast. It recomputes the weight cast from
 the original parameter reference. Whole `HIGH_PRECISION` passes still use their original floating operands. See
-[the operand comparison](./designs/03-low-precision-compute.md#fp4-backward-operand-experiment) for the numerical and
+[the operand comparison](../designs/03-low-precision-compute.md#fp4-backward-operand-experiment) for the numerical and
 memory implications.
 
 ### Composing Selective High Precision, Emulated `W4A16`, and DeepSeek-V3 Blockwise FP8
@@ -459,16 +459,17 @@ and let `shard_axes` derive the appropriate shard-specific rounding keys.
 
 ## Next Steps
 
-- [Delayed FP8 experiment](./designs/03-low-precision-compute.md#delayed-fp8-observation-experiment) covers site
+- [Delayed FP8 experiment](../designs/03-low-precision-compute.md#delayed-fp8-observation-experiment) covers site
   identities, history updates and unsupported execution modes. This remains a benchmark experiment.
 
-- [FP4 operand study](./designs/03-low-precision-compute.md#fp4-backward-operand-experiment) compares the backward
+- [FP4 operand study](../designs/03-low-precision-compute.md#fp4-backward-operand-experiment) compares the backward
   operands used by Quartet II and several controls.
 
-- [API Reference](./api-reference.md#low-precision-compute-lignaxcompute) — Complete `lignax.compute` symbol index.
+- [API Reference](../reference/api/index.md#low-precision-compute-lignaxcompute) — Complete `lignax.compute` symbol
+  index.
 
-- [Formats, Encodings, and Specs](./formats-and-specs.md) — `AbsMax(e8m0_rounding=...)`, `Block2D`, and microscaling
-  schemas.
+- [Formats, Encodings, and Specs](../concepts/formats-and-specs.md) — `AbsMax(e8m0_rounding=...)`, `Block2D`, and
+  microscaling schemas.
 
-- [Design 03: Low-Precision Compute](./designs/03-low-precision-compute.md) — Full architectural specification and
+- [Design 03: Low-Precision Compute](../designs/03-low-precision-compute.md) — Full architectural specification and
   multi-GPU lowering measurements.

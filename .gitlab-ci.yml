@@ -1,3 +1,11 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - when: always
+
+# Jobs without explicit rules would be excluded from merge request pipelines.
 stages:
   - lint
   - test
@@ -17,15 +25,17 @@ default:
       - .cache/uv
 
 lint:
+  rules: [{when: on_success}]
   stage: lint
   script:
     - uv sync --locked
-    - uv run --locked ruff check src tests
-    - uv run --locked ruff format --check src tests
-    - uv run --locked mdformat --check --wrap 120 ./*.md docs src tests
+    - uv run --locked ruff check src tests examples
+    - uv run --locked ruff format --check src tests examples
+    - uv run --locked mdformat --check --wrap 120 ./*.md docs src tests examples
     - uv run --locked ty check src
 
 test:
+  rules: [{when: on_success}]
   stage: test
   script:
     - uv run --locked --no-dev python -c "import sys, lignax; banned = {'equinox', 'flax', 'optax', 'onnx', 'onnxruntime', 'tensorrt', 'scipy', 'lignax.calibrate', 'lignax.ptq', 'lignax.allocate', 'lignax.compute'}; assert not (banned & set(sys.modules))"
@@ -35,6 +45,7 @@ test:
     - uv run --locked coverage report
 
 build:
+  rules: [{when: on_success}]
   stage: build
   script:
     - uv build --no-cache --no-sources
@@ -44,14 +55,68 @@ build:
       - dist/*.tar.gz
     expire_in: 1 week
 
+verify:release:
+  stage: build
+  rules: [{when: on_success}]
+  needs:
+    - job: build
+      artifacts: true
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = merge_request_event ]; then
+        apt-get update
+        apt-get install --yes --no-install-recommends git
+      fi
+  script:
+    - python tests/doctor/verify_release.py
+    # Job IDs and checksums become available only after the wheel has been checked.
+    - |
+      . dist/verified.env
+      cat > dist/qualify.yml <<EOF
+      starter:
+        variables:
+          CANDIDATE_LIBRARY: "lignax"
+          CANDIDATE_COMMIT: "$CI_COMMIT_SHA"
+          CANDIDATE_JOB: "$UPSTREAM_JOB_ID"
+          CANDIDATE_SHA256: "$WHEEL_SHA256"
+        trigger:
+          project: rhizome-labs/public/rhizome-starter
+          strategy: mirror
+      EOF
+  artifacts:
+    paths:
+      - dist/qualify.yml
+      - dist/*.whl
+      - dist/verified.env
+    reports:
+      dotenv: dist/verified.env
+    expire_in: 1 week
+
+qualify:starter:
+  stage: publish
+  needs: ["verify:release"]
+  rules:
+    - if: '$CI_PROJECT_PATH == "rhizome-labs/public/lignax"'
+  trigger:
+    include:
+      - artifact: dist/qualify.yml
+        job: verify:release
+    strategy: mirror
+
 publish:
   stage: publish
   needs:
+    - job: qualify:starter
+      artifacts: false
+    - job: verify:release
+      artifacts: false
     - lint
     - test
     - build
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: '$CI_COMMIT_TAG && $CI_PROJECT_PATH == "rhizome-labs/public/lignax"'
   id_tokens:
     PYPI_ID_TOKEN:
       aud: pypi

@@ -34,7 +34,7 @@ primitive engine serves two audiences:
    [`jax.nn.scaled_matmul`](https://docs.jax.dev/en/latest/_autosummary/jax.nn.scaled_matmul.html). XLA may execute
    either in software. Use `explain_policy` to inspect alignment, `capabilities()` to inspect lowering support and
    `require_hardware=True` to enforce capability on first trace. Use `backend="emulated"` for an FP32 reference product
-   over decoded values. See the [compute guide](../low-precision-compute.md).
+   over decoded values. See the [compute guide](../how-to/low-precision-compute.md).
 
 1. **Researchers (composable 3-GEMM policies, `OperandQuantizer` + `QuantizeContext`, & `Provisional` recipes):**
 

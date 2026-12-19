@@ -3,10 +3,13 @@
 This directory implements the pure-JAX Lignax quantization core spine
 ([Design 01](../../docs/designs/01-core-spine.md)), offline calibration, single-leaf PTQ solvers, and mixed-precision
 allocation ([Design 02](../../docs/designs/02-calibration-and-ptq.md)), and low-precision compute primitives
-([Design 03](../../docs/designs/03-low-precision-compute.md); see also [`compute/EGM.md`](./compute/EGM.md)). No module
+([Design 03](../../docs/designs/03-low-precision-compute.md); see also [`compute/EGM.md`](compute/EGM.md)). No module
 under `src/lignax/` may import Equinox, Flax, Optax, ONNX, ONNX Runtime, or TensorRT; `scipy` is imported lazily
 strictly inside `allocate.allocate_milp` (`lignax[milp]`), and `compute/` is bidirectionally import-disjoint from Design
 02 (`calibrate`, `ptq`, `allocate`).
+
+The [consumer skill](.agents/skills/lignax/SKILL.md) ships inside this package. Keep its lifecycle and storage advice
+aligned with the [public guides](../../docs/index.md).
 
 ## Runtime Import DAG and Stability Tiers
 
@@ -75,7 +78,7 @@ test in `tests/test_export_ops.py`):
      `AbsMax.e8m0_rounding` automatically from `QSpec`), and format-exact `mse` (direct 16-code E8M0 sweep with
      `scale_override` in both array and histogram finalizers).
    - `compute/` (Design 03, 7-sub-tier subpackage `0..6`, `Normative` core + `Provisional`
-     `mxfp4`/`FourOverSixQuantizer`/`MsEdenQuantizer` — see [`compute/EGM.md`](./compute/EGM.md)): hardware-agnostic
+     `mxfp4`/`FourOverSixQuantizer`/`MsEdenQuantizer` — see [`compute/EGM.md`](compute/EGM.md)): hardware-agnostic
      3-GEMM `Policy`, `QuantizeContext`, `OperandQuantizer`, `capabilities()`, `explain_policy()`, `vmap`-coalescing
      `@jax.custom_jvp` + `_prim.py` engine (`dot_general`, `linear`, `einsum`), and 8 built-in presets. `mxfp8` uses
      E4M3 in all three products. `mxfp8_hybrid` keeps E5M2 for incoming gradients. `Policy.backward_from_forward=True`
@@ -174,7 +177,7 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
   zero-point tangent through rounding. This bound depends on the incoming cotangent and supports reverse mode only.
   Preserve `n_group` on symbolic LSQ calls and test explicit batch counts for shared quantizers under `vmap`. Keep
   direct `scale()` and `zero_point()` usable for inspection. Reuse `FakeQuantized._freeze_params` for conversion and
-  deterministic code inspection. The [QAT guide](../../docs/plans-and-qat.md) exercises the split tree.
+  deterministic code inspection. The [QAT guide](../../docs/concepts/plans-and-qat.md) exercises the split tree.
 - `clip_latent` checks static endpoints in both weight and grid coordinates. Preserve narrow rounding across XLA
   widening and move only out-of-range endpoints inward. Learned bounds have an outer margin. Stop derivatives through
   `nextafter` itself. Verify idempotence and input gradients under JIT.
@@ -207,8 +210,8 @@ for every buffer accurately), and set `_lignax_frozen_stat_node: ClassVar[bool] 
   two-factor E8M0 minimum (`0x00`) and invalid scale (`0xFF`) without an ONNX `BitCast`.
 - Trace a fresh function inside the context, including deferred bodies. Test all floating midpoints, MX floor and
   ceiling transitions, extreme scales and invalid blocks in [the export suite](../../tests/test_export_ops.py). The
-  [export guide](../../docs/storage-and-export.md#choose-how-to-trace-the-model) explains weight preparation. Meristax
-  validates deployment profiles, chooses constant storage and verifies actual runtime execution.
+  [export guide](../../docs/how-to/storage-and-export.md#choose-how-to-trace-the-model) explains weight preparation.
+  Meristax validates deployment profiles, chooses constant storage and verifies actual runtime execution.
 
 ## Calibration, PTQ, and Allocation Mechanics
 

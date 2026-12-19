@@ -1,0 +1,9 @@
+{
+  "api-reference.md": "reference/api/index.md",
+  "calibration-and-ptq.md": "how-to/calibration-and-ptq.md",
+  "formats-and-specs.md": "concepts/formats-and-specs.md",
+  "low-precision-compute.md": "how-to/low-precision-compute.md",
+  "plans-and-qat.md": "concepts/plans-and-qat.md",
+  "storage-and-export.md": "how-to/storage-and-export.md",
+  "development.md": "reference/stability.md"
+}

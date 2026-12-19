@@ -8,7 +8,8 @@ training.
 
 ## Installation
 
-Lignax 0.3.0 requires Python 3.12 or newer. Install it from PyPI with `uv add 'lignax>=0.3.0,<0.4.0'` or pip.
+Lignax 0.3.0 requires Python 3.12 or newer. For an unreleased checkout use `uv sync --locked` in the repository root,
+then run `uv run python examples/packed_checkpoint.py`. For a published version install from PyPI.
 
 ```sh
 pip install 'lignax>=0.3.0,<0.4.0'
@@ -22,22 +23,7 @@ For joint training with Meristax and Auxinax, install all three packages in the 
 pip install 'lignax>=0.3,<0.4' 'meristax>=3,<4' 'auxinax>=3,<4'
 ```
 
-See the [development guide](development.md) to work from source.
-
-## Core Concepts
-
-Lignax separates *what a quantized tensor looks like on disk* from *how it is produced during training*:
-
-1. **`Format`** — Scalar number grid (`int4_narrow`, `int8`, `fp8_e4m3fn`, `fp4_e2m1fn`, `nf4`, and more).
-1. **`Encoding`** — Pure, hashable, JSON-serializable storage schema pairing a `Format` with one or two `ScaleLevel`s
-   (granularity, scale dtype, symmetric/asymmetric).
-1. **`QSpec`** — Runtime quantization policy pairing an `Encoding` with a range estimator (`absmax`, `minmax`, `fixed`,
-   or `learned(...)`), rounding mode (`"nearest"`, `"stochastic"`, `"floor"`), gradient estimator (`ste_clipped`,
-   `ste_identity`), and numerical floor `eps`.
-1. **PyTree nodes** — `QArray` for frozen quantized storage and `FakeQuantized` for QAT latent weights paired with a
-   `DynamicQuantizer`, `StaticQuantizer`, or `LearnedQuantizer`.
-1. **`QuantPlan` & lifecycle** — Ordered selection rules audited with `explain`, compiled into a `PlanManifest`, and
-   applied via `prepare` → `resolve` → `convert` (or `strip`).
+See the [development guide](dev/index.md) to work from source.
 
 ## Quickstart: Array Quantization
 
@@ -59,81 +45,23 @@ w_fq = lignax.fake_quant(w, lignax.presets.w8_per_channel)
 assert jnp.array_equal(w_hat, w_fq)
 ```
 
-## Quickstart: Model QAT Lifecycle
+## Core Concepts
 
-This example takes one quantization-aware training step on a small JAX PyTree. The plan quantizes only the encoder
-weight. Skipping the head and biases keeps them in floating point, and they still train. Use
-[`lignax.partition`](plans-and-qat.md#semantic-roles-and-optimizer-masks) to keep frozen buffers such as the initial
-scale out of the optimizer and weight decay.
+Lignax separates *what a quantized tensor looks like on disk* from *how it is produced during training*:
 
-```python
-import jax
-import jax.numpy as jnp
-import lignax
+1. **`Format`** — Scalar number grid (`int4_narrow`, `int8`, `fp8_e4m3fn`, `fp4_e2m1fn`, `nf4`, and more).
+1. **`Encoding`** — Pure, hashable, JSON-serializable storage schema pairing a `Format` with one or two `ScaleLevel`s
+   (granularity, scale dtype, symmetric/asymmetric).
+1. **`QSpec`** — Runtime quantization policy pairing an `Encoding` with a range estimator (`absmax`, `minmax`, `fixed`,
+   or `learned(...)`), rounding mode (`"nearest"`, `"stochastic"`, `"floor"`), gradient estimator (`ste_clipped`,
+   `ste_identity`), and numerical floor `eps`.
+1. **PyTree nodes** — `QArray` for frozen quantized storage and `FakeQuantized` for QAT latent weights paired with a
+   `DynamicQuantizer`, `StaticQuantizer`, or `LearnedQuantizer`.
+1. **`QuantPlan` & lifecycle** — Ordered selection rules audited with `explain`, compiled into a `PlanManifest`, and
+   applied via `prepare` → `resolve` → `convert` (or `strip`).
 
-model = {
-    "encoder": {
-        "weight": jax.random.normal(jax.random.key(0), (16, 32), dtype=jnp.float32),
-        "bias": jnp.zeros(16, dtype=jnp.float32),
-    },
-    "head": {
-        "weight": jax.random.normal(jax.random.key(1), (8, 16), dtype=jnp.float32),
-        "bias": jnp.zeros(8, dtype=jnp.float32),
-    },
-}
-
-# 1. Author a declarative first-match-wins QuantPlan
-plan = lignax.QuantPlan(
-    rules=[
-        lignax.Rule(pattern="head.*", skip=True),
-        lignax.Rule(pattern="**.bias", skip=True),
-        lignax.Rule(min_ndim=2, spec=lignax.presets.w4_per_channel),
-    ]
-)
-
-# 2. Audit coverage, shape compatibility, and bit savings (zero device allocation)
-report = lignax.explain(model, plan)
-assert not report.shape_errors
-assert not report.dead_rules
-assert set(report.matched) == {"encoder.weight"}
-
-# 3. Keep the FP32 latent weight and resolve it to BF16 for the encoder product.
-qat_model = lignax.prepare(model, plan, compute_dtype="bfloat16")
-params, frozen = lignax.partition(qat_model)
-
-
-# 4. Differentiate only the trainable partition.
-def loss_fn(params, frozen, x, targets):
-    resolved = lignax.resolve(lignax.combine(params, frozen))
-    h = jax.nn.relu(x @ resolved["encoder"]["weight"].T + resolved["encoder"]["bias"])
-    y = h @ resolved["head"]["weight"].T + resolved["head"]["bias"]
-    return jnp.mean(jnp.square(y - targets))
-
-
-# 5. Apply SGD and clip the latent weights after the update.
-@jax.jit
-def train_step(params, frozen, x, targets):
-    loss, grads = jax.value_and_grad(loss_fn)(params, frozen, x, targets)
-    updated = jax.tree.map(lambda p, g: p - 1e-4 * g, params, grads)
-    return lignax.clip_latent(updated, frozen=frozen), loss
-
-
-x = jax.random.normal(jax.random.key(2), (4, 32), dtype=jnp.bfloat16)
-targets = jax.random.normal(jax.random.key(3), (4, 8), dtype=jnp.float32)
-params, loss = train_step(params, frozen, x, targets)
-assert jnp.isfinite(loss)
-qat_model = lignax.combine(params, frozen)
-health = lignax.quantizer_health(qat_model)
-
-# 6. Measure quantization error relative to the updated latent weights.
-raw_weights = lignax.strip(qat_model)
-q_model = lignax.convert(qat_model)
-snr = lignax.quantization_snr(raw_weights, q_model)
-```
-
-Use the converted `q_model` for inference. To resume training, save both `params` and `frozen` together with the
-matching plan, compute dtype and any optimizer state. A fresh call to `prepare` can change the initial scale that the
-learned multiplier depends on.
+[Train and convert a projection](tutorials/train-an-int4-projection.md) to see how the optimizer handles the frozen
+partition.
 
 ## Built-In Presets
 
@@ -156,14 +84,14 @@ Use `presets.make_nf4(block_size=64, *, two_level_scale=False)` to customize the
 
 ## Next Steps
 
-- [Low-Precision Compute](./low-precision-compute.md) — Native FP8, MXFP8, and NVFP4 training and frozen-`QArray`
+- [Low-Precision Compute](how-to/low-precision-compute.md) — Native FP8, MXFP8, and NVFP4 training and frozen-`QArray`
   inference (`lignax.compute`), `vmap` batch coalescing, research FP4 recipes, and multi-GPU GSPMD/`shard_map`.
-- [Formats, Encodings, and Specs](./formats-and-specs.md) — Custom formats, granularities, rounding, and numerical
-  guarantees.
-- [Plans, Lifecycle, and QAT](./plans-and-qat.md) — Rules, manifests, optimizer masks, hygiene, telemetry, and
+- [Formats, Encodings, and Specs](concepts/formats-and-specs.md) — Custom formats, granularities, rounding, and
+  numerical guarantees.
+- [Plans, Lifecycle, and QAT](concepts/plans-and-qat.md) — Rules, manifests, optimizer masks, hygiene, telemetry, and
   `lax.scan` / sharded stochastic rounding.
-- [Calibration, PTQ, and Mixed-Precision Allocation](./calibration-and-ptq.md) — Streaming calibration datasets,
+- [Calibration, PTQ, and Mixed-Precision Allocation](how-to/calibration-and-ptq.md) — Streaming calibration datasets,
   outlier-safe `Histogram` + `mse`/`percentile`, single-Cholesky `GPTQ`, soft-rounding, and knapsack bit allocation.
-- [Storage, Checkpoints, and Export](./storage-and-export.md) — `QArray` packing, 1-byte `ml_dtypes` checkpoint reload,
-  sharding validation, and `export_ops`.
-- [API Reference](./api-reference.md) — Complete reference of public modules, classes, functions, and exceptions.
+- [Storage, Checkpoints, and Export](how-to/storage-and-export.md) — `QArray` packing, 1-byte `ml_dtypes` checkpoint
+  reload, sharding validation, and `export_ops`.
+- [API Reference](reference/api/index.md) — Complete reference of public modules, classes, functions, and exceptions.

@@ -3,7 +3,7 @@
 A `QuantPlan` selects which leaves to quantize. Use `explain` to check coverage and storage, `prepare` to start
 quantization-aware training (QAT), and `convert` to freeze the result. Run the Python blocks below in order with JAX and
 Lignax installed. The example uses a small PyTree to keep the numerical and optimizer choices visible. See the
-[storage guide](storage-and-export.md) for packed inference and ONNX export.
+[storage guide](../how-to/storage-and-export.md) for packed inference and ONNX export.
 
 ## Authoring a `QuantPlan`
 
@@ -161,16 +161,16 @@ reverse-mode differentiation for these bounded parameters.
 For paper comparisons, `grad_scale="lsq"` changes the multiplier only. At either clipping endpoint the default
 `ste_clipped` passes the input gradient and gives zero scale gradient.
 [LSQ equation 3](https://arxiv.org/pdf/1902.08153#page=3) uses the outer scale gradient there. See the
-[derivative table](designs/01-core-spine.md#13-grid-arithmetic-rounding-and-gradients). To experiment with a different
-endpoint rule, supply a [custom estimator](formats-and-specs.md#rounding-modes-and-gradient-estimators) through
-`QSpec(estimator=...)`. Custom estimators require a Python definition when rebuilding the spec.
+[derivative table](../designs/01-core-spine.md#13-grid-arithmetic-rounding-and-gradients). To experiment with a
+different endpoint rule, supply a [custom estimator](formats-and-specs.md#rounding-modes-and-gradient-estimators)
+through `QSpec(estimator=...)`. Custom estimators require a Python definition when rebuilding the spec.
 
 ### Structural Safeguards
 
 `FakeQuantized` and `QArray` reject direct arithmetic. Use `resolve` for a floating view of a tree, `QArray.dequantize`
-to decode one leaf or [`lignax.compute`](low-precision-compute.md) for a compatible unpacked product. Whole-node
-operations raise `PartitionedNodeError` with the offending path and missing children if passed an incomplete partition.
-Recombine the tree or pass its complement to helpers that accept `frozen=`.
+to decode one leaf or [`lignax.compute`](../how-to/low-precision-compute.md) for a compatible unpacked product.
+Whole-node operations raise `PartitionedNodeError` with the offending path and missing children if passed an incomplete
+partition. Recombine the tree or pass its complement to helpers that accept `frozen=`.
 
 ## Lifecycle Transforms and Zero-Allocation Templates
 
@@ -294,7 +294,7 @@ reconstruction and nearest rounding for stochastic fake quantizers. A converted 
 relative error is `norm(x - reconstructed) / norm(x)` and SQNR is `-20 * log10(error)` in decibels. Exact nonzero
 signals have positive infinite SQNR. Zero signal and zero noise yield zero for both metrics. A zero signal with nonzero
 noise has infinite relative error and negative infinite SQNR. The
-[design](designs/01-core-spine.md#33-semantic-roles-masks-clip_latent-and-jit-safe-telemetry) explains how the
+[design](../designs/01-core-spine.md#33-semantic-roles-masks-clip_latent-and-jit-safe-telemetry) explains how the
 reductions handle extreme finite values.
 
 `tree_nbytes(model, packed=None)` counts array bytes as stored. The default `packed=False` estimates unpacked code

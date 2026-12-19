@@ -612,11 +612,12 @@ flowchart LR
     range. The FP32 arrays can vary with partitioning, merge order and GPU kernel selection. In two fresh H100
     compilations with JAX 0.12.1, identical 384 × 384 BF16 inputs produced different FP32 Hessians. With the same 1536 ×
     384 BF16 weights, dynamic NF4 G32 GPTQ changed 22 of 589,824 codes by one. Repeated calls to each executable agreed.
-    Two further runs using the [controlled refit settings](../calibration-and-ptq.md) reproduced the Hessian, factor,
-    codes, scales and loss exactly on this stack. Normalized views `.hessian()` (`xxt / N`), `.mean()` (`x_sum / N`),
-    and `.act_abs_mean()` (`act_abs_sum / N`) convert the split 64-bit count to FP32 before dividing. Zero valid rows or
-    any masked-in nonfinite row raise `ValueError` on concrete input. Under JIT the denominator becomes NaN so
-    `factor_hessian` reports `nonfinite_input=True` and `converged=False`.
+    Two further runs using the
+    [controlled refit settings](../how-to/calibration-and-ptq.md#second-order-matrix-ptq-and-gptq-lignaxptq) reproduced
+    the Hessian, factor, codes, scales and loss exactly on this stack. Normalized views `.hessian()` (`xxt / N`),
+    `.mean()` (`x_sum / N`), and `.act_abs_mean()` (`act_abs_sum / N`) convert the split 64-bit count to FP32 before
+    dividing. Zero valid rows or any masked-in nonfinite row raise `ValueError` on concrete input. Under JIT the
+    denominator becomes NaN so `factor_hessian` reports `nonfinite_input=True` and `converged=False`.
 
 - **Single Reversed-Cholesky (`damped_cholesky`, `factor_hessian`, `HessianFactor`):**
 

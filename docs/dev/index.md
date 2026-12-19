@@ -15,9 +15,9 @@ Run the full suite of linters, type checks, formatting checks, dependency-isolat
 
 ```sh
 # Lint, format, and type-check
-uv run --locked ruff check src tests
-uv run --locked ruff format --check src tests
-uv run --locked mdformat --check --wrap 120 ./*.md docs src tests
+uv run --locked ruff check src tests examples
+uv run --locked ruff format --check src tests examples
+uv run --locked mdformat --check --wrap 120 ./*.md docs src tests examples
 uv run --locked ty check src
 
 # Verify pure-JAX base import boundary (zero framework, export-runtime, scipy, or eager Design 02/03 imports)
@@ -35,9 +35,11 @@ uv run --locked coverage combine
 uv run --locked coverage report
 ```
 
-The [guide checks](../tests/test_docs_snippets.py) run the README and each top-level guide in a fresh directory. Python
-blocks on the same page share variables and run in order. Keep the examples offline. The compute guide needs a
-four-device mesh. To check all examples on CPU, run
+The [guide checks](../../tests/test_docs_snippets.py) run the README and each public guide in a fresh directory. Python
+blocks on the same page share variables and run in order. The link checks include design specs and engineering guides.
+When moving a page, update inbound links and record the old public path in [the redirect map](../redirects.json).
+
+Keep the examples offline. The compute guide needs a four-device mesh. To check all examples on CPU, run
 
 ```sh
 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \
@@ -79,10 +81,10 @@ enforced by an AST import-DAG test in `tests/test_export_ops.py`) and two stabil
 
 ## Further Reading
 
-- [Design Specifications](./designs/SITEMAP.md) — Authoritative architectural specifications, including
-  [Design 01: Lignax Core Spine](./designs/01-core-spine.md),
-  [Design 02: Calibration, PTQ, and Mixed-Precision Allocation](./designs/02-calibration-and-ptq.md), and
-  [Design 03: Low-Precision Compute](./designs/03-low-precision-compute.md).
-- [`src/lignax/EGM.md`](../src/lignax/EGM.md) and [`src/lignax/compute/EGM.md`](../src/lignax/compute/EGM.md) — Internal
-  module import DAG, PyTree invariants, export lowering rules, `lignax.compute` primitive/coalescing invariants, and
-  JAX/XLA pitfalls.
+- [Design Specifications](../designs/SITEMAP.md) — Authoritative architectural specifications, including
+  [Design 01: Lignax Core Spine](../designs/01-core-spine.md),
+  [Design 02: Calibration, PTQ, and Mixed-Precision Allocation](../designs/02-calibration-and-ptq.md), and
+  [Design 03: Low-Precision Compute](../designs/03-low-precision-compute.md).
+- [`src/lignax/EGM.md`](../../src/lignax/EGM.md) and [`src/lignax/compute/EGM.md`](../../src/lignax/compute/EGM.md) —
+  Internal module import DAG, PyTree invariants, export lowering rules, `lignax.compute` primitive/coalescing
+  invariants, and JAX/XLA pitfalls.

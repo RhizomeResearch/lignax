@@ -6,8 +6,8 @@
   crash on a scaled INT2 finiteness check, even with JAX 0.12.1. Run
   `pytest tests/test_formats_conformance.py -k 'read_both_signed or two_bit_casts'` in a fresh process.
 - When GPU GPTQ digests change between fresh compilations, compare `InputStats.hessian()` first. Even
-  `Precision.HIGHEST` leaves kernel selection open. Use the [controlled refit settings](docs/calibration-and-ptq.md) to
-  isolate autotuning from input or solver changes.
+  `Precision.HIGHEST` leaves kernel selection open. Use the
+  [controlled refit settings](docs/how-to/calibration-and-ptq.md) to isolate autotuning from input or solver changes.
 - Inspect compiled temporary bytes as well as latency for codebook searches. A batched `searchsorted` can allocate
   several full-size index buffers even when the codebook has only 16 entries.
 - Test eager resharding on both explicit and automatic meshes. On an explicit mesh, `with_sharding_constraint` asserts
@@ -35,3 +35,14 @@
 - Write ephemeral EGM scratch (briefs, plans, checklists, reports) to `tmp/egm/`, which is git-ignored.
 - Raw team intake goes in `tmp/intake/`, which is git-ignored. Extract its durable constraints into `docs/designs/` when
   asked, and never link `tmp/intake/` from tracked files.
+
+## Public changes
+
+Read the package and target EGM before editing. Start at [the guide index](docs/index.md). For changes to code or
+approved designs, check public annotations, guide links, examples and the
+[packaged skill](src/lignax/.agents/skills/lignax/SKILL.md). Update the affected contracts together. Coordinate
+cross-library changes with the starter, journeys and orchestration skill. Report significant unchanged surfaces with a
+reason. Run the [offline checks](docs/dev/index.md) on four logical CPU devices.
+
+For implementation or design changes without a documentation edit, include `Documentation impact: <reason>` in the merge
+request. Update `docs/redirects.json` when moving a published page.

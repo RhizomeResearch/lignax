@@ -9,7 +9,8 @@ works standalone or in tandem with *Meristax* (*meristem*) and *Auxinax* (*auxin
 
 ## Installation
 
-Lignax 0.3.0 requires Python 3.12 or newer. Install Lignax from [PyPI](https://pypi.org/project/lignax/).
+Lignax 0.3.0 requires Python 3.12 or newer. From a source checkout run `uv sync --locked`. For a published release use
+[PyPI](https://pypi.org/project/lignax/).
 
 ```sh
 pip install "lignax>=0.3,<0.4"
@@ -43,33 +44,41 @@ qat_model = lignax.prepare(model, plan, compute_dtype="bfloat16")
 resolved = lignax.resolve(qat_model)  # fake-quantized bfloat16 weights
 q_model = lignax.convert(qat_model)  # frozen native int4 QArray weights
 
-# Native low-precision FP8 / MXFP8 / NVFP4 matrix multiplication (lazy subpackage)
+# CPU reference for low-precision FP8 / MXFP8 / NVFP4 matrix multiplication (lazy subpackage)
 x = jax.random.normal(jax.random.key(1), (8, 32), dtype=jnp.bfloat16)
 w = jax.random.normal(jax.random.key(2), (16, 32), dtype=jnp.bfloat16)
-y = lignax.compute.linear(x, w, policy=lignax.compute.presets.fp8_rowwise, backend="native")
+y = lignax.compute.linear(x, w, policy=lignax.compute.presets.fp8_rowwise, backend="emulated")
 ```
 
 ## Documentation
 
-- [Getting Started](./docs/getting-started.md) — Installation, core concepts, end-to-end QAT walkthrough, and built-in
-  presets.
-- [Low-Precision Compute](./docs/low-precision-compute.md) — Native FP8, MXFP8, and NVFP4 (`lignax.compute`) training
-  and frozen-`QArray` inference, `vmap` batch coalescing, research FP4 recipes (`FourOverSix`, `Quartet II` `MS-EDEN`),
-  and multi-GPU GSPMD/`shard_map`.
-- [Formats, Encodings, and Specs](./docs/formats-and-specs.md) — Element formats, negative-from-right granularities,
-  `Encoding`, `QSpec`, rounding, and numerical guarantees.
-- [Plans, Lifecycle, and QAT](./docs/plans-and-qat.md) — `QuantPlan` rules, `explain`, `PlanManifest`, quantizer nodes,
-  optimizer masks, `clip_latent`, telemetry, and scanned/sharded stochastic rounding.
-- [Calibration, PTQ, and Mixed-Precision Allocation](./docs/calibration-and-ptq.md) — Streaming C4/WikiText-2/ImageNet
-  calibration datasets, single-pass 64-bit histograms, bounded-memory `GPTQ`/`GPTAQ`, soft-rounding, and bit allocation.
-- [Storage, Checkpoints, and Export](./docs/storage-and-export.md) — `QArray` storage, sub-byte packing, sharding
+[Choose a task](docs/index.md) or [run the offline experiments](examples/README.md).
+
+- [Getting Started](docs/getting-started.md) — Installation, core concepts, array quantization and built-in presets.
+- [Low-Precision Compute](docs/how-to/low-precision-compute.md) — Native FP8, MXFP8, and NVFP4 (`lignax.compute`)
+  training and frozen-`QArray` inference, `vmap` batch coalescing, research FP4 recipes (`FourOverSix`, `Quartet II`
+  `MS-EDEN`), and multi-GPU GSPMD/`shard_map`.
+- [Formats, Encodings, and Specs](docs/concepts/formats-and-specs.md) — Element formats, negative-from-right
+  granularities, `Encoding`, `QSpec`, rounding, and numerical guarantees.
+- [Plans, Lifecycle, and QAT](docs/concepts/plans-and-qat.md) — `QuantPlan` rules, `explain`, `PlanManifest`, quantizer
+  nodes, optimizer masks, `clip_latent`, telemetry, and scanned/sharded stochastic rounding.
+- [Calibration, PTQ, and Mixed-Precision Allocation](docs/how-to/calibration-and-ptq.md) — Streaming
+  C4/WikiText-2/ImageNet calibration datasets, single-pass 64-bit histograms, bounded-memory `GPTQ`/`GPTAQ`,
+  soft-rounding, and bit allocation.
+- [Storage, Checkpoints, and Export](docs/how-to/storage-and-export.md) — `QArray` storage, sub-byte packing, sharding
   validation, 1-byte `ml_dtypes` deserialization, and the provisional `export_ops` ONNX lowering seam.
-- [API Reference](./docs/api-reference.md) — Reference of all public modules, classes, functions, and exceptions.
-- [Development and Architecture](./docs/development.md) — Local setup, tests, checks, layer architecture, and stability
+- [API Reference](docs/reference/api/index.md) — Reference of all public modules, classes, functions, and exceptions.
+- [Development and Architecture](docs/dev/index.md) — Local setup, tests, checks, layer architecture, and stability
   tiers.
-- [Design Specifications](./docs/designs/SITEMAP.md) — Authoritative architectural specifications.
-- [Changelog](./CHANGELOG.md) — Release history and notable changes.
+- [Design Specifications](docs/designs/SITEMAP.md) — Authoritative architectural specifications.
+- [Changelog](CHANGELOG.md) — Release history and notable changes.
+
+## Agent skill
+
+With Lignax installed in your project, run `uvx library-skills --skill lignax --no-tool-skill` to use the skill from the
+wheel. See [agent onboarding](https://docs.rhizome-labs.com/agent-skills.md) for the cross-library workflow and
+installation through `npx`.
 
 ## License
 
-Lignax is licensed under the [MIT License](./LICENSE.md).
+Lignax is licensed under the [MIT License](LICENSE.md).
