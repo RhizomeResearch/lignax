@@ -362,8 +362,8 @@ Loaded lazily via PEP 562 (`lignax.allocate` or `from lignax import allocate`).
 - `allocate.allocate_lp_hull(table, *, budget, cost_key="storage_bits") -> AllocationResult` — Zero-SciPy Sinha-Zoltners
   lower-hull single-budget allocator with exact LP `lower_bound` and `optimality_gap`.
 - `allocate.allocate_milp(table, *, budgets, time_limit=60.0, mip_rel_gap=1e-4) -> AllocationResult` — Normalized
-  multi-budget MILP via lazy `scipy.optimize.milp` (requires `pip install 'lignax[milp]'`). Checks the original budgets
-  and reports the residual gap in original loss units.
+  multi-budget MILP via lazy `scipy.optimize.milp` (requires `pip install 'lignax[milp]>=0.3,<0.4'`). Checks the
+  original budgets and reports the residual gap in original loss units.
 - `allocate.bisect_budget(table, eval_fn, *, cost_key="storage_bits", allocator="lp_hull", max_evals=12, rel_tol=1e-3, min_budget=None, max_budget=None, secondary_budgets=None, **allocator_kwargs) -> AllocationResult`
   — Binary search for the smallest tested passing budget, subject to the evaluation cap, tolerance and the assumption
   that `eval_fn(result)` is monotone. Repeated assignments reuse the cached evaluation.

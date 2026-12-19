@@ -5,10 +5,10 @@ The examples below use the base [installation](getting-started.md#installation).
 They use synthetic inputs, so you can skip the optional dataset helpers.
 
 The single-budget solver (`allocate_lp_hull`) uses Python and NumPy. For multiple budgets, `allocate_milp` uses SciPy's
-HiGHS solver. Install the optional extra from the Lignax checkout.
+HiGHS solver. Install the optional extra from PyPI.
 
 ```sh
-uv pip install --python .venv/bin/python -e '.[milp]'
+pip install 'lignax[milp]>=0.3,<0.4'
 ```
 
 ## Loading and Streaming Calibration Datasets

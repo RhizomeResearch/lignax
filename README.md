@@ -9,8 +9,7 @@ works standalone or in tandem with *Meristax* (*meristem*) and *Auxinax* (*auxin
 
 ## Installation
 
-Lignax 0.3 requires Python `>=3.12`. Before publication, use the
-[source installation](docs/getting-started.md#installation). After publication, install the matching release.
+Lignax 0.3.0 requires Python 3.12 or newer. Install Lignax from [PyPI](https://pypi.org/project/lignax/).
 
 ```sh
 pip install "lignax>=0.3,<0.4"

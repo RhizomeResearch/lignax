@@ -8,30 +8,21 @@ training.
 
 ## Installation
 
-Lignax 0.3 requires Python 3.12 or newer. To use this version from source before publication, run these commands from
-the Lignax checkout.
-
-```sh
-uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python -e .
-.venv/bin/python -c "import lignax"
-```
-
-For the optional multi-budget MILP allocator, use `-e '.[milp]'` in place of `-e .`. To try Lignax alongside Meristax
-3.0 and Auxinax 3.0, place matching checkouts in adjacent directories and install the three sources together.
-
-```sh
-uv pip install --python .venv/bin/python -e . -e ../meristax -e ../auxinax
-.venv/bin/python ../meristax/examples/finetuning/quantized_recovery.py
-```
-
-Once published, use `uv add 'lignax>=0.3.0,<0.4.0'` or install from PyPI with pip.
+Lignax 0.3.0 requires Python 3.12 or newer. Install it from PyPI with `uv add 'lignax>=0.3.0,<0.4.0'` or pip.
 
 ```sh
 pip install 'lignax>=0.3.0,<0.4.0'
 # Include the optional solver.
 pip install 'lignax[milp]>=0.3.0,<0.4.0'
 ```
+
+For joint training with Meristax and Auxinax, install all three packages in the same environment.
+
+```sh
+pip install 'lignax>=0.3,<0.4' 'meristax>=3,<4' 'auxinax>=3,<4'
+```
+
+See the [development guide](development.md) to work from source.
 
 ## Core Concepts
 
