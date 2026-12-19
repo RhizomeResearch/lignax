@@ -177,7 +177,7 @@ different model and optimizer abstractions impose specific constraints.
 ### CUJ 3: Standalone Equinox/Optax QLoRA Fine-Tuning Over Frozen `QArray` Weights
 
 - **Given:** A converted model with frozen `int4` or `float8_e4m3fn` `QArray` base weights wrapped with trainable BF16
-  LoRA adapters, trained directly with Equinox and Optax without Meristax's fine-tuning framework.
+  LoRA adapters, trained directly with Equinox and Optax without a Meristax training plan.
 - **When:** The user partitions parameters via `params, static = eqx.partition(model, lignax.trainable_mask(model))`,
   constructs `optax.adamw(..., mask=lignax.decay_mask(params))` (or `mask=lignax.decay_mask`), recombines the two trees
   in the loss and calls `resolve(block)` inside each `jax.checkpoint`-rematerialized block.
@@ -1318,7 +1318,7 @@ ______________________________________________________________________
   `compute`. Its safetensors loader uses `lignax.packing` for host codecs, `validate_codes_host` for native codes and
   `validate_packed_values_host` for packed buffers. Standalone Equinox callers can use `deserialise_filter_spec` for
   `.eqx` files.
-- **Auxinax** selects the quantization RNG stream with `pass_quantization_key=True` in the fine-tuning step. Its
+- **Auxinax** selects the quantization RNG stream with `pass_quantization_key=True` in the training step. Its
   `OptimizerBundle` accepts `project_params_fn=lignax.clip_latent` and `project_params_takes_frozen=True`. Pass the
   current frozen tree to the step so grid changes are visible without capturing it in a closure.
   `group_forces_fp32_moments` protects optimizer groups matching `quant.scale` or `quant.zero_point`. The optional
