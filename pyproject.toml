@@ -41,7 +41,7 @@ milp = [
 [project.urls]
 Homepage = "https://github.com/RhizomeResearch/lignax"
 Repository = "https://github.com/RhizomeResearch/lignax"
-Documentation = "https://github.com/RhizomeResearch/lignax/tree/main/docs"
+Documentation = "https://docs.rhizome-labs.com/libraries/lignax/"
 Changelog = "https://github.com/RhizomeResearch/lignax/blob/main/CHANGELOG.md"
 Issues = "https://github.com/RhizomeResearch/lignax/issues"
 

@@ -9,8 +9,8 @@ works standalone or in tandem with *Meristax* (*meristem*) and *Auxinax* (*auxin
 
 ## Installation
 
-Lignax 0.3.0 requires Python 3.12 or newer. From a source checkout run `uv sync --locked`. For a published release use
-[PyPI](https://pypi.org/project/lignax/).
+Install [Lignax from PyPI](https://pypi.org/project/lignax/) with Python 3.12 or newer. The
+[published guides](https://docs.rhizome-labs.com/libraries/lignax/) cover calibration, training and export.
 
 ```sh
 pip install "lignax>=0.3,<0.4"
@@ -75,9 +75,9 @@ y = lignax.compute.linear(x, w, policy=lignax.compute.presets.fp8_rowwise, backe
 
 ## Agent skill
 
-With Lignax installed in your project, run `uvx library-skills --skill lignax --no-tool-skill` to use the skill from the
-wheel. See [agent onboarding](https://docs.rhizome-labs.com/agent-skills.md) for the cross-library workflow and
-installation through `npx`.
+Run `npx skills add RhizomeResearch/skills --skill lignax` in your project, or use
+`uvx library-skills --skill lignax --no-tool-skill` for the skill bundled with your installed wheel. See
+[agent onboarding](https://docs.rhizome-labs.com/agent-skills) for the cross-library workflow.
 
 ## License
 

@@ -8,8 +8,7 @@ training.
 
 ## Installation
 
-Lignax 0.3.0 requires Python 3.12 or newer. For an unreleased checkout use `uv sync --locked` in the repository root,
-then run `uv run python examples/packed_checkpoint.py`. For a published version install from PyPI.
+Install [Lignax from PyPI](https://pypi.org/project/lignax/) with Python 3.12 or newer.
 
 ```sh
 pip install 'lignax>=0.3.0,<0.4.0'
@@ -23,7 +22,8 @@ For joint training with Meristax and Auxinax, install all three packages in the 
 pip install 'lignax>=0.3,<0.4' 'meristax>=3,<4' 'auxinax>=3,<4'
 ```
 
-See the [development guide](dev/index.md) to work from source.
+From a source checkout run `uv sync --locked` in the repository root, then
+`uv run python examples/packed_checkpoint.py`. See the [development guide](dev/index.md) for the full setup.
 
 ## Quickstart: Array Quantization
 
